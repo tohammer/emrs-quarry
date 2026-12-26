@@ -206,7 +206,9 @@ For each file block with switched-on matches, in buffer order:
    exactly, else its lines are rejected with "the file does not read
    back as it is (encoding or line ends)"; a `utf-8-dos` cookie on a file
    with LF lines would have got CRLF on every line. UTF-16 is exempt
-   from the ambiguity check, whose byte pairs often look like UTF-8.)
+   from the ambiguity check, whose byte pairs often look like UTF-8.
+   Changed on 2026-12-26: a visiting buffer gets the same two checks,
+   round trip and ambiguity, before anything changes.)
 3. For each line, in ascending order: go to line N (counted from the
    start of the widened buffer). The line must equal the old line
    exactly; otherwise the line is rejected with "line changed since

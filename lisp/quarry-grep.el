@@ -2469,6 +2469,27 @@ UTF-8, the encoding of the new text, with its line ends."
       (coding-system-change-text-conversion coding 'utf-8)
     coding))
 
+(defun quarry-grep--utf-8-p (bytes)
+  "Return non-nil when BYTES, a unibyte string, hold a UTF-8 sequence.
+That is a valid one of more than one byte."
+  (let ((case-fold-search nil))
+    (string-match-p quarry-grep--utf-8-sequence bytes)))
+
+(defun quarry-grep--ambiguous-p (coding utf-8)
+  "Return non-nil when CODING may be the wrong encoding of a file.
+CODING is what the file was decoded with, UTF-8 whether its bytes hold a
+UTF-8 sequence.  Only an encoding that is ASCII or one byte per
+character can be mistaken for UTF-8 with stray bytes."
+  (and utf-8
+       (not (memq (coding-system-type coding) '(utf-8 utf-16 undecided)))))
+
+(defun quarry-grep--file-bytes (file)
+  "Return the content of FILE as it is on disk, a unibyte string."
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (insert-file-contents-literally file)
+    (buffer-string)))
+
 (defun quarry-grep--unencodable (text coding)
   "Return why CODING cannot encode TEXT, a string, or nil when it can."
   (when-let* ((pos (unencodable-char-position 0 (length text) coding nil text)))
@@ -2487,9 +2508,8 @@ when encoding the decoded text with `quarry-grep--write-coding' of
 CODING gives the bytes back exactly."
   (set-buffer-multibyte nil)
   (insert-file-contents-literally file)
-  (let ((bytes (buffer-string))
-        (utf-8 (let ((case-fold-search nil))
-                 (re-search-forward quarry-grep--utf-8-sequence nil t))))
+  (let* ((bytes (buffer-string))
+         (utf-8 (quarry-grep--utf-8-p bytes)))
     ;; Each byte becomes a character of its own, which the decoding reads.
     (set-buffer-multibyte 'to)
     (decode-coding-inserted-region (point-min) (point-max) file)
@@ -2525,10 +2545,7 @@ passed to `write-region'."
   "Write the current buffer over FILE in place, as `quarry-grep--write-region'.
 When that fails, write the bytes FILE had back and signal the error.
 The writes do not lock FILE or remove its lock: the caller holds it."
-  (let ((old (with-temp-buffer
-               (set-buffer-multibyte nil)
-               (insert-file-contents-literally file)
-               (buffer-string)))
+  (let ((old (quarry-grep--file-bytes file))
         ;; `write-region' unlocks its LOCKNAME afterwards, which would
         ;; remove the caller's lock of FILE; this name is never locked.
         (lockname (concat file ".quarry-unlocked")))
@@ -2593,28 +2610,39 @@ was.  \\`C-g' does not interrupt the writing."
                  (signal (car err) (cdr err)))))))
       (ignore-errors (unlock-file target)))))
 
-(defun quarry-grep--holds-buffer-p ()
-  "Return non-nil when the visited file holds the current buffer's text.
+(defun quarry-grep--holds-buffer-p (bytes)
+  "Return non-nil when BYTES, those of a file, are the current buffer's text.
 That is the widened buffer encoded with `buffer-file-coding-system'."
-  (let ((file buffer-file-name))
-    (condition-case nil
-        (string= (encode-coding-string
-                  (save-restriction
-                    (widen)
-                    (buffer-substring-no-properties (point-min) (point-max)))
-                  buffer-file-coding-system t)
-                 (with-temp-buffer
-                   (set-buffer-multibyte nil)
-                   (insert-file-contents-literally file)
-                   (buffer-string)))
-      (error nil))))
+  (string= (encode-coding-string
+            (save-restriction
+              (widen)
+              (buffer-substring-no-properties (point-min) (point-max)))
+            buffer-file-coding-system t)
+           bytes))
+
+(defun quarry-grep--buffer-encoding-reason ()
+  "Return why the visited file cannot be changed exactly by saving, or nil.
+The current buffer is unmodified, so its file must hold its text, else
+saving would change lines that are not replaced; and the encoding must
+not be ambiguous.  These are the checks of a file that no buffer visits.
+A buffer that holds the file's bytes as they are has no encoding to
+mistake."
+  (let ((bytes (quarry-grep--file-bytes buffer-file-name)))
+    (cond ((not (quarry-grep--holds-buffer-p bytes))
+           quarry-grep--not-round-trip)
+          ((and (not (eq (coding-system-type buffer-file-coding-system) 'raw-text))
+                (quarry-grep--ambiguous-p buffer-file-coding-system
+                                          (quarry-grep--utf-8-p bytes)))
+           quarry-grep--ambiguous))))
 
 (defun quarry-grep--replace-in-buffer (lines)
   "Replace LINES in the current buffer, which visits a file, and save it.
 LINES and the result are as for `quarry-grep--replace-lines'.  The
 changes are one undo step.  The buffer is saved without
 `before-save-hook' and `require-final-newline'.  A buffer with unsaved
-changes, or one whose encoding cannot hold a new text, is not changed.
+changes, one whose encoding cannot hold a new text, or one that saving
+would not write as the file is (`quarry-grep--buffer-encoding-reason'),
+is not changed.
 When the changes or the saving fail or are interrupted before the file
 is written, they are undone and the buffer is unmodified again; the
 error or `quit' is signalled.  Once the file was written, the changes
@@ -2640,6 +2668,8 @@ message, and a `quit' is kept in `quit-flag' for the caller."
                 (reason (cl-some (lambda (line) (quarry-grep--unencodable (nth 3 line) coding))
                                  lines)))
       ;; `save-buffer' would ask for another encoding.
+      (make-list (length lines) reason)))
+   ((when-let* ((reason (quarry-grep--buffer-encoding-reason)))
       (make-list (length lines) reason)))
    (t
     (let* ((group (prepare-change-group))
@@ -2670,7 +2700,9 @@ message, and a `quit' is kept in `quit-flag' for the caller."
                          ;; `write-file-functions' that wrote the file
                          ;; and then signalled: `save-buffer' did not
                          ;; finish, but the file holds the buffer.
-                         ((quarry-grep--holds-buffer-p)
+                         ((ignore-errors
+                            (quarry-grep--holds-buffer-p
+                             (quarry-grep--file-bytes buffer-file-name)))
                           (set-visited-file-modtime)
                           (set-buffer-modified-p nil))
                          (t
@@ -2695,9 +2727,10 @@ LINES and the result are as for `quarry-grep--replace-lines'.  The
 buffer that visits FILE is changed and saved
 \(`quarry-grep--replace-in-buffer').  Otherwise FILE is read into a
 temporary buffer (`quarry-grep--read-file') and written back with the
-coding system it was read with (`quarry-grep--write-file'); a file read
-as other than UTF-8 or UTF-16 that holds UTF-8 sequences is left alone,
-and so is one whose decoded text does not encode back to its bytes.
+coding system it was read with (`quarry-grep--write-file').  Either way
+a file read as other than UTF-8 or UTF-16 that holds UTF-8 sequences is
+left alone, and so is one whose decoded text does not encode back to its
+bytes.
 When FILE cannot be read or written, every line has the error message
 as its reason.  \\`C-g' signals `quit' while FILE is read, changed or
 saved, or while a question about its lock is asked, with nothing
@@ -2710,9 +2743,7 @@ written; it waits while FILE is written."
           (pcase-let ((`(,coding ,utf-8 ,exact) (let ((inhibit-quit nil))
                                                   (quarry-grep--read-file file))))
             (cond
-             ;; Only an encoding that is ASCII or one byte per character
-             ;; can be mistaken for UTF-8 with stray bytes.
-             ((and utf-8 (not (memq (coding-system-type coding) '(utf-8 utf-16 undecided))))
+             ((quarry-grep--ambiguous-p coding utf-8)
               ;; New UTF-8 text would be written in the other encoding.
               (make-list (length lines) quarry-grep--ambiguous))
              ((not exact)

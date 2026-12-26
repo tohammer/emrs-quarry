@@ -35,7 +35,8 @@ commands read properties and never the text.
   decoded text with the coding system it will be written with must give
   the file's bytes. Otherwise its lines are rejected ("the file does
   not read back as it is"). The ambiguity check of ADR 0022 does not
-  apply to UTF-16.
+  apply to UTF-16. Both checks hold for a file that a buffer visits as
+  well (missing there until 2026-12-26).
 - Writes inhibit the handlers that `insert-file-contents-literally`
   inhibits (compressed, encrypted, image files).
 - The target is locked with `lock-file` before writing, with `C-g`

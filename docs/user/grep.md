@@ -373,10 +373,10 @@ rejected, and its file left alone, when:
 - the file cannot be read or written;
 - the file's encoding cannot hold the new text;
 - the file is UTF-8 with a stray byte that Emacs reads as Latin-1 or
-  another 8-bit encoding;
+  another 8-bit encoding, also when a buffer visits it;
 - the file, read as Emacs reads it, does not give its bytes back when
   written, such as a file whose coding cookie says CRLF but whose lines
-  end in LF;
+  end in LF, also when a buffer visits it;
 - the buffer visits the file literally (`find-file-literally`,
   `no-conversion`, `raw-text`) and the new text is not ASCII.
 

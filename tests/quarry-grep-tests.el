@@ -4894,6 +4894,46 @@ the message of the `user-error' the command ends with, or nil."
                      '("the file does not read back as it is (encoding or line ends)")))
       (should (equal (quarry-test-grep--bytes dir "dos.txt") bytes)))))
 
+(ert-deftest quarry-test-grep-replace-apply-visited-encodings ()
+  "A buffer is saved only when that writes the file's other bytes as they are."
+  (quarry-test-grep--with-tree (dir '(("x.txt" . "")))
+    (let ((make-backup-files nil)
+          (file (expand-file-name "x.txt" dir))
+          (round-trip "the file does not read back as it is (encoding or line ends)")
+          (ambiguous "the file's encoding is ambiguous (UTF-8 mixed with other bytes)"))
+      ;; (BYTES CODING N NEW RESULT AFTER): the file visited with CODING, or
+      ;; as Emacs detects it, line N of which has `foo' replaced by NEW.
+      (pcase-dolist
+          (`(,bytes ,coding ,n ,new ,result ,after)
+           `(;; The cookie says CRLF; the lines end in LF.
+             ("-*- coding: utf-8-dos -*-\nfoo\nx\n" nil 2 "bar" ,round-trip nil)
+             ;; UTF-8 with a stray byte, which Emacs reads as Latin-1.
+             ("\xc3\xbc\nfoo\nbad \xff\n" nil 2 "b\u00e9" ,ambiguous nil)
+             ("\xc3\xbc\nfoo\n" latin-1 2 "bar" ,ambiguous nil)
+             ;; These are saved as they were read.
+             ("foo\r\nx\r\n" nil 1 "b\u00e9" nil "b\xc3\xa9\r\nx\r\n")
+             ("\xef\xbb\xbf\x66oo\nx\n" nil 1 "bar" nil "\xef\xbb\xbf\x62\x61r\nx\n")
+             ("\xff\xfe\x66\0o\0o\0\n\0\xc2\x80\n\0" nil 1 "bar" nil
+              "\xff\xfe\x62\0a\0r\0\n\0\xc2\x80\n\0")
+             ("caf\xe9\nfoo\n" nil 2 "b\u00e9" nil "caf\xe9\nb\xe9\n")
+             ;; A buffer that holds the bytes as they are.
+             ("\xc3\xbc\nfoo\nbad \xff\n" no-conversion 2 "bar" nil
+              "\xc3\xbc\nbar\nbad \xff\n")))
+        (quarry-test-grep--write-bytes dir "x.txt" bytes)
+        (let ((buffer (let ((coding-system-for-read coding))
+                        (find-file-noselect file))))
+          (with-current-buffer buffer
+            (let ((text (buffer-string)))
+              (should (equal (list bytes
+                                   (quarry-grep--replace-in-file file `((nil ,n "foo" ,new))))
+                             (list bytes (list result))))
+              (should (equal (list bytes (quarry-test-grep--bytes dir "x.txt"))
+                             (list bytes (or after bytes))))
+              (should-not (buffer-modified-p))
+              (unless after
+                (should (equal (buffer-string) text)))))
+          (kill-buffer buffer))))))
+
 (ert-deftest quarry-test-grep-replace-apply-utf-16 ()
   "A UTF-16 file is not taken for UTF-8 mixed with other bytes."
   (quarry-test-grep--with-tree (dir '(("u16.txt" . "")))

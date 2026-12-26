@@ -644,7 +644,12 @@ the same helper.
   encode (`quarry-grep--unencodable`, with the message of the temporary
   buffer path; checked before any change, so `save-buffer` never asks
   for another encoding; skipped for `undecided`, for which `save-buffer`
-  picks one). Otherwise the changes run in a change group
+  picks one). The two checks of the temporary buffer path hold here too
+  (`quarry-grep--buffer-encoding-reason`): the unmodified buffer, encoded
+  with `buffer-file-coding-system`, must give the file's bytes, and a
+  file whose encoding is ambiguous is rejected, except in a buffer that
+  holds its bytes as they are (`raw-text`), where ASCII text is exact.
+  Otherwise the changes run in a change group
   (`prepare-change-group`, `activate-change-group`, with the undo limits
   of `with-undo-amalgamate`) and, when a line changed, `save-buffer` runs
   with `before-save-hook` and `require-final-newline` bound to nil;
