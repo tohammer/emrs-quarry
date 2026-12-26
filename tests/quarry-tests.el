@@ -506,6 +506,33 @@ In a query `$', `^', `!' and \=' are syntax: `cost$' finds `xcost'."
       (quarry-test--wait (lambda () (zerop (hash-table-count quarry--instances))) 3)
       (delete-directory dir t))))
 
+(ert-deftest quarry-test-ui-space-inserts-itself ()
+  "SPC separates terms in the default UI, also when one file matches."
+  (quarry-test--with-index dir
+    (let* ((contents nil)
+           (orig (symbol-function 'completing-read)))
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (&rest args)
+                   (setq contents (apply orig args)))))
+        (should (equal (quarry-test--find-file-with-keys dir "main SPC src RET RET")
+                       (concat dir "src/main.rs")))
+        (should (equal contents "main src"))))))
+
+(ert-deftest quarry-test-ui-space-keeps-own-binding ()
+  "A binding of SPC other than Emacs's word completion is kept."
+  (quarry-test--with-index dir
+    (let* ((minibuffer-local-must-match-map
+            (make-composed-keymap
+             (define-keymap "SPC" (lambda () (interactive) (insert "main")))
+             minibuffer-local-must-match-map))
+           (contents nil)
+           (orig (symbol-function 'completing-read)))
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (&rest args)
+                   (setq contents (apply orig args)))))
+        (quarry-test--find-file-with-keys dir "src/ SPC .rs RET")
+        (should (equal contents "src/main.rs"))))))
+
 ;; A style like orderless: asks the table for all candidates of the
 ;; empty prefix and relies on `completion-regexp-list' to filter them.
 (defun quarry-test--greedy-all (_string table pred _point)

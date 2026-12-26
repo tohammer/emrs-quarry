@@ -147,6 +147,11 @@ passes NO-WAIT and gets a single probe: its async step re-queries while
 indexing runs, so its prompt opens at once and fills. Results for typed input
 during a long first walk still reflect the paths seen so far.
 
+In the prompt of the plain commands `SPC` inserts itself where it would
+run `minibuffer-complete-word`, as in the default completion UI: it
+separates terms, and completing would replace the input when one file
+matches.
+
 Both plain commands read with `default-directory` bound to the directory
 the candidates are relative to, as the consult commands do: embark's
 default action runs the command again from the prompt's directory.

@@ -606,7 +606,16 @@ style applies in the prompt."
                       ;; ignores `completion-regexp-list', list every
                       ;; file.  Buffer-local, so other minibuffers keep
                       ;; the user's styles.
-                      (setq-local completion-styles '(quarry))))
+                      (setq-local completion-styles '(quarry))
+                      ;; SPC separates the terms of a query; by default
+                      ;; it completes, which replaces the input when one
+                      ;; file matches.  A UI's own binding stays.
+                      (when (eq (keymap-lookup (current-local-map) "SPC")
+                                'minibuffer-complete-word)
+                        (let ((map (make-sparse-keymap)))
+                          (set-keymap-parent map (current-local-map))
+                          (keymap-set map "SPC" #'self-insert-command)
+                          (use-local-map map)))))
                  (completing-read prompt table nil 'confirm nil history)))
          ;; With `confirm', RET accepts the input as typed.  When it
          ;; names no file but completes to exactly one, visit that one
