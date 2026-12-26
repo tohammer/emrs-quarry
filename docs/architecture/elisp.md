@@ -91,7 +91,7 @@ own message, as there is none in `quarry--failures`.
 
 ## Completion on the Elisp side
 
-`quarry--table` returns a completion table with category `project-file`,
+`quarry--table` returns a completion table with category `multi-category`,
 `identity` sort functions, and the whole input as the query. Completion UIs
 call the table several times per keystroke, so each table keeps its last
 four results in a cache keyed by (string, record, epoch, limit, highlight,
@@ -99,9 +99,25 @@ match style). A change event increments the epoch, which invalidates
 cached results. Highlighting copies each path and adds, at the positions
 of term N, face N of `quarry-match-faces` (modulo their number).
 
+`quarry--candidate` makes the candidates of all four file commands. Each
+carries its absolute file name in the text property `multi-category`, as
+`(file . NAME)`, the convention of consult's `consult--multi` that
+embark, marginalia and nerd-icons-completion know. So embark acts on the
+file `RET` visits. The category `project-file` would not do: embark
+expands such a candidate against the root of the project that is current
+in the prompt, which is another directory for a prompt below a
+subdirectory, and a wrong one for a name that starts with `~/`.
+marginalia takes the root from the prompt, where quarry shows the
+project's name. A file name that `substitute-in-file-name` would change
+(a directory `~`, a `$HOME` in a name) is quoted with `/:`, since embark
+types the name into the prompt of the action. `quarry--table` and the
+consult step take the base directory as the caller spells it, so names
+below a symlinked directory keep that spelling. Input that is not a
+candidate has no such property, and embark offers no file actions on it.
+
 The `quarry` completion style hands the input to the table unchanged and
 returns its result as is. `quarry-find-file` binds
-`completion-category-overrides` for the `project-file` category and sets
+`completion-category-overrides` for the category and sets
 `completion-styles` to `(quarry)` buffer-locally in its minibuffer, so
 only that style applies during its prompt (ADR 0005). Remote projects and a prefix
 argument defer to `project-find-file`, in `quarry-consult-find-file` too.
@@ -131,9 +147,19 @@ passes NO-WAIT and gets a single probe: its async step re-queries while
 indexing runs, so its prompt opens at once and fills. Results for typed input
 during a long first walk still reflect the paths seen so far.
 
+In the prompt of the plain commands `SPC` inserts itself where it would
+run `minibuffer-complete-word`, as in the default completion UI: it
+separates terms, and completing would replace the input when one file
+matches.
+
+Both plain commands read with `default-directory` bound to the directory
+the candidates are relative to, as the consult commands do: embark's
+default action runs the command again from the prompt's directory.
+
 `quarry-find-file` reads with require-match `confirm` and history
-`quarry-file-history`; input that is not an indexed path but completes to
-exactly one is visited as that file.
+`quarry-file-history`; input that names no existing file but completes to
+exactly one is visited as that file. Input that names a file visits it,
+also when it reads as a query for another one (`cost$`).
 
 `quarry-mode-map` binds the remap of `project-find-file` directly to the
 value of `quarry-find-file-command` (`quarry-find-file` or
@@ -147,7 +173,8 @@ and menus show the key of the command it remaps to (ADR 0009).
 
 `project-files` is overridden by an `:around` method that applies only with
 `quarry-mode` and `quarry-provide-project-files`, for the whole root of a
-local project that has a running instance. It collects the `:files` stream
+local project that has a running instance whose watcher works: without
+one only the prompts rescan, so the index would be stale here. It collects the `:files` stream
 with `emrs-call-stream-sync`, which waits on the module's pipe only, so
 the filters of other processes do not run inside `project-files`
 (timers do; emrs ADR 0003), and falls back to the next method on timeout
@@ -203,7 +230,7 @@ signals a `user-error` when consult cannot be loaded or lacks
 `consult--async-pipeline`.
 After the same remote and prefix-argument fallback and
 `quarry--prepare` with NO-WAIT (one probe, no wait for a first page), it
-reads with category `project-file`, no sorting,
+reads with category `multi-category`, no sorting,
 require-match `t` (a candidate must be chosen, a new file cannot be
 visited) and history `quarry-consult-history`, and visits the root plus
 the chosen path.

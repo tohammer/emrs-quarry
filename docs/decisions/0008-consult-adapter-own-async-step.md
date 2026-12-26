@@ -37,6 +37,11 @@ results into it were compared:
   catch that when `tests/run-ert.sh` finds consult through
   `PROJDEX_TEST_LOAD_PATH`, and are skipped otherwise. (Corrected
   2026-10-09: the step tests do not load consult.)
+- Text properties of consult's candidates are internals too, and can
+  change without an error: consult 3.9 renamed `consult--prefix-group` to
+  `consult--group`, and the live grep lost its file headings. (Added
+  2026-12-26.) quarry therefore uses its own properties and functions
+  where it can, and the tests check what such a function returns.
 - `consult--async-split` hands the user's completion styles only the
   filter part of the input (after the second separator, empty with split
   style `none`), so they never re-filter projdex's ranking. This meets

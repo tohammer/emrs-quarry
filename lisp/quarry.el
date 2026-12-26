@@ -313,17 +313,48 @@ term N gets face N of `quarry-match-faces', modulo their number."
                                         nil copy))
     copy))
 
-(defun quarry--table (target &optional dir)
+(defun quarry--candidate-base (target dir)
+  "Return the directory the paths of TARGET below DIR are relative to.
+TARGET is a project root or a one-shot record, DIR nil or a directory
+relative to the root."
+  (concat (if (stringp target) (quarry--root target) (quarry--rec-root target))
+          dir))
+
+(defun quarry--candidate (path positions groups base)
+  "Return a completion candidate for PATH, a file relative to BASE.
+It is a copy, as completion UIs may add properties in place, and is
+highlighted with `quarry--highlight' when there are POSITIONS, with
+GROUPS.  The property `multi-category' names the file: packages that act
+on a candidate or annotate it, such as embark and marginalia, take the
+file from there, for the category of the same name.  With the category
+`project-file' they would expand PATH against the root of the project
+that is current in the prompt, which need not be BASE."
+  (let ((candidate (if positions
+                       (quarry--highlight path positions groups)
+                     (copy-sequence path)))
+        (file (concat base path)))
+    ;; embark types the file into the prompt of its action, where a
+    ;; directory `~' or a `$HOME' in the name would be expanded.
+    (unless (equal (substitute-in-file-name file) file)
+      (setq file (file-name-quote file)))
+    (unless (equal candidate "")
+      (put-text-property 0 1 'multi-category (cons 'file file) candidate))
+    candidate))
+
+(defun quarry--table (target &optional dir base)
   "Return a completion table for the files of TARGET.
 TARGET is a project root or a one-shot record.  With DIR, a directory
 relative to the root, the candidates are the files below it, relative
-to it.  The whole input is the query; the candidates keep the order of
-the index.  Results are cached per input, instance, epoch, limit,
-highlighting and match style; replies of a still indexing instance are
-not cached.  When the instance cannot be started or failed, or a
+to it.  BASE is that directory's absolute name, as the caller spells
+it; it defaults to DIR below the root.  Each candidate names its file
+below BASE (see `quarry--candidate').  The whole input is the query;
+the candidates keep the order of the index.  Results are cached per
+input, instance, epoch, limit, highlighting and match style; replies of
+a still indexing instance are not cached.  When the instance cannot be started or failed, or a
 one-shot instance has ended, the table reports it once and has no
 candidates from then on."
-  (let ((cache nil)
+  (let ((base (or base (quarry--candidate-base target dir)))
+        (cache nil)
         (warned nil)
         (failed nil))
     (cl-flet ((results (string)
@@ -365,7 +396,7 @@ candidates from then on."
       (lambda (string pred action)
         (pcase action
           ('metadata
-           '(metadata (category . project-file)
+           '(metadata (category . multi-category)
                       (display-sort-function . identity)
                       (cycle-sort-function . identity)))
           (`(boundaries . ,_) nil)
@@ -373,10 +404,8 @@ candidates from then on."
            (let ((highlight (and quarry-highlight t)))
              (cl-loop for (path positions groups) in (results string)
                       when (or (null pred) (funcall pred path))
-                      collect (if (and highlight positions)
-                                  (quarry--highlight path positions groups)
-                                ;; UIs may add properties in place.
-                                (copy-sequence path)))))
+                      collect (quarry--candidate path (and highlight positions)
+                                                 groups base))))
           (_
            (let ((paths (cl-loop for (path . _) in (results string)
                                  when (or (null pred) (funcall pred path))
@@ -555,14 +584,17 @@ target with `emrs-stop' when their prompt ends."
             (emrs-stop (quarry--rec-instance rec))))
         (cons rec nil))))))
 
-(defun quarry--read-file (prompt target dir history)
-  "Read a file of TARGET with PROMPT and HISTORY; return its path.
-TARGET and DIR are as for `quarry--table'; the path is relative to the
-root, or to DIR when given.  Only the `quarry' completion style applies
-in the prompt."
-  (let* ((completion-category-overrides
-          (cons '(project-file (styles quarry)) completion-category-overrides))
-         (table (quarry--table target dir))
+(defun quarry--read-file (prompt target dir rel history)
+  "Read a file of TARGET below DIR with PROMPT and HISTORY; return its path.
+TARGET and REL are as for `quarry--table', DIR is the absolute name of
+the directory the path is relative to.  `default-directory' is DIR during
+the read, so that a command run again from the prompt, as embark's
+default action does, finds the same files.  Only the `quarry' completion
+style applies in the prompt."
+  (let* ((default-directory dir)
+         (completion-category-overrides
+          (cons '(multi-category (styles quarry)) completion-category-overrides))
+         (table (quarry--table target rel dir))
          (path (minibuffer-with-setup-hook
                    ;; Appended, so it runs after UIs that set styles in
                    ;; their own setup hook (fido-mode sets `flex').
@@ -574,12 +606,25 @@ in the prompt."
                       ;; ignores `completion-regexp-list', list every
                       ;; file.  Buffer-local, so other minibuffers keep
                       ;; the user's styles.
-                      (setq-local completion-styles '(quarry))))
+                      (setq-local completion-styles '(quarry))
+                      ;; SPC separates the terms of a query; by default
+                      ;; it completes, which replaces the input when one
+                      ;; file matches.  A UI's own binding stays.
+                      (when (eq (keymap-lookup (current-local-map) "SPC")
+                                'minibuffer-complete-word)
+                        (let ((map (make-sparse-keymap)))
+                          (set-keymap-parent map (current-local-map))
+                          (keymap-set map "SPC" #'self-insert-command)
+                          (use-local-map map)))))
                  (completing-read prompt table nil 'confirm nil history)))
          ;; With `confirm', RET accepts the input as typed.  When it
-         ;; is not a file of the index but completes to exactly one,
-         ;; visit that one rather than a new file.
-         (match (and (not (equal path "")) (funcall table path nil nil))))
+         ;; names no file but completes to exactly one, visit that one
+         ;; rather than a new file.  Input that names a file means that
+         ;; file: as a query, `cost$' would find only `xcost'.
+         (match (and (not (equal path ""))
+                     (let ((file (concat dir path)))
+                       (or (not (file-exists-p file)) (file-directory-p file)))
+                     (funcall table path nil nil))))
     (if (stringp match) match path)))
 
 ;;;###autoload
@@ -594,7 +639,7 @@ with INCLUDE-ALL."
         (project-find-file include-all)
       (quarry--prepare root)
       (let ((path (quarry--read-file (format "Find file in %s: " (project-name project))
-                                     root nil 'quarry-file-history)))
+                                     root root nil 'quarry-file-history)))
         ;; Not `expand-file-name': a path like "~/x" must stay below ROOT.
         (find-file (concat root path))))))
 
@@ -615,7 +660,7 @@ DIR."
          (path (unwind-protect
                    (quarry--read-file (format "Find file in %s: "
                                               (abbreviate-file-name dir))
-                                      (car target) (cdr target)
+                                      (car target) dir (cdr target)
                                       'quarry-directory-file-history)
                  (unless (stringp (car target))
                    (emrs-stop (quarry--rec-instance (car target)))))))
@@ -627,7 +672,9 @@ DIR."
 (defun quarry--files-applicable-p (project dirs)
   "Return the root record when `project-files' of PROJECT in DIRS is served.
 That needs `quarry-mode', `quarry-provide-project-files', DIRS nil or
-the project root alone, a local root and a starting or running instance."
+the project root alone, a local root and a starting or running instance
+that is watching: without a watcher nothing keeps the index up to date
+between the prompts, which rescan."
   (and (bound-and-true-p quarry-mode)
        quarry-provide-project-files
        (let ((root (quarry--root (project-root project))))
@@ -637,6 +684,7 @@ the project root alone, a local root and a starting or running instance."
                        (equal (quarry--root (car dirs)) root)))
               (let ((rec (quarry--lookup root)))
                 (and rec
+                     (quarry--rec-watching rec)
                      (memq (emrs-instance-state (quarry--rec-instance rec))
                            '(starting running))
                      rec))))))

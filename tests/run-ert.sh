@@ -44,13 +44,23 @@ cp lisp/*.el "$out/"
 if [ -n "${EMRS_MODULE_FILE:-}" ]; then
     cp "$EMRS_MODULE_FILE" "$out/quarry-module.${EMRS_MODULE_FILE##*.}"
 else
+    # Where cargo built it: CARGO_TARGET_DIR or the build.target-dir of a
+    # Cargo configuration can name another directory than target/.
+    target_dir=$(cargo metadata --no-deps --format-version 1 |
+        sed -n 's|.*"target_directory":"\([^"]*\)".*|\1|p')
+    found=
     for ext in so dylib dll; do
-        for built in "target/debug/libquarry.$ext" "target/debug/quarry.$ext"; do
+        for built in "$target_dir/debug/libquarry.$ext" "$target_dir/debug/quarry.$ext"; do
             if [ -f "$built" ]; then
                 cp "$built" "$out/quarry-module.$ext"
+                found=yes
             fi
         done
     done
+    if [ -z "$found" ]; then
+        echo "run-ert.sh: no module found in $target_dir/debug" >&2
+        exit 1
+    fi
 fi
 # Extra load-path directories, colon-separated, e.g. for consult,
 # compat and wgrep.  They become the positional parameters, as -L arguments.

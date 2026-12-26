@@ -65,35 +65,34 @@ Passed to `consult--async-throttle' as its throttle delay."
 
 ;;;; The async step
 
-(defun quarry-consult--candidates (reply)
-  "Return the candidates of REPLY, a `:query' reply.
-They are copies of its paths, highlighted with `quarry--highlight'
-where positions are present, the same strings `quarry--table' returns."
+(defun quarry-consult--candidates (reply base)
+  "Return the candidates of REPLY, a `:query' reply for files below BASE.
+They are the strings `quarry--table' returns, made by
+`quarry--candidate'."
   (let ((positions (plist-get reply :positions))
         (groups (plist-get reply :groups)))
     (cl-loop for path in (plist-get reply :paths)
              for pos = (pop positions)
              for group = (pop groups)
-             collect (if pos
-                         (quarry--highlight path pos group)
-                       ;; UIs may add properties in place.
-                       (copy-sequence path)))))
+             collect (quarry--candidate path pos group base))))
 
 (defvar quarry-consult-directory-history nil
   "Minibuffer history of `quarry-consult-find-file-in-directory'.")
 
-(defun quarry-consult--async (root &optional dir)
+(defun quarry-consult--async (root &optional dir base)
   "Return a consult async step that queries the index of ROOT.
 ROOT is a project root or a one-shot record, as `quarry-query-async'
 takes; DIR, a directory relative to the root, limits the query to the
-paths below it.
+paths below it.  BASE is the absolute name of the directory the paths
+are relative to, by default DIR below the root.
 See `consult--async-pipeline' for the protocol.  Each new input string
 is sent with `quarry-query-async'; the call it supersedes is cancelled.
 The reply replaces the candidates.  While the instance indexes, the
 current input is sent again every `quarry-consult-refresh-interval'
 seconds.  The first error is reported with `message'."
   (lambda (sink)
-    (let ((input nil)                   ; current input, nil when none
+    (let ((base (or base (quarry--candidate-base root dir)))
+          (input nil)                   ; current input, nil when none
           (call nil)                    ; pending call
           (serial 0)                    ; number of the pending call
           (timer nil)                   ; re-query timer
@@ -127,7 +126,7 @@ seconds.  The first error is reported with `message'."
            (receive (reply err)
              (cond
               ((null err)
-               (let ((candidates (quarry-consult--candidates reply)))
+               (let ((candidates (quarry-consult--candidates reply base)))
                  ;; Flush only now, so that the old candidates stay
                  ;; until the new ones arrive.
                  (funcall sink 'flush)
@@ -185,7 +184,8 @@ seconds.  The first error is reported with `message'."
 (defun quarry-consult--read (prompt target dir rel history)
   "Read a file path with PROMPT in a consult prompt and return it.
 TARGET and REL are as for `quarry-consult--async', which supplies the
-candidates; REL limits them to a directory.  `default-directory' is DIR
+candidates; REL limits them to a directory.  DIR is the absolute name
+of the directory the path is relative to, and `default-directory'
 during the read.  HISTORY is the symbol of the history variable."
   (let ((default-directory dir))
     (consult--read
@@ -193,11 +193,11 @@ during the read.  HISTORY is the symbol of the history variable."
       (consult--async-split)
       (consult--async-throttle quarry-consult-input-throttle
                                quarry-consult-input-debounce)
-      (quarry-consult--async target rel)
+      (quarry-consult--async target rel dir)
       (consult--async-indicator)
       (consult--async-refresh))
      :prompt prompt
-     :category 'project-file
+     :category 'multi-category
      :sort nil
      :require-match t
      :history `(:input ,history)

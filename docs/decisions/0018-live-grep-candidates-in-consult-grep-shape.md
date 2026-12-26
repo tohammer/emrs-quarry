@@ -27,16 +27,25 @@ shape from the service's file items, and the commands read them with
 `consult--grep-state` (preview and jump), `consult--prefix-group`
 (grouping by file) and `consult--lookup-member`.
 
+Changed 2026-12-26: grouping uses quarry's own function
+`quarry-consult-grep--group` and property `quarry-consult-grep--path`.
+consult 3.9 renamed its property to `consult--group`; with a candidate
+that has only the old one, `consult--prefix-group` returned no title and
+cut off the first character of the path. The own pair works with every
+consult from 2.0 on, and nothing else in consult or embark reads the
+property.
+
 ## Consequences
 
 - Preview, grouping, `embark-export` to a `grep-mode` buffer, wgrep on
   that buffer and Doom's `C-c C-e` work as for `consult-ripgrep`,
   without code in quarry.
-- quarry depends on more consult internals than ADR 0008 named: the two
-  functions above and the way `consult--grep-position` reads a candidate
-  (the file name ends at the first change of `face`, the line number at
-  the next, and every stretch of the text with a `face` counts as a
-  match unless the face list holds `consult-grep-context`). A test feeds
+- quarry depends on more consult internals than ADR 0008 named:
+  `consult--grep-state`, `consult--lookup-member` and the way
+  `consult--grep-position` reads a candidate (the file name ends at the
+  first change of `face`, the line number at the next, and every stretch
+  of the text with a `face` counts as a match unless the face list holds
+  `consult-grep-context`). A test feeds
   a candidate the step made to `consult--grep-position`; it runs only
   when `tests/run-ert.sh` finds consult.
 - `embark-export` gives a `grep-mode` buffer, not a `*quarry-grep*`

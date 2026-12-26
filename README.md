@@ -20,7 +20,8 @@ outside the Emacs thread.
 
 ## Status
 
-Version 0.1.0, built and used on Linux with Emacs 31.1 in Doom Emacs.
+The latest release is 0.2.0; `master` is on the way to 0.3.0. Built and
+used on Linux with Emacs 31.1 in Doom Emacs.
 Each release has a prebuilt module for Linux and Apple-silicon Macs,
 which emrs's installer downloads; elsewhere, and for `master`, it builds
 the module with cargo.
@@ -38,7 +39,7 @@ the module with cargo.
 | Grep in a terminal frame | tested |
 | Grep in a GUI frame, its faces in any theme | untested |
 | Replace (`R`) | ERT suite and benchmark only |
-| Live grep | consult 3.7 only |
+| Live grep | ERT suite with consult 2.0 to 3.10; used by hand with 3.7 only |
 
 ## Quick start
 
@@ -297,7 +298,8 @@ characters get a face of their own (`quarry-match-0` to
 Your `completion-styles` (orderless, flex, ...) do not apply inside
 quarry's prompts; other prompts are unaffected. In the default
 completion UI, `TAB` completes the input when exactly one file matches,
-and `RET` on input that matches exactly one file visits it.
+and `RET` on input that matches exactly one file visits it, unless the
+input itself names a file.
 
 ### consult prompt
 
@@ -360,7 +362,7 @@ With `(setq quarry-provide-project-files t)` and `quarry-mode` on,
 `project-files` is answered from the index instead of `git ls-files` or
 `find`. This speeds up commands built on it, such as
 `project-find-regexp`. It applies to local projects whose index is
-running, for the whole project root; otherwise, and after
+running and watched, for the whole project root; otherwise, and after
 `quarry-files-timeout` seconds, the normal method runs.
 
 For your own front end, `quarry-query` and `quarry-query-async` return a
