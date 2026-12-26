@@ -378,16 +378,23 @@ Compared with `project-files`:
 - `project-vc-ignores` does not apply; use `quarry-ignores`.
 - `.gitignore`, `.ignore`, `.git/info/exclude` and your global git
   excludes apply, also outside git repositories and from directories
-  above the root.
+  above the root (above its target, if the root is a symbolic link).
+- In a linked worktree or a submodule the `info/exclude` of its git
+  directory applies. That file is not watched: after changing it, or an
+  ignore file above the root, run `quarry-rescan`.
 - `.git`, `.hg`, `.svn` and `.jj` are never walked.
-- Symbolic links to directories are not followed.
-- Hidden files are included unless `quarry-include-hidden` is nil.
+- Symbolic links to directories are not followed. A link to a file
+  outside the project or in an ignored directory notices that the file
+  appeared or went at the next change inside the project.
+- Hidden files are included unless `quarry-include-hidden` is nil; then a
+  line such as `!.github` in an ignore file does not bring one back.
 - File names that are not valid UTF-8 and unreadable directories are
   skipped; `quarry-status` counts them.
 
 Created, deleted and renamed files show up in the next query, about
 100 ms after the change. A changed ignore file makes quarry walk the
-project again in the background.
+project again in the background, and so does a project directory that was
+deleted or renamed and then created anew.
 
 ### Speed
 

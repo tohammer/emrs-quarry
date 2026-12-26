@@ -8,7 +8,11 @@
 //! - `.gitignore`, `.ignore`, `.git/info/exclude` and the global git excludes apply even outside a git
 //!   repository (`require_git(false)`), including such files in directories above the root (as the `ignore`
 //!   crate does for `parents(true)`).
-//! - Hidden files are included unless `include_hidden` is false.
+//! - In a linked worktree or a submodule `.git` is a file that names the git directory. The `ignore` crate does not
+//!   look into it without `require_git`, so [`LinkedExcludes`] adds the `info/exclude` found there. A `!negation` in
+//!   that file cannot bring back what other rules exclude.
+//! - Hidden files are included unless `include_hidden` is false; then an ignore file cannot bring one back
+//!   (`!.github`).
 //! - Directories named `.git`, `.hg`, `.svn`, `.jj` are never walked, at any depth. A plain *file* with such a
 //!   name (e.g. the `.git` pointer file of a worktree) is a normal file.
 //! - `ignores` are extra gitignore-syntax lines relative to the root. They are compiled into one
@@ -23,8 +27,8 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::{WalkBuilder, WalkState};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 /// Version control directories that are never walked.
@@ -33,8 +37,16 @@ pub const VCS_DIRS: [&str; 4] = [".git", ".hg", ".svn", ".jj"];
 /// Maximum number of paths per batch passed to the callback.
 pub const BATCH_SIZE: usize = 1000;
 
-/// Called with the root-relative path of every directory a walk descends into (see [`walk_dirs`]).
-pub type OnDir = Arc<dyn Fn(&str) + Send + Sync>;
+/// Called with the root-relative path of a directory or symbolic link (see [`Visitor`]).
+pub type OnPath = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Told about what a walk meets, from several threads (see [`walk_dirs`]).
+pub struct Visitor {
+    /// Every directory below the start directory that the walk descends into, before its contents are listed.
+    pub on_dir: OnPath,
+    /// Every symbolic link that is not excluded, before its target is looked at.
+    pub on_link: OnPath,
+}
 
 #[derive(Debug, Clone)]
 pub struct WalkConfig {
@@ -92,6 +104,91 @@ pub(crate) fn rel_string(root: &Path, path: &Path) -> Option<String> {
     Some(out)
 }
 
+/// The `info/exclude` that applies in `dir` when `<dir>/.git` is a file naming the git directory: for a linked
+/// worktree that of the main repository, for a submodule its own. `None` if `.git` is no such file.
+fn linked_exclude_file(dir: &Path) -> Option<PathBuf> {
+    let link = dir.join(".git");
+    if !link.is_file() {
+        return None;
+    }
+    let first_line = |file: &Path| {
+        let text = std::fs::read_to_string(file).ok()?;
+        text.lines().next().map(str::to_string)
+    };
+    let line = first_line(&link)?;
+    // Both paths may be relative, each to the place it was read from.
+    let git_dir = dir.join(line.strip_prefix("gitdir:")?.trim_start());
+    let common = first_line(&git_dir.join("commondir")).map_or_else(|| git_dir.clone(), |line| git_dir.join(line));
+    Some(common.join("info").join("exclude"))
+}
+
+/// The rules of [`linked_exclude_file`] for a walk: collected as the walk enters directories, because they apply to
+/// what is below the directory.
+struct LinkedExcludes {
+    root: PathBuf,
+    canonical: PathBuf,
+    /// Directories with such rules, the deepest first; those above the root (with `true`) come last and are named
+    /// by their canonical path.
+    sets: RwLock<Vec<(PathBuf, bool, Gitignore)>>,
+    /// Whether `sets` has any; nearly always false, since git's own `info/exclude` has only comments.
+    any: AtomicBool,
+    /// Decides about a path these rules exclude, since `.ignore` and `.gitignore` files go first.
+    rules: Mutex<IgnoreRules>,
+}
+
+impl LinkedExcludes {
+    /// For a walk of `start`, which is `root` or below it.
+    fn new(rules: IgnoreRules, start: &Path) -> Self {
+        let root = rules.root.clone();
+        let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
+        let linked = LinkedExcludes {
+            sets: RwLock::default(),
+            any: AtomicBool::new(false),
+            rules: Mutex::new(rules),
+            root,
+            canonical,
+        };
+        for dir in linked.canonical.ancestors().skip(1) {
+            linked.enter(dir, true);
+        }
+        for dir in start.ancestors().take_while(|dir| dir.starts_with(&linked.root)) {
+            linked.enter(dir, false);
+        }
+        linked
+    }
+
+    /// The walk is about to list `dir`.
+    fn enter(&self, dir: &Path, above: bool) {
+        let Some(rules) = linked_exclude_file(dir).and_then(|file| load_file(dir, &file)) else { return };
+        if rules.is_empty() {
+            return;
+        }
+        let mut sets = self.sets.write().unwrap_or_else(|e| e.into_inner());
+        sets.push((dir.to_path_buf(), above, rules));
+        sets.sort_by_key(|(dir, above, _)| (*above, std::cmp::Reverse(dir.components().count())));
+        self.any.store(true, Ordering::Release);
+    }
+
+    fn is_ignored(&self, path: &Path, is_dir: bool) -> bool {
+        if !self.any.load(Ordering::Acquire) {
+            return false;
+        }
+        let Ok(rel) = path.strip_prefix(&self.root) else { return false };
+        let canonical = self.canonical.join(rel);
+        let excluded = {
+            let sets = self.sets.read().unwrap_or_else(|e| e.into_inner());
+            let mut matches = sets.iter().filter_map(|(dir, above, rules)| {
+                let path = if *above { &canonical } else { path };
+                (*above || path.starts_with(dir)).then(|| rules.matched(path, is_dir))
+            });
+            matches.find(|m| !m.is_none()).is_some_and(|m| m.is_ignore())
+        };
+        excluded
+            && rel_string(&self.root, path)
+                .is_none_or(|rel| self.rules.lock().unwrap_or_else(|e| e.into_inner()).is_ignored(&rel, is_dir))
+    }
+}
+
 /// The rules both kinds of walk share.
 struct Rules {
     root: PathBuf,
@@ -99,20 +196,15 @@ struct Rules {
     use_ignore_files: bool,
     extra: Gitignore,
     types: Option<ignore::types::Types>,
-    /// With `include_hidden` false: also reject every entry whose name starts with a dot in the entry check.
-    /// The `ignore` crate does not treat a file as hidden when a selected file type whitelists it, so with
-    /// `types` its own rule lets `.hidden.txt` through. False for the index, which has no types.
-    reject_dot_names: bool,
     /// Consulted for entries that passed every other rule (not for the walk's start directory).
     filter: Option<EntryFilter>,
-    on_dir: Option<OnDir>,
+    on_dir: Option<OnPath>,
 }
 
 /// The configured walk builder: the one implementation of the rules (the index's parallel walk, the test
 /// reference walk and [`walker`]).
 fn make_builder_from(rules: Rules, start: &Path) -> WalkBuilder {
-    let Rules { root, include_hidden, use_ignore_files, extra, types, reject_dot_names, filter, on_dir } = rules;
-    let reject_dot_names = reject_dot_names && !include_hidden;
+    let Rules { root, include_hidden, use_ignore_files, extra, types, filter, on_dir } = rules;
     let mut b = WalkBuilder::new(start);
     b.hidden(!include_hidden)
         .parents(use_ignore_files)
@@ -126,6 +218,8 @@ fn make_builder_from(rules: Rules, start: &Path) -> WalkBuilder {
     if let Some(types) = types {
         b.types(types);
     }
+    let linked = use_ignore_files
+        .then(|| LinkedExcludes::new(IgnoreRules::with_extra(root.clone(), include_hidden, extra.clone()), start));
     let extra = Arc::new(extra);
     // `filter_entry` runs after the `ignore` crate's own rules (hidden, ignore files, types) and before a
     // directory's contents are read, so `on_dir` sees exactly the directories the walk descends into, before it
@@ -138,26 +232,33 @@ fn make_builder_from(rules: Rules, start: &Path) -> WalkBuilder {
         if is_dir && entry.file_name().to_str().is_some_and(|n| VCS_DIRS.contains(&n)) {
             return false;
         }
-        if reject_dot_names && entry.file_name().as_encoded_bytes().first() == Some(&b'.') {
+        // The `ignore` crate does not treat an entry as hidden when an ignore file or a selected file type
+        // whitelists it, so its own rule lets `.github` with `!.github`, or `.hidden.txt`, through.
+        if !include_hidden && entry.file_name().as_encoded_bytes().first() == Some(&b'.') {
             return false;
         }
         if extra.matched(entry.path(), is_dir).is_ignore() {
             return false;
         }
+        if linked.as_ref().is_some_and(|linked| linked.is_ignored(entry.path(), is_dir)) {
+            return false;
+        }
         // The relative path is built only when somebody asks for it: the index's walk needs it for
         // directories alone.
         let on_dir = if is_dir { on_dir.as_ref() } else { None };
-        if filter.is_none() && on_dir.is_none() {
-            return true;
+        if filter.is_some() || on_dir.is_some() {
+            let rel = rel_string(&root, entry.path());
+            if let (Some(filter), Some(rel)) = (&filter, &rel)
+                && !filter(rel, is_dir)
+            {
+                return false;
+            }
+            if let (Some(on_dir), Some(rel)) = (on_dir, &rel) {
+                on_dir(rel);
+            }
         }
-        let Some(rel) = rel_string(&root, entry.path()) else { return true };
-        if let Some(filter) = &filter
-            && !filter(&rel, is_dir)
-        {
-            return false;
-        }
-        if let Some(on_dir) = on_dir {
-            on_dir(&rel);
+        if let Some(linked) = linked.as_ref().filter(|_| is_dir) {
+            linked.enter(entry.path(), false);
         }
         true
     });
@@ -165,14 +266,13 @@ fn make_builder_from(rules: Rules, start: &Path) -> WalkBuilder {
 }
 
 /// The index's walk builder (shared by the parallel walk and the test reference walk).
-fn make_builder(config: &WalkConfig, start: &Path, extra: Gitignore, on_dir: Option<OnDir>) -> WalkBuilder {
+fn make_builder(config: &WalkConfig, start: &Path, extra: Gitignore, on_dir: Option<OnPath>) -> WalkBuilder {
     let rules = Rules {
         root: config.root.clone(),
         include_hidden: config.include_hidden,
         use_ignore_files: true,
         extra,
         types: None,
-        reject_dot_names: false,
         filter: None,
         on_dir,
     };
@@ -217,7 +317,6 @@ pub fn walker(options: &WalkOptions, filter: Option<EntryFilter>) -> Result<igno
         use_ignore_files: options.use_ignore_files,
         extra,
         types: options.types.clone(),
-        reject_dot_names: true,
         filter,
         on_dir: None,
     };
@@ -274,8 +373,8 @@ pub fn walk(
     walk_dirs(config, dir, is_cancelled, on_batch, None)
 }
 
-/// [`walk`], also calling `on_dir` (from several threads) with the root-relative path of every directory below
-/// the start directory that the walk descends into: not ignored, not a VCS directory, not hidden when
+/// [`walk`], also telling `visitor` about directories and symbolic links. The directories are those below the
+/// start directory that the walk descends into: not ignored, not a VCS directory, not hidden when
 /// `include_hidden` is false, not a symbolic link, valid UTF-8. It is called before the directory's contents
 /// are listed. The start directory itself is not reported.
 pub fn walk_dirs(
@@ -283,7 +382,7 @@ pub fn walk_dirs(
     dir: Option<&Path>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
     on_batch: &(dyn Fn(Vec<String>) + Sync),
-    on_dir: Option<OnDir>,
+    visitor: Option<Visitor>,
 ) -> Result<WalkStats, String> {
     let started = Instant::now();
     let extra = build_extra(config)?;
@@ -303,10 +402,11 @@ pub fn walk_dirs(
     let skipped = AtomicUsize::new(0);
     let cancelled = AtomicBool::new(false);
     let root = config.root.as_path();
+    let (on_dir, on_link) = visitor.map_or((None, None), |v| (Some(v.on_dir), Some(v.on_link)));
 
     make_builder(config, &start, extra, on_dir).build_parallel().run(|| {
         let mut batcher = Batcher { buf: Vec::new(), on_batch, cancelled: &cancelled };
-        let (files, skipped, cancelled) = (&files, &skipped, &cancelled);
+        let (files, skipped, cancelled, on_link) = (&files, &skipped, &cancelled, &on_link);
         Box::new(move |res| {
             if cancelled.load(Ordering::Relaxed) || is_cancelled() {
                 cancelled.store(true, Ordering::Relaxed);
@@ -317,6 +417,13 @@ pub fn walk_dirs(
                     skipped.fetch_add(1, Ordering::Relaxed);
                 }
                 Ok(entry) => {
+                    if let Some(on_link) = on_link
+                        && entry.depth() > 0
+                        && entry.path_is_symlink()
+                        && let Some(rel) = rel_string(root, entry.path())
+                    {
+                        on_link(&rel);
+                    }
                     if entry.depth() > 0 && is_file_entry(&entry) {
                         match rel_string(root, entry.path()) {
                             Some(rel) => {
@@ -347,6 +454,14 @@ struct DirRules {
     ignore: Option<Gitignore>,
     gitignore: Option<Gitignore>,
     exclude: Option<Gitignore>,
+    /// The rules of [`linked_exclude_file`], which the crate does not load.
+    linked: Option<Gitignore>,
+}
+
+impl DirRules {
+    fn any_exclude(&self) -> &Option<Gitignore> {
+        if self.exclude.is_some() { &self.exclude } else { &self.linked }
+    }
 }
 
 fn load_file(dir: &Path, file: &Path) -> Option<Gitignore> {
@@ -363,6 +478,7 @@ fn load_dir_rules(dir: &Path) -> DirRules {
         ignore: load_file(dir, &dir.join(".ignore")),
         gitignore: load_file(dir, &dir.join(".gitignore")),
         exclude: load_file(dir, &dir.join(".git").join("info").join("exclude")),
+        linked: linked_exclude_file(dir).and_then(|file| load_file(dir, &file)),
     }
 }
 
@@ -370,7 +486,8 @@ fn load_dir_rules(dir: &Path) -> DirRules {
 ///
 /// Mirrors the walker: the path is ignored if it or any ancestor directory is excluded by the hidden rule, the
 /// VCS directory rule, the extra `ignores`, or the ignore files. Ignore files are read from disk on every call,
-/// from each ancestor directory of the path including the directories above the root (like `parents(true)`).
+/// from each ancestor directory of the path including the directories above the root (like `parents(true)`: when
+/// the root is reached through a symbolic link, those above the directory it leads to).
 /// Per category the deepest directory with a matching rule wins; categories take precedence in the order
 /// `.ignore`, `.gitignore`, `.git/info/exclude`, global excludes, as in the `ignore` crate.
 ///
@@ -390,6 +507,9 @@ pub fn is_ignored(config: &WalkConfig, rel_path: &str, is_dir: bool) -> bool {
 /// file-system events does not read every ancestor's ignore files once per event.
 pub struct IgnoreRules {
     root: PathBuf,
+    /// The root without symbolic links; read from disk with the ignore files. The walker takes the directories
+    /// above the root from this form.
+    canonical: Option<PathBuf>,
     include_hidden: bool,
     extra: Gitignore,
     global: Option<Gitignore>,
@@ -399,19 +519,19 @@ pub struct IgnoreRules {
 
 impl IgnoreRules {
     pub fn new(config: &WalkConfig) -> Self {
-        IgnoreRules {
-            root: config.root.clone(),
-            include_hidden: config.include_hidden,
-            extra: build_extra(config).unwrap_or_else(|_| Gitignore::empty()),
-            global: None,
-            dirs: HashMap::new(),
-        }
+        let extra = build_extra(config).unwrap_or_else(|_| Gitignore::empty());
+        Self::with_extra(config.root.clone(), config.include_hidden, extra)
+    }
+
+    fn with_extra(root: PathBuf, include_hidden: bool, extra: Gitignore) -> Self {
+        IgnoreRules { root, canonical: None, include_hidden, extra, global: None, dirs: HashMap::new() }
     }
 
     /// Forgets every cached rule set.
     pub fn clear(&mut self) {
         self.dirs.clear();
         self.global = None;
+        self.canonical = None;
     }
 
     /// Forgets the cached rule sets of `dir` (absolute) and of the directories below it.
@@ -427,20 +547,27 @@ impl IgnoreRules {
         }
         let global = self.global.get_or_insert_with(|| Gitignore::global().0);
 
-        // Rule sets of all directories from the filesystem root down to the deepest directory of the path.
-        let deepest_dir = self.root.join(comps[..comps.len() - 1].join("/"));
-        let mut dirs: Vec<&Path> = deepest_dir.ancestors().collect();
-        dirs.reverse(); // shallow -> deep
-        for d in &dirs {
+        let root = &self.root;
+        let canonical = &*self.canonical.get_or_insert_with(|| root.canonicalize().unwrap_or_else(|_| root.clone()));
+
+        // Rule sets of the directories from the deepest one of the path up to the root, then of those above the
+        // root. The former match paths below the root as configured, the latter paths below its canonical form.
+        let deepest_dir = root.join(comps[..comps.len() - 1].join("/"));
+        let inside = deepest_dir.ancestors().take(comps.len()).map(|d| (d, false));
+        let above = canonical.ancestors().skip(1).map(|d| (d, true));
+        let dirs: Vec<(&Path, bool)> = inside.chain(above).collect();
+        for (d, _) in &dirs {
             if !self.dirs.contains_key(*d) {
                 self.dirs.insert(d.to_path_buf(), load_dir_rules(d));
             }
         }
-        let rules: Vec<(&Path, &DirRules)> = dirs.iter().map(|d| (*d, &self.dirs[*d])).collect();
+        let rules: Vec<(&Path, bool, &DirRules)> = dirs.iter().map(|&(d, above)| (d, above, &self.dirs[d])).collect();
 
-        let mut current = self.root.clone();
+        let mut current = root.clone();
+        let mut canonical_current = canonical.clone();
         for (i, comp) in comps.iter().enumerate() {
             current.push(comp);
+            canonical_current.push(comp);
             let last = i + 1 == comps.len();
             let dir = !last || is_dir;
             if (!self.include_hidden && comp.starts_with('.'))
@@ -449,18 +576,23 @@ impl IgnoreRules {
             {
                 return true;
             }
-            // Only directories that are ancestors of `current` apply to it.
-            let applicable = || rules.iter().rev().filter(|(d, _)| current.starts_with(d) && *d != current);
             let first = |pick: fn(&DirRules) -> &Option<Gitignore>| {
-                applicable()
-                    .map(|(_, r)| pick(r).as_ref().map_or(ignore::Match::None, |g| g.matched(&current, dir)))
+                rules
+                    .iter()
+                    .filter_map(|&(d, above, r)| {
+                        let path = if above { &canonical_current } else { &current };
+                        // Only directories that are ancestors of the path apply to it.
+                        let applies = above || (path.starts_with(d) && d != path.as_path());
+                        applies.then(|| pick(r).as_ref().map_or(ignore::Match::None, |g| g.matched(path, dir)))
+                    })
                     .find(|m| !m.is_none())
                     .unwrap_or(ignore::Match::None)
             };
-            let m = first(|r| &r.ignore)
-                .or(first(|r| &r.gitignore))
-                .or(first(|r| &r.exclude))
-                .or(global.matched(&current, dir));
+            let files = first(|r| &r.ignore).or(first(|r| &r.gitignore));
+            let global = global.matched(&current, dir);
+            let m = files.clone().or(first(|r| &r.exclude)).or(global.clone());
+            // With the linked excludes, which can only exclude more, as in the walk.
+            let m = if m.is_ignore() { m } else { files.or(first(|r| r.any_exclude())).or(global) };
             if m.is_ignore() {
                 return true;
             }
@@ -473,7 +605,6 @@ impl IgnoreRules {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
-    use std::sync::Mutex;
     use tempfile::TempDir;
 
     fn write(root: &Path, rel: &str, content: &str) {
@@ -580,6 +711,62 @@ mod tests {
         assert_eq!(paths(&cfg(r, true, &[])), set(&[".ignore", "plain"]));
     }
 
+    /// `.git` is a file in a linked worktree and in a submodule; the `info/exclude` it leads to applies.
+    #[test]
+    fn info_exclude_of_linked_worktrees_and_submodules() {
+        let t = TempDir::new().unwrap();
+        // A main repository with a linked worktree beside it, which holds a submodule.
+        write(t.path(), "main/.git/info/exclude", "*.ex\n!kept.ex\n/anchored\ndir.ex2/\nlisted\n");
+        write(t.path(), "main/.git/worktrees/w/commondir", "../..\n");
+        write(t.path(), "main/.git/worktrees/w/modules/m/info/exclude", "*.subex\n");
+        let r = t.path().join("w");
+        let main = t.path().join("main/.git");
+        write(&r, ".git", &format!("gitdir: {}\n", main.join("worktrees/w").display()));
+        write(&r, "sub/m/.git", "gitdir: ../../../main/.git/worktrees/w/modules/m\n");
+        write(&r, ".gitignore", "!listed\n");
+        let files = [
+            ".git",
+            ".gitignore",
+            "a.ex",
+            "a.subex",
+            "kept.ex",
+            "anchored",
+            "listed",
+            "dir.ex2/f",
+            "sub/anchored",
+            "sub/b.ex",
+            "sub/m/.git",
+            "sub/m/c.ex",
+            "sub/m/c.subex",
+            "sub/m/deep/d.subex",
+            "sub/m/deep/seen",
+        ];
+        for file in files.iter().filter(|f| !f.ends_with(".git") && !f.ends_with(".gitignore")) {
+            write(&r, file, "");
+        }
+        let want =
+            [".git", ".gitignore", "a.subex", "kept.ex", "listed", "sub/anchored", "sub/m/.git", "sub/m/deep/seen"];
+        let c = cfg(&r, true, &[]);
+        assert_eq!(paths(&c), set(&want));
+        assert_rules_agree(&c, &files);
+        // A walk of a part, and a root below the directory with the `.git` file.
+        assert_eq!(run(&c, Some(Path::new("sub/m/deep"))).0, set(&["sub/m/deep/seen"]));
+        let below = cfg(&r.join("sub"), true, &[]);
+        assert_eq!(paths(&below), set(&["anchored", "m/.git", "m/deep/seen"]));
+        assert_rules_agree(
+            &below,
+            &["anchored", "b.ex", "m/.git", "m/c.ex", "m/c.subex", "m/deep/d.subex", "m/deep/seen"],
+        );
+        // The walk of other callers, with and without ignore files.
+        assert_eq!(walker_files(&opts(&r, true, true, &[]), None), set(&want));
+        assert_eq!(walker_files(&opts(&r, true, false, &[]), None), set(&files));
+        // `.git` files that lead nowhere change nothing.
+        for content in ["", "gitdir: ", "gitdir: /nowhere\n", "something else"] {
+            write(&r, ".git", content);
+            assert!(paths(&c).contains("a.ex"), "{content:?}");
+        }
+    }
+
     #[test]
     fn extra_ignores() {
         let t = TempDir::new().unwrap();
@@ -604,6 +791,69 @@ mod tests {
         write(r, "src/main.rs", "");
         assert_eq!(paths(&cfg(r, true, &[])), set(&[".env", ".config/app.toml", "src/.hidden", "src/main.rs"]));
         assert_eq!(paths(&cfg(r, false, &[])), set(&["src/main.rs"]));
+    }
+
+    /// Every file below the root (as `dirs` and `files` name them) is listed by the walk exactly if
+    /// [`IgnoreRules`] does not exclude it.
+    fn assert_rules_agree(config: &WalkConfig, files: &[&str]) {
+        let walked = paths(config);
+        let mut rules = IgnoreRules::new(config);
+        let allowed: BTreeSet<String> =
+            files.iter().filter(|f| !rules.is_ignored(f, false)).map(|f| f.to_string()).collect();
+        assert_eq!(allowed, walked);
+    }
+
+    /// With hidden files off, an ignore file does not bring one back.
+    #[test]
+    fn whitelisted_hidden_files_stay_hidden() {
+        let t = TempDir::new().unwrap();
+        let r = t.path();
+        let files = [".gitignore", ".env", ".github/ci.yml", ".other/x", "seen", "sub/.keep"];
+        for file in files {
+            write(r, file, "");
+        }
+        write(r, ".gitignore", "!.github\n!.env\n!.keep\n");
+        assert_eq!(paths(&cfg(r, false, &[])), set(&["seen"]));
+        assert_rules_agree(&cfg(r, false, &[]), &files);
+        assert_rules_agree(&cfg(r, true, &[]), &files);
+    }
+
+    /// Rules above the root apply, the deepest one wins, and lines with a slash are relative to their directory.
+    #[test]
+    fn ignore_files_above_the_root() {
+        let t = TempDir::new().unwrap();
+        write(t.path(), ".gitignore", "*.log\n*.tmp\n/up/p/anchored\n");
+        write(t.path(), "up/.gitignore", "!keep.log\n");
+        write(t.path(), "up/.ignore", "never\n");
+        let r = t.path().join("up/p");
+        let files = ["a.log", "keep.log", "x.tmp", "anchored", "never", "sub/anchored", "sub/b.log", "seen"];
+        for file in files {
+            write(&r, file, "");
+        }
+        assert_eq!(paths(&cfg(&r, true, &[])), set(&["keep.log", "sub/anchored", "seen"]));
+        assert_rules_agree(&cfg(&r, true, &[]), &files);
+    }
+
+    /// Above a root that is a symbolic link, the ignore files of the directories above its target apply, not
+    /// those next to the link.
+    #[cfg(unix)]
+    #[test]
+    fn ignore_files_above_a_symlinked_root() {
+        let t = TempDir::new().unwrap();
+        write(t.path(), "real/.gitignore", "*.real\n/p/anchored\n");
+        write(t.path(), "links/.gitignore", "*.link\n");
+        write(t.path(), "real/p/.gitignore", "*.own\n/sub/own-anchored\n");
+        let r = t.path().join("links/p");
+        std::os::unix::fs::symlink("../real/p", &r).unwrap();
+        let files =
+            [".gitignore", "a.real", "a.link", "a.own", "anchored", "sub/own-anchored", "sub/b.real", "sub/b.link"];
+        for file in files.iter().skip(1) {
+            write(&r, file, "");
+        }
+        let c = cfg(&r, true, &["*.extra"]);
+        assert_eq!(paths(&c), set(&[".gitignore", "a.link", "sub/b.link"]));
+        assert_rules_agree(&c, &files);
+        assert_eq!(run(&c, Some(Path::new("sub"))).0, set(&["sub/b.link"]));
     }
 
     #[test]
@@ -859,10 +1109,11 @@ mod tests {
         let run_dirs = |c: &WalkConfig, dir: Option<&Path>| {
             let dirs = Arc::new(Mutex::new(BTreeSet::new()));
             let sink = dirs.clone();
-            let on_dir: OnDir = Arc::new(move |d: &str| {
+            let on_dir: OnPath = Arc::new(move |d: &str| {
                 sink.lock().unwrap().insert(d.to_string());
             });
-            walk_dirs(c, dir, &|| false, &|_| {}, Some(on_dir)).unwrap();
+            let visitor = Visitor { on_dir, on_link: Arc::new(|_: &str| {}) };
+            walk_dirs(c, dir, &|| false, &|_| {}, Some(visitor)).unwrap();
             dirs.lock().unwrap().clone()
         };
         assert_eq!(run_dirs(&cfg(r, true, &["skip/"]), None), set(&["a", "a/b", "a/c", ".hid"]));

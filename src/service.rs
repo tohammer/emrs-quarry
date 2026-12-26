@@ -23,9 +23,10 @@
 //!
 //! **Generations.** Every walk has a generation number and builds a fresh [`Index`] from its batches
 //! (self-messages [`Request::WalkBatch`]); the fresh index becomes current at the walk's [`Request::WalkDone`].
-//! Until then queries use the previous index, except during the first walk, when there is none and queries see
-//! the partial fresh index. Batches and `WalkDone` of any generation other than the running walk's are
-//! discarded. At most one walk runs; only `stop` cancels it (its per-walk flag).
+//! Until then queries use the previous index, except during the first walk (also the first one of a new root, see
+//! **The root**), when there is none and queries see the partial fresh index. Batches and `WalkDone` of any
+//! generation other than the running walk's are discarded. At most one walk runs; only `stop` and a new root cancel
+//! it (its per-walk flag).
 //!
 //! **Rescans coalesce.** A rescan — `(:rescan)` with or without a reply, or [`Request::FsRescan`] from the
 //! watcher (ignore-file change, lost events) — starts a walk when none is running. While a walk runs it does not
@@ -48,6 +49,14 @@
 //! them; when the walk's index becomes current, the watcher drops the directories that walk did not see. After
 //! the watcher fails (watch limit, backend error) it is dropped, `(:watch-failed ...)` is emitted once,
 //! `:watching` is false and the index stays as it is.
+//!
+//! **The root.** The directory at the root's path can be replaced: a project is deleted and cloned again, or renamed
+//! and created anew, alone or with a directory above it. On [`Request::RootLost`] and at every request from Lisp the
+//! service asks the watcher ([`Watcher::root_changed`]: one `stat`) and, if so, starts over: the watcher watches the
+//! new root, the index is emptied (`(:changed ...)`), a running walk is abandoned and a new one starts, which counts
+//! as the first one and answers all waiting replies. `:watching` is false while there is no directory. If the new
+//! root cannot be watched, that is a watcher failure as above. Without a watcher nothing is checked; walks go by the
+//! root's path.
 //!
 //! **Walk errors.** A walk that fails (`walk` returns an error) or reports itself cancelled although it is the
 //! running walk does not replace an existing index: the error is logged, no `:indexed` event is emitted,
@@ -125,12 +134,16 @@ pub enum Request {
     /// The walk of `generation` has ended.
     #[serde(skip_deserializing)]
     WalkDone { generation: u64, skipped: usize, millis: u64, cancelled: bool, error: Option<String> },
-    /// Index changes from the watcher.
+    /// Index changes from the watcher, dropped when the watcher has another [`Watcher::backend`] number now: they
+    /// are about a root that was replaced since.
     #[serde(skip_deserializing)]
-    FsChanges(Vec<Change>),
+    FsChanges { backend: u64, changes: Vec<Change> },
     /// The watcher asks for a full walk (ignore file changed, events lost).
     #[serde(skip_deserializing)]
     FsRescan,
+    /// The watched root directory was removed or renamed.
+    #[serde(skip_deserializing)]
+    RootLost,
     /// The watcher stopped working.
     #[serde(skip_deserializing)]
     WatchFailed(String),
@@ -154,7 +167,7 @@ pub struct Status {
     pub root: String,
     pub files: usize,
     pub indexing: bool,
-    /// Whether the file watcher is working.
+    /// Whether the file watcher is working and the root exists.
     pub watching: bool,
     /// Finished walks whose index became current.
     pub walks: u64,
@@ -249,6 +262,10 @@ impl IndexService {
     /// Starts a full walk, or, while one runs, has another one start when it ends; `reply` (of `(:rescan)`) is
     /// answered when the walk that starts after this request ends.
     fn rescan(&mut self, reply: Option<Reply>, ctx: &Context<Self>) {
+        if let (Some(_), Some(watch)) = (&reply, &self.watch) {
+            // Asked for by the user, who may miss files: make sure that every directory is watched.
+            watch.distrust();
+        }
         if self.walk.is_some() {
             self.walk_again = true;
             self.next_rescans.extend(reply);
@@ -260,16 +277,40 @@ impl IndexService {
         }
     }
 
+    /// Starts over when the root's path leads to another directory than the watched one, or to one after none (see
+    /// "The root" in the module docs); returns whether it did. The new walk answers every waiting reply.
+    fn check_root(&mut self, ctx: &Context<Self>) -> bool {
+        let Some(watch) = self.watch.as_ref().filter(|watch| watch.root_changed()) else { return false };
+        ctx.log(Level::Info, format!("{} was replaced, removed or created; starting over", self.root));
+        if let Err(message) = watch.renew() {
+            self.watch = None;
+            self.watch_failed(message, ctx);
+        }
+        if let Some(walk) = self.walk.take() {
+            // Its batches and its end are discarded by their generation.
+            walk.cancel.store(true, Ordering::Relaxed);
+        }
+        self.walk_again = false;
+        self.pending_rescans.append(&mut self.next_rescans);
+        if self.has_index && !self.current.is_empty() {
+            ctx.emit(Event::Changed { added: 0, removed: self.current.len() });
+        }
+        self.current = Index::new();
+        self.has_index = false;
+        self.start_walk(ctx);
+        true
+    }
+
     /// Starts a new walk generation; no walk is running.
     fn start_walk(&mut self, ctx: &Context<Self>) {
         debug_assert!(self.walk.is_none(), "a walk is running");
         self.generation += 1;
         let generation = self.generation;
         let cancel = Arc::new(AtomicBool::new(false));
-        let (on_dir, watch_stamp) = match &self.watch {
+        let (visitor, watch_stamp) = match &self.watch {
             Some(watch) => {
                 let (tracker, stamp) = watch.begin_walk();
-                (Some(tracker.on_dir()), Some(stamp))
+                (Some(tracker.visitor()), Some(stamp))
             }
             None => (None, None),
         };
@@ -282,7 +323,7 @@ impl IndexService {
             let send = |request| address.lock().unwrap_or_else(|e| e.into_inner()).send(request);
             let is_cancelled = || cancel.load(Ordering::Relaxed) || token.is_cancelled();
             let on_batch = |paths| send(Request::WalkBatch { generation, paths });
-            let done = match walk::walk_dirs(&config, None, &is_cancelled, &on_batch, on_dir) {
+            let done = match walk::walk_dirs(&config, None, &is_cancelled, &on_batch, visitor) {
                 Ok(stats) => Request::WalkDone {
                     generation,
                     skipped: stats.skipped,
@@ -424,8 +465,9 @@ impl Service for IndexService {
         let address = Mutex::new(ctx.address());
         let sink = Arc::new(move |output| {
             let request = match output {
-                Output::Changes(changes) => Request::FsChanges(changes),
+                Output::Changes { backend, changes } => Request::FsChanges { backend, changes },
                 Output::Rescan => Request::FsRescan,
+                Output::RootLost => Request::RootLost,
                 Output::Failed(message) => Request::WatchFailed(message),
             };
             address.lock().unwrap_or_else(|e| e.into_inner()).send(request);
@@ -463,12 +505,18 @@ impl Service for IndexService {
     }
 
     fn handle(&mut self, request: Request, reply: Reply, ctx: &Context<Self>) {
+        let from_client = matches!(request, Request::Query { .. } | Request::Files | Request::Rescan | Request::Status);
+        let started_over = (from_client || matches!(request, Request::RootLost)) && self.check_root(ctx);
         match request {
+            // Emacs cancels the queries of input that has changed; those still queued must not delay the live one.
+            Request::Query { .. } if reply.token().is_cancelled() => {}
             Request::Query { text, limit, positions, substring, dir } => {
                 let dir = match normalize_dir(dir.as_deref().unwrap_or("")) {
                     Ok(dir) => dir,
                     Err(message) => return reply.err(Error::new(message)),
                 };
+                #[cfg(test)]
+                hook::query_scored(&self.config.root, &text);
                 let index = view(&self.current, self.has_index, &self.walk);
                 let style = if substring { Style::Substring } else { Style::Fuzzy };
                 let result = self.matcher.query_styled(index, &dir, &text, style, limit, positions);
@@ -487,12 +535,14 @@ impl Service for IndexService {
                     self.stream_files(reply, ctx);
                 }
             }
+            // The walk that has just started is new enough.
+            Request::Rescan if started_over => self.pending_rescans.push(reply),
             Request::Rescan => self.rescan(Some(reply), ctx),
             Request::Status => reply.ok(Status {
                 root: self.root.clone(),
                 files: self.view().len(),
                 indexing: self.walk.is_some(),
-                watching: self.watch.as_ref().is_some_and(Watcher::is_active),
+                watching: self.watch.as_ref().is_some_and(Watcher::is_watching),
                 walks: self.walks,
                 skipped: self.skipped,
             }),
@@ -509,8 +559,13 @@ impl Service for IndexService {
                     self.walk_done(failure, skipped, millis, ctx);
                 }
             }
-            Request::FsChanges(changes) => self.fs_changes(changes, ctx),
+            Request::FsChanges { backend, changes } => {
+                if self.watch.as_ref().is_some_and(|watch| watch.backend() == backend) {
+                    self.fs_changes(changes, ctx);
+                }
+            }
             Request::FsRescan => self.rescan(None, ctx),
+            Request::RootLost => {}
             Request::WatchFailed(message) => {
                 if self.watch.take().is_some() {
                     self.watch_failed(message, ctx);
@@ -550,6 +605,10 @@ pub(crate) mod hook {
         walks_again: usize,
         /// `(sent, total)` of each ended `(:files)` task.
         files_tasks: Vec<(usize, usize)>,
+        /// Queries wait before they are scored.
+        queries_held: bool,
+        /// The texts of the scored queries.
+        queries: Vec<String>,
     }
 
     #[derive(Default)]
@@ -586,6 +645,22 @@ pub(crate) mod hook {
         pub fn release_through(&self, n: usize) {
             self.state.lock().unwrap().released_through = n;
             self.changed.notify_all();
+        }
+
+        /// Queries wait before they are scored, until [`Probe::release_queries`].
+        pub fn hold_queries(&self) {
+            self.state.lock().unwrap().queries_held = true;
+        }
+
+        pub fn release_queries(&self) {
+            self.state.lock().unwrap().queries_held = false;
+            self.changed.notify_all();
+        }
+
+        /// Waits until `n` queries were about to be scored and returns their texts.
+        pub fn wait_queries(&self, n: usize) -> Vec<String> {
+            assert!(self.wait_until(|s| s.queries.len() >= n), "queries were not scored");
+            self.state.lock().unwrap().queries.clone()
         }
 
         fn wait_until(&self, done: impl Fn(&State) -> bool) -> bool {
@@ -633,6 +708,13 @@ pub(crate) mod hook {
         while state.held && number > state.released_through && Instant::now() < deadline {
             state = probe.changed.wait_timeout(state, deadline - Instant::now()).unwrap().0;
         }
+    }
+
+    pub(super) fn query_scored(root: &Path, text: &str) {
+        let Some(probe) = get(root) else { return };
+        probe.state.lock().unwrap().queries.push(text.to_string());
+        probe.changed.notify_all();
+        probe.wait_until(|s| !s.queries_held);
     }
 
     pub(super) fn walk_again(root: &Path) {
@@ -785,6 +867,24 @@ mod tests {
         assert_eq!(after.paths, vec!["src/main.rs".to_string()]);
         assert_eq!(after.total, 1);
         assert_eq!(after.positions, Some(vec![vec![4, 5, 6, 7, 9, 10]]));
+    }
+
+    /// Fast typing queues queries that are cancelled before their turn; they cost no scoring.
+    #[test]
+    fn cancelled_queries_are_not_scored() {
+        let t = tree(&["abc"]);
+        let probe = hook::install(t.path());
+        let mut host = started(t.path());
+        probe.hold_queries();
+        host.begin_stream(query("a", 10, false)).unwrap();
+        assert_eq!(probe.wait_queries(1), ["a"]);
+        // Both wait for the first one.
+        let dead = host.begin_stream(query("ab", 10, false)).unwrap();
+        host.begin_stream(query("abc", 10, false)).unwrap();
+        host.cancel(dead);
+        probe.release_queries();
+        status(&mut host);
+        assert_eq!(probe.wait_queries(2), ["a", "abc"]);
     }
 
     #[test]
@@ -1586,6 +1686,402 @@ mod tests {
         assert_eq!(view_paths(&mut host), set(&["a", "c", "d/b"]));
         assert_eq!(all_paths(&mut host), set(&["a", "c", "d/b"]));
         assert!(!host.logs().iter().any(|l| l.contains("not watching")));
+    }
+
+    /// What a fresh walk of `root` lists now.
+    fn fresh_walk(root: &Path) -> BTreeSet<String> {
+        let config = WalkConfig { root: root.to_path_buf(), include_hidden: true, ignores: Vec::new() };
+        let paths = Mutex::new(BTreeSet::new());
+        walk::walk(&config, None, &|| false, &|batch| paths.lock().unwrap().extend(batch)).unwrap();
+        paths.into_inner().unwrap()
+    }
+
+    /// Polls queries until they agree with a fresh walk.
+    fn wait_fresh(host: &mut Host<IndexService>, root: &Path, what: &str) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let (got, want) = (view_paths(host), fresh_walk(root));
+            if got == want {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}: got {got:?}, want {want:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The index agrees with a fresh walk, and still does after a file is created in and removed from each of
+    /// `dirs`, so they are watched.
+    fn assert_follows(host: &mut Host<IndexService>, root: &Path, dirs: &[&str], what: &str) {
+        wait_fresh(host, root, what);
+        for dir in dirs {
+            let probe = root.join(dir).join("probe.txt");
+            std::fs::write(&probe, "").unwrap();
+            wait_fresh(host, root, &format!("{what}: a file created in {dir:?}"));
+            std::fs::remove_file(&probe).unwrap();
+            wait_fresh(host, root, &format!("{what}: a file removed from {dir:?}"));
+        }
+    }
+
+    /// A directory replaced together with an ignore-file change: the rescan drops the events that report the new
+    /// directory, but its walk watches it.
+    #[test]
+    fn watch_directory_replaced_with_ignore_change() {
+        let t = tree(&["gen/a", "gen/sub/b", "keep"]);
+        let r = t.path();
+        let mut host = started(r);
+        for i in 0..10 {
+            std::fs::remove_dir_all(r.join("gen")).unwrap();
+            write(r, &format!("gen/new{i}"));
+            write(r, &format!("gen/sub/new{i}"));
+            std::fs::write(r.join(".gitignore"), format!("*.o{i}\n")).unwrap();
+            assert_follows(&mut host, r, &["", "gen", "gen/sub"], &format!("round {i}"));
+        }
+    }
+
+    fn git(root: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "init.defaultBranch=one"])
+            .args(args)
+            .current_dir(root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git runs");
+        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    /// Checkouts between two branches that replace directories, turn a file into a directory and back, and
+    /// change ignore rules.
+    #[test]
+    fn watch_git_checkouts() {
+        let t = tree(&["gen/a", "gen/sub/b", "thing", "src/main.rs", "src/mod/x.rs"]);
+        let r = t.path();
+        std::fs::write(r.join(".gitignore"), "*.o\n").unwrap();
+        git(r, &["init", "-q"]);
+        git(r, &["add", "-A"]);
+        git(r, &["commit", "-qm", "one"]);
+        git(r, &["checkout", "-qb", "two"]);
+        git(r, &["rm", "-rq", "gen", "thing", "src/mod"]);
+        for file in ["gen/other", "gen/sub/deep/c", "thing/inside", "src/mod"] {
+            write(r, file);
+        }
+        std::fs::write(r.join(".gitignore"), "*.obj\n").unwrap();
+        git(r, &["add", "-A"]);
+        git(r, &["commit", "-qm", "two"]);
+        let mut host = started(r);
+        for i in 0..12 {
+            let (branch, dirs) = if i % 2 == 0 {
+                ("one", ["", "gen", "gen/sub", "src", "src/mod"])
+            } else {
+                ("two", ["", "gen", "gen/sub", "gen/sub/deep", "thing"])
+            };
+            git(r, &["checkout", "-q", branch]);
+            assert_follows(&mut host, r, &dirs, &format!("checkout {i} of {branch}"));
+        }
+        assert!(status(&mut host).watching);
+    }
+
+    /// The `info/exclude` of the main repository applies in a linked worktree, for the walk and for new files.
+    #[test]
+    fn watch_linked_worktree_exclude() {
+        let t = tree(&["main/a"]);
+        let main = t.path().join("main");
+        git(&main, &["init", "-q"]);
+        git(&main, &["add", "-A"]);
+        git(&main, &["commit", "-qm", "one"]);
+        std::fs::create_dir_all(main.join(".git/info")).unwrap();
+        std::fs::write(main.join(".git/info/exclude"), "*.ex\n").unwrap();
+        git(&main, &["worktree", "add", "-q", "--detach", "../linked"]);
+        let r = t.path().join("linked");
+        write(&r, "old.ex");
+        let mut host = started(&r);
+        assert_eq!(view_paths(&mut host), set(&[".git", "a"]));
+        write(&r, "new.ex");
+        write(&r, "d/new.ex");
+        // Events are handled in order.
+        write(&r, "d/marker");
+        wait_paths(&mut host, &[".git", "a", "d/marker"]);
+        // The file lies outside the root, so its change takes effect at the next walk.
+        std::fs::write(main.join(".git/info/exclude"), "a\n").unwrap();
+        assert_eq!(host.call::<usize>(Request::Rescan).unwrap(), 5);
+        assert_eq!(view_paths(&mut host), set(&[".git", "d/marker", "d/new.ex", "new.ex", "old.ex"]));
+    }
+
+    /// A symbolic link is an entry while it leads to a file, whatever happens to its target.
+    #[cfg(unix)]
+    #[test]
+    fn watch_link_follows_its_target() {
+        use std::os::unix::fs::symlink;
+        let t = tree(&["real/there", "keep"]);
+        let r = t.path();
+        std::fs::create_dir(r.join("links")).unwrap();
+        symlink("../real/there", r.join("links/listed")).unwrap();
+        symlink("../real/later", r.join("links/dangling")).unwrap();
+        symlink("dangling", r.join("links/chain")).unwrap();
+        let mut host = started(r);
+        assert_eq!(view_paths(&mut host), set(&["keep", "links/listed", "real/there"]));
+        // The target appears; a link to the link follows too.
+        write(r, "real/later");
+        wait_paths(&mut host, &["keep", "links/chain", "links/dangling", "links/listed", "real/later", "real/there"]);
+        // The target goes.
+        std::fs::remove_file(r.join("real/there")).unwrap();
+        wait_paths(&mut host, &["keep", "links/chain", "links/dangling", "real/later"]);
+        // The directory of the targets goes and comes back; a rescan in between forgets nothing.
+        rename(r, "real", "moved");
+        wait_paths(&mut host, &["keep", "moved/later"]);
+        host.call::<usize>(Request::Rescan).unwrap();
+        rename(r, "moved", "real");
+        wait_paths(&mut host, &["keep", "links/chain", "links/dangling", "real/later"]);
+        // Links that are created later, alone and in a directory that is moved in; ignored ones stay out.
+        std::fs::write(r.join(".gitignore"), "skipped\n").unwrap();
+        symlink("real/new", r.join("top")).unwrap();
+        symlink("real/new", r.join("skipped")).unwrap();
+        let outside = tree(&[]);
+        std::fs::create_dir(outside.path().join("dir")).unwrap();
+        symlink("../real/new", outside.path().join("dir/inner")).unwrap();
+        std::fs::rename(outside.path().join("dir"), r.join("dir")).unwrap();
+        eventually("the directory is watched", || watched(r).contains("dir"));
+        write(r, "marker");
+        let all = [".gitignore", "keep", "links/chain", "links/dangling", "marker", "real/later"];
+        wait_paths(&mut host, &all);
+        write(r, "real/new");
+        let with_new: Vec<&str> = all.iter().copied().chain(["dir/inner", "real/new", "top"]).collect();
+        wait_paths(&mut host, &with_new);
+        // A link that is replaced by a file is that file.
+        std::fs::remove_file(r.join("top")).unwrap();
+        write(r, "top");
+        std::fs::remove_file(r.join("real/new")).unwrap();
+        wait_paths(&mut host, &all.iter().copied().chain(["top"]).collect::<Vec<_>>());
+        wait_fresh(&mut host, r, "at the end");
+    }
+
+    /// The target changes while a walk runs, after the walk listed the link.
+    #[cfg(unix)]
+    #[test]
+    fn watch_link_target_changed_during_walk() {
+        let t = tree(&["target", "keep"]);
+        let r = t.path();
+        std::os::unix::fs::symlink("target", r.join("link")).unwrap();
+        let probe = hook::install(r);
+        probe.hold();
+        let mut host = Host::<IndexService>::start(args(r));
+        assert!(probe.wait_reached(1));
+        std::fs::remove_file(r.join("target")).unwrap();
+        wait_paths(&mut host, &["keep"]);
+        probe.release();
+        wait_indexed(&mut host, 1);
+        assert_eq!(view_paths(&mut host), set(&["keep"]));
+    }
+
+    /// A file replaced by a directory of the same name is no entry any more, also when the directory is there
+    /// before the removal is handled.
+    #[test]
+    fn watch_file_replaced_by_directory() {
+        let t = tree(&["keep"]);
+        let r = t.path();
+        let mut host = started(r);
+        for i in 0..10 {
+            let name = format!("thing{i}");
+            write(r, &name);
+            wait_fresh(&mut host, r, "the file");
+            std::fs::remove_file(r.join(&name)).unwrap();
+            write(r, &format!("{name}/inside"));
+            assert_follows(&mut host, r, &[&name], &format!("round {i}"));
+        }
+    }
+
+    /// Directories renamed while a walk runs: the walk may watch the new path before the old one is forgotten.
+    #[test]
+    fn watch_directory_renamed_during_walk() {
+        let t = tree(&["a0/f", "a0/x/f", "a0/x/y/f", "keep"]);
+        let r = t.path();
+        let mut host = started(r);
+        for i in 0..10u64 {
+            // The walk starts when the debounced event of this change arrives, about 100 ms later.
+            std::fs::write(r.join(".gitignore"), format!("*.o{i}\n")).unwrap();
+            std::thread::sleep(Duration::from_millis(96 + 4 * i));
+            let (old, new) = (format!("a{i}"), format!("a{}", i + 1));
+            rename(r, &old, &new);
+            let dirs = [new.clone(), format!("{new}/x"), format!("{new}/x/y")];
+            assert_follows(&mut host, r, &dirs.each_ref().map(String::as_str), &format!("round {i}"));
+        }
+    }
+
+    /// `(:rescan)` watches every directory again.
+    #[test]
+    fn watch_rescan_request_repairs_watches() {
+        let t = tree(&["a", "d/x"]);
+        let r = t.path();
+        let mut host = started(r);
+        watch_hook::drop_watch(r, "d");
+        assert_eq!(host.call::<usize>(Request::Rescan).unwrap(), 2);
+        assert_follows(&mut host, r, &["d"], "after the rescan");
+    }
+
+    /// A project root in a directory of its own, so that it can be renamed and recreated.
+    fn project(files: &[&str]) -> (TempDir, PathBuf) {
+        let t = TempDir::new().unwrap();
+        let root = t.path().join("up/p");
+        for file in files {
+            write(&root, file);
+        }
+        (t, root)
+    }
+
+    /// After the root was replaced: the index is that of the new tree, and `:watching` is true and tells the truth.
+    fn assert_new_root(host: &mut Host<IndexService>, root: &Path, dirs: &[&str], what: &str) {
+        assert_follows(host, root, dirs, what);
+        assert!(status(host).watching, "{what}: not watching");
+    }
+
+    fn root_deleted_and_recreated(recursive: bool) {
+        let (_t, r) = project(&["a", "d/b"]);
+        if recursive {
+            watch_hook::recursive(&r);
+        }
+        let mut host = started(&r);
+        for i in 0..10 {
+            std::fs::remove_dir_all(&r).unwrap();
+            if i % 2 == 0 {
+                // Without a directory there is nothing to watch and nothing to offer.
+                eventually("the files are gone", || view_paths(&mut host).is_empty());
+                assert!(!status(&mut host).watching);
+                assert_eq!(all_paths(&mut host), set(&[]));
+                assert_eq!(host.call::<usize>(Request::Rescan).unwrap(), 0);
+            }
+            write(&r, &format!("new{i}"));
+            write(&r, &format!("d/new{i}"));
+            assert_new_root(&mut host, &r, &["", "d"], &format!("round {i}"));
+        }
+    }
+
+    #[test]
+    fn watch_root_deleted_and_recreated() {
+        root_deleted_and_recreated(false);
+    }
+
+    #[test]
+    fn watch_root_deleted_and_recreated_recursive_mode() {
+        root_deleted_and_recreated(true);
+    }
+
+    fn root_renamed_and_recreated(recursive: bool) {
+        let (t, r) = project(&["a", "d/b", "d/e/c"]);
+        if recursive {
+            watch_hook::recursive(&r);
+        }
+        let mut host = started(&r);
+        for i in 0..10 {
+            let old = t.path().join(format!("old{i}"));
+            std::fs::rename(&r, &old).unwrap();
+            write(&r, &format!("new{i}"));
+            write(&r, &format!("d/new{i}"));
+            assert_new_root(&mut host, &r, &["", "d"], &format!("round {i}"));
+            // Changes in the renamed tree do not reach the index.
+            write(&old, "d/late");
+            std::fs::remove_dir_all(&old).unwrap();
+            assert_new_root(&mut host, &r, &["d"], &format!("round {i}, old tree changed"));
+        }
+    }
+
+    #[test]
+    fn watch_root_renamed_and_recreated() {
+        root_renamed_and_recreated(false);
+    }
+
+    #[test]
+    fn watch_root_renamed_and_recreated_recursive_mode() {
+        root_renamed_and_recreated(true);
+    }
+
+    /// Renaming a directory above the root produces no event; the next request notices it.
+    #[test]
+    fn watch_directory_above_root_renamed() {
+        let (t, r) = project(&["a", "d/b"]);
+        let mut host = started(&r);
+        std::fs::rename(t.path().join("up"), t.path().join("away")).unwrap();
+        assert!(!status(&mut host).watching);
+        assert_eq!(all_paths(&mut host), set(&[]));
+        write(&r, "x");
+        // The very next request waits for the new walk.
+        assert_eq!(all_paths(&mut host), set(&["x"]));
+        assert_new_root(&mut host, &r, &[""], "recreated");
+        // Back to the first tree.
+        std::fs::rename(t.path().join("up"), t.path().join("second")).unwrap();
+        std::fs::rename(t.path().join("away"), t.path().join("up")).unwrap();
+        assert_eq!(host.call::<usize>(Request::Rescan).unwrap(), 2);
+        assert_new_root(&mut host, &r, &["", "d"], "renamed back");
+    }
+
+    /// A symbolic link as the root that leads to another directory now.
+    #[cfg(unix)]
+    #[test]
+    fn watch_root_link_retargeted() {
+        let t = tree(&["one/a", "two/b"]);
+        let link = t.path().join("current");
+        std::os::unix::fs::symlink("one", &link).unwrap();
+        let mut host = started(&link);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("two", &link).unwrap();
+        assert_eq!(all_paths(&mut host), set(&["b"]));
+        assert_new_root(&mut host, &link, &[""], "retargeted");
+    }
+
+    /// The root is replaced while a walk of the old one runs: that walk's result is dropped, and the replies that
+    /// wait for it get the new files.
+    #[test]
+    fn watch_root_replaced_during_walk() {
+        let (t, r) = project(&["a", "b"]);
+        let probe = hook::install(&r);
+        let mut host = started(&r);
+        probe.hold();
+        let first = host.begin_stream(Request::Rescan).unwrap();
+        assert!(probe.wait_reached(2));
+        let second = host.begin_stream(Request::Rescan).unwrap();
+        let files = host.begin_stream(Request::Files).unwrap();
+        assert!(probe.wait_walks_again(1));
+        assert!(status(&mut host).indexing);
+        std::fs::rename(&r, t.path().join("old")).unwrap();
+        write(&r, "x");
+        assert!(status(&mut host).indexing);
+        probe.release();
+        assert_eq!(host.finish_stream::<usize>(first).items, vec![1]);
+        assert_eq!(host.finish_stream::<usize>(second).items, vec![1]);
+        assert_eq!(host.finish_stream::<String>(files).items, vec!["x".to_string()]);
+        assert_new_root(&mut host, &r, &[""], "after the walks");
+    }
+
+    /// Changes the watcher found in the old tree arrive after the new root's walk has started.
+    #[test]
+    fn watch_late_changes_of_replaced_root_are_dropped() {
+        let (t, r) = project(&["d/a"]);
+        let mut host = started(&r);
+        std::fs::rename(&r, t.path().join("old")).unwrap();
+        write(&r, "d/x");
+        assert_eq!(all_paths(&mut host), set(&["d/x"]));
+        host.send(Request::FsChanges { backend: 0, changes: vec![Change::RemoveDir("d".into())] });
+        assert_new_root(&mut host, &r, &["", "d"], "after the late change");
+    }
+
+    /// The new root cannot be watched: reported once, and the index is that of the new tree.
+    #[test]
+    fn watch_new_root_failure() {
+        let (t, r) = project(&["a"]);
+        let mut host = started(&r);
+        watch_hook::fail_backend(&r);
+        std::fs::rename(&r, t.path().join("old")).unwrap();
+        write(&r, "x");
+        eventually("the failure is noticed", || !status(&mut host).watching);
+        assert_eq!(host.call::<usize>(Request::Rescan).unwrap(), 1);
+        assert_eq!(view_paths(&mut host), set(&["x"]));
+        loop {
+            match host.next_event() {
+                Some(Event::WatchFailed { message }) => break assert!(message.contains("simulated"), "{message}"),
+                Some(_) => {}
+                None => panic!("no :watch-failed event"),
+            }
+        }
+        assert!(!status(&mut host).watching);
     }
 
     /// The recursive mode used on macOS and Windows, exercised with inotify.
