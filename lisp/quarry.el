@@ -592,20 +592,23 @@ the read, so that a command run again from the prompt, as embark's
 default action does, finds the same files.  Only the `quarry' completion
 style applies in the prompt."
   (let* ((default-directory dir)
-         (completion-category-overrides
-          (cons '(multi-category (styles quarry)) completion-category-overrides))
          (table (quarry--table target rel dir))
          (path (minibuffer-with-setup-hook
                    ;; Appended, so it runs after UIs that set styles in
                    ;; their own setup hook (fido-mode sets `flex').
                    (:append
                     (lambda ()
+                      ;; Both buffer-local: a prompt opened from this
+                      ;; one keeps the user's styles, also for the same
+                      ;; category, which `consult-buffer' has.
+                      (setq-local completion-category-overrides
+                                  (cons '(multi-category (styles quarry))
+                                        completion-category-overrides))
                       ;; The override only puts `quarry' first: Emacs
                       ;; appends `completion-styles', which would run
                       ;; when quarry finds nothing and, since the table
                       ;; ignores `completion-regexp-list', list every
-                      ;; file.  Buffer-local, so other minibuffers keep
-                      ;; the user's styles.
+                      ;; file.
                       (setq-local completion-styles '(quarry))
                       ;; SPC separates the terms of a query; by default
                       ;; it completes, which replaces the input when one
