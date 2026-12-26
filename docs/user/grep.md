@@ -386,6 +386,10 @@ written. A file is left alone, and all its lines are rejected, when:
 - the file, read as Emacs reads it, does not give its bytes back when
   written, such as a file whose coding cookie says CRLF but whose lines
   end in LF, also when a buffer visits it;
+- the file holds bytes that its encoding does not have, such as a Latin-1
+  character in a file whose coding cookie says UTF-8, also when a buffer
+  visits it;
+- a buffer visits the file and the file is write-protected;
 - the buffer visits the file literally (`find-file-literally`,
   `no-conversion`, `raw-text`) and the new text is not ASCII.
 
@@ -398,7 +402,9 @@ the echo area says `Replaced N lines in F files; R rejected`. Until `g`,
 How a file is written:
 
 - **A file an Emacs buffer visits** is changed in that buffer and saved
-  with `save-buffer`. `before-save-hook` (formatters,
+  with `save-buffer`, in the encoding and with the line ends the buffer
+  has, whatever a coding cookie says (UTF-8 for a file that held only
+  ASCII). `before-save-hook` (formatters,
   `delete-trailing-whitespace`) and `require-final-newline` do not run;
   `after-save-hook` runs and a backup may be made. The change is one
   undo step. If saving fails before the file is written, the buffer gets

@@ -4788,11 +4788,10 @@ the message of the `user-error' the command ends with, or nil."
           (progn
             (with-current-buffer buffer
               (setq buffer-read-only nil))
-            ;; No to "try to save anyway?".
             (cl-letf (((symbol-function 'yes-or-no-p)
-                       (lambda (prompt) (push prompt asked) nil)))
+                       (lambda (prompt) (push prompt asked) t)))
               (quarry-test-grep--apply t))
-            (should (string-match-p "write-protected" (car asked)))
+            (should-not asked)
             (with-current-buffer buffer
               (should (equal (buffer-string) "foo_2\nfoo_3\n"))
               (should-not (buffer-modified-p))
@@ -4802,10 +4801,26 @@ the message of the `user-error' the command ends with, or nil."
             (let ((results (quarry-test-grep--replace-results)))
               (should (equal (mapcar (lambda (result) (seq-take result 3)) results)
                              '(("a.txt" 1 applied) ("c.txt" 1 rejected) ("c.txt" 2 rejected))))
-              (should (string-match-p "allowed to write" (nth 3 (nth 1 results)))))
+              (should (equal (nth 3 (nth 1 results)) "file is write-protected")))
             (should (string-match-p "\nReplaced 1 line in 1 file; 2 rejected\\'"
                                     (quarry-test-grep--status))))
-        (set-file-modes c #o644)))))
+        (set-file-modes c #o644))))
+  ;; The writing itself fails.
+  (quarry-test-grep--with-replace (dir '(("c.txt" . "foo_2\nfoo_3\n")) "foo_([0-9])" "bar_$1")
+    (let ((buffer (find-file-noselect (expand-file-name "c.txt" dir)))
+          (write (symbol-function 'write-region)))
+      (cl-letf (((symbol-function 'write-region)
+                 (lambda (start end file &rest args)
+                   (if (equal file (buffer-file-name buffer))
+                       (signal 'file-error '("Write error" "No space left on device"))
+                     (apply write start end file args)))))
+        (quarry-test-grep--apply t))
+      (with-current-buffer buffer
+        (should (equal (buffer-string) "foo_2\nfoo_3\n"))
+        (should-not (buffer-modified-p)))
+      (should (equal (quarry-test-grep--replace-results)
+                     '(("c.txt" 1 rejected "Write error: No space left on device")
+                       ("c.txt" 2 rejected "Write error: No space left on device")))))))
 
 (ert-deftest quarry-test-grep-replace-apply-quit-in-save ()
   "C-g while a buffer is saved restores it and stops; after the writing it stops."
@@ -5066,7 +5081,9 @@ the message of the `user-error' the command ends with, or nil."
     (let ((make-backup-files nil)
           (file (expand-file-name "x.txt" dir))
           (round-trip "the file does not read back as it is (encoding or line ends)")
-          (ambiguous "the file's encoding is ambiguous (UTF-8 mixed with other bytes)"))
+          (ambiguous "the file's encoding is ambiguous (UTF-8 mixed with other bytes)")
+          (bad-bytes (lambda (coding)
+                       (format "the file holds bytes that are not valid %s" coding))))
       ;; (BYTES CODING N NEW RESULT AFTER): the file visited with CODING, or
       ;; as Emacs detects it, line N of which has `foo' replaced by NEW.
       (pcase-dolist
@@ -5076,6 +5093,19 @@ the message of the `user-error' the command ends with, or nil."
              ;; UTF-8 with a stray byte, which Emacs reads as Latin-1.
              ("\xc3\xbc\nfoo\nbad \xff\n" nil 2 "b\u00e9" ,ambiguous nil)
              ("\xc3\xbc\nfoo\n" latin-1 2 "bar" ,ambiguous nil)
+             ;; Bytes that the encoding does not have.
+             ("# -*- coding: utf-8 -*-\r\nfoo\r\nbad \xe9 x\r\n" nil 2 "bar"
+              ,(funcall bad-bytes "utf-8-dos") nil)
+             ("foo\r\nx \xc3" nil 1 "bar" ,(funcall bad-bytes "utf-8-dos") nil)
+             ;; Visited with another encoding than the cookie names.
+             ("-*- coding: utf-8-dos -*-\nfoo\nother\n" utf-8-unix 2 "bar" nil
+              "-*- coding: utf-8-dos -*-\nbar\nother\n")
+             ("-*- coding: utf-8-dos -*-\nfoo\nother\n" latin-1-unix 2 "bar" nil
+              "-*- coding: utf-8-dos -*-\nbar\nother\n")
+             ("-*- coding: utf-8-dos -*-\r\nfoo\nx\r\n" utf-8-unix 2 "bar" nil
+              "-*- coding: utf-8-dos -*-\r\nbar\nx\r\n")
+             ("-*- coding: utf-8 -*-\nfoo\ncaf\xe9\n" latin-1-unix 2 "bar" nil
+              "-*- coding: utf-8 -*-\nbar\ncaf\xe9\n")
              ;; These are saved as they were read.
              ("foo\r\nx\r\n" nil 1 "b\u00e9" nil "b\xc3\xa9\r\nx\r\n")
              ("\xef\xbb\xbf\x66oo\nx\n" nil 1 "bar" nil "\xef\xbb\xbf\x62\x61r\nx\n")
@@ -5089,16 +5119,96 @@ the message of the `user-error' the command ends with, or nil."
         (let ((buffer (let ((coding-system-for-read coding))
                         (find-file-noselect file))))
           (with-current-buffer buffer
-            (let ((text (buffer-string)))
-              (should (equal (list bytes
-                                   (quarry-grep--replace-in-file file `((nil ,n "foo" ,new))))
-                             (list bytes (list result))))
+            (let ((text (buffer-string))
+                  (asked nil)
+                  (visited-coding buffer-file-coding-system))
+              (cl-letf (((symbol-function 'yes-or-no-p)
+                         (lambda (prompt) (push prompt asked) t))
+                        ((symbol-function 'select-safe-coding-system-interactively)
+                         (lambda (&rest args) (push args asked) 'utf-8)))
+                (should (equal (list bytes
+                                     (quarry-grep--replace-in-file file `((nil ,n "foo" ,new))))
+                               (list bytes (list result)))))
+              (should-not asked)
+              (should (coding-system-equal
+                       (coding-system-base buffer-file-coding-system)
+                       ;; ASCII only is saved as UTF-8.
+                       (if (eq (coding-system-type visited-coding) 'undecided)
+                           'utf-8
+                         (coding-system-base visited-coding))))
               (should (equal (list bytes (quarry-test-grep--bytes dir "x.txt"))
                              (list bytes (or after bytes))))
               (should-not (buffer-modified-p))
               (unless after
                 (should (equal (buffer-string) text)))))
           (kill-buffer buffer))))))
+
+(ert-deftest quarry-test-grep-replace-apply-visited-ascii ()
+  "An open file with ASCII only gets new text as UTF-8, as one that is not open."
+  (dolist (case '(("x.txt" . "foo\r\nx\r\n") ("x.txt" . "foo\nx\n") ("x.el" . "foo\nx\n")))
+    (dolist (visit '(nil t))
+      (quarry-test-grep--with-tree (dir (list (cons (car case) "")))
+        (let ((make-backup-files nil)
+              (default (default-value 'buffer-file-coding-system))
+              (file (expand-file-name (car case) dir)))
+          (quarry-test-grep--write-bytes dir (car case) (cdr case))
+          (when visit
+            (find-file-noselect file))
+          (unwind-protect
+              (progn
+                (setq-default buffer-file-coding-system 'latin-1-unix)
+                (should (equal (quarry-grep--replace-in-file file '((nil 1 "foo" "b\u00e9")))
+                               '(nil))))
+            (setq-default buffer-file-coding-system default))
+          (let ((after (string-replace "foo" "b\xc3\xa9" (cdr case))))
+            (should (equal (quarry-test-grep--bytes dir (car case)) after))
+            (when visit
+              ;; The next save of the user keeps that.
+              (with-current-buffer (get-file-buffer file)
+                (goto-char (point-max))
+                (insert "y")
+                (save-buffer)
+                (should (string-prefix-p after (quarry-test-grep--bytes dir (car case))))))))))))
+
+(ert-deftest quarry-test-grep-replace-apply-hooks-keep-their-encoding ()
+  "The encoding of the saved file is not that of files its save hooks write."
+  (quarry-test-grep--with-tree (dir '(("latin.txt" . "")))
+    (let ((make-backup-files nil)
+          (coding-system-for-write nil)
+          (default (default-value 'buffer-file-coding-system)))
+      (quarry-test-grep--write-bytes dir "latin.txt" "caf\xe9\nfoo\n")
+      (setq-default buffer-file-coding-system 'utf-8-unix)
+      (unwind-protect
+          (with-current-buffer (find-file-noselect (expand-file-name "latin.txt" dir))
+            (dolist (hook '(write-file-functions after-save-hook))
+              (add-hook hook
+                        (lambda ()
+                          (with-temp-file (expand-file-name (format "%s.log" hook) dir)
+                            (insert "\u00e9\n"))
+                          (with-current-buffer (find-file-noselect
+                                                (expand-file-name (format "%s.txt" hook) dir))
+                            (insert "\u00e9\n")
+                            (save-buffer)
+                            (kill-buffer))
+                          nil)
+                        nil t))
+            (should (equal (quarry-grep--replace-in-file buffer-file-name '((nil 2 "foo" "bar")))
+                           '(nil)))
+            (should (equal (quarry-test-grep--bytes dir "latin.txt") "caf\xe9\nbar\n"))
+            (dolist (log '("write-file-functions.log" "after-save-hook.log"
+                           "write-file-functions.txt" "after-save-hook.txt"))
+              (should (equal (quarry-test-grep--bytes dir log) "\xc3\xa9\n"))))
+        (setq-default buffer-file-coding-system default)))))
+
+(ert-deftest quarry-test-grep-replace-apply-bad-bytes-not-open ()
+  "A file with bytes its encoding does not have says so when it is not open."
+  (quarry-test-grep--with-tree (dir '(("x.txt" . "")))
+    (let ((bytes "# -*- coding: utf-8 -*-\r\nfoo\r\nbad \xe9 x\r\n"))
+      (quarry-test-grep--write-bytes dir "x.txt" bytes)
+      (should (equal (quarry-grep--replace-in-file (expand-file-name "x.txt" dir)
+                                                   '((nil 2 "foo" "bar")))
+                     '("the file holds bytes that are not valid utf-8-dos")))
+      (should (equal (quarry-test-grep--bytes dir "x.txt") bytes)))))
 
 (ert-deftest quarry-test-grep-replace-apply-mixed-line-ends ()
   "In a file with mixed line ends every line is replaced and keeps its end."

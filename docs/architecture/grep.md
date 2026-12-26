@@ -671,7 +671,11 @@ the same helper.
   (encoding or line ends)". That catches a coding cookie that names
   other line ends than the file has (`utf-8-dos` on LF lines, whose
   other lines would get CRLF) and any other decoding that loses bytes.
-  Pure ASCII read as `undecided` and written as UTF-8 round-trips. The
+  Pure ASCII read as `undecided` and written as UTF-8 round-trips. A
+  decoded text with characters that the coding system cannot encode
+  (bytes that are not valid in it, which Emacs keeps as raw bytes) is
+  rejected with "the file holds bytes that are not valid CODING"
+  (`quarry-grep--bad-bytes`). The
   cost is one `encode-coding-string` per file, too small to show in the
   bench.
 - `quarry-grep--replace-lines` goes to each line N, counted from the
@@ -688,21 +692,29 @@ the same helper.
   unsaved changes ("buffer has unsaved changes": `save-buffer` would
   write them too; the stale check misses a buffer that visits a hard
   link of the file outside the tree), not up to date with its file,
+  write-protected (`save-buffer` would ask),
   visited literally (unibyte, or a coding system of type `raw-text`,
   which `no-conversion` is too) while a new text is not ASCII, or when a
-  new text has a character that `buffer-file-coding-system` cannot
+  new text has a character that the buffer's coding system cannot
   encode (`quarry-grep--unencodable`, with the message of the temporary
-  buffer path; checked before any change, so `save-buffer` never asks
-  for another encoding; skipped for `undecided`, for which `save-buffer`
-  picks one). The two checks of the temporary buffer path hold here too
-  (`quarry-grep--buffer-encoding-reason`): the unmodified buffer, encoded
-  with `buffer-file-coding-system`, must give the file's bytes, and a
-  file whose encoding is ambiguous is rejected, except in a buffer that
-  holds its bytes as they are (`raw-text`), where ASCII text is exact.
+  buffer path). That coding system (`quarry-grep--save-coding`) is
+  `buffer-file-coding-system`, with `undecided` changed to UTF-8 as
+  below. The three checks of the temporary buffer path hold here too
+  (`quarry-grep--buffer-encoding-reason`), before any change: the
+  unmodified buffer, encoded with it, must give the file's bytes, and a
+  file whose encoding is ambiguous or that holds bytes not valid in it is
+  rejected, except in a buffer that holds its bytes as they are
+  (`raw-text`), where ASCII text is exact.
   Otherwise the changes run in a change group
   (`prepare-change-group`, `activate-change-group`, with the undo limits
   of `with-undo-amalgamate`) and, when a line changed, `save-buffer` runs
-  with `before-save-hook` and `require-final-newline` bound to nil;
+  with `before-save-hook` and `require-final-newline` bound to nil and
+  `save-buffer-coding-system` bound, in this buffer only, to the checked
+  coding system. Otherwise `select-safe-coding-system` would choose
+  again: a coding cookie wins over `buffer-file-coding-system`, line ends
+  can change in the whole file, and it can ask in the middle of the
+  apply. `coding-system-for-write` would also reach the files that save
+  hooks write. The buffer keeps the coding system;
   `after-save-hook`, `write-file-functions`, backups and the rest of
   `save-buffer` stay. On success the group is accepted and amalgamated:
   one undo step. Whether the file was written is decided from the save,
@@ -713,7 +725,7 @@ the same helper.
   `write-contents-functions` or `write-file-functions` function that
   writes the file and then signals never gets there; for that, when the
   flag is not set, the file's bytes are compared with the buffer encoded
-  with `buffer-file-coding-system` (`quarry-grep--holds-buffer-p`), and
+  with that coding system (`quarry-grep--holds-buffer-p`), and
   when they are equal the file counts as written and the buffer is
   marked unmodified with the file's modification time. The modification
   time alone would not say what was written. When the changes or

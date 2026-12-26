@@ -2623,7 +2623,8 @@ replaced, else the reason why not."
   "Return the coding system to write a file with that was read with CODING.
 A file that held only ASCII was read as `undecided'; it is written as
 UTF-8, the encoding of the new text, with its line ends."
-  (if (eq (coding-system-base coding) 'undecided)
+  ;; By type, for `prefer-utf-8' too.
+  (if (eq (coding-system-type coding) 'undecided)
       (coding-system-change-text-conversion coding 'utf-8)
     coding))
 
@@ -2647,6 +2648,17 @@ character can be mistaken for UTF-8 with stray bytes."
     (set-buffer-multibyte nil)
     (insert-file-contents-literally file)
     (buffer-string)))
+
+(defun quarry-grep--bad-bytes (coding)
+  "Return why the current buffer's text does not fit CODING, or nil.
+The buffer holds the text of a file that was decoded with CODING.  A
+byte that CODING does not have stays a character of its own, which
+CODING cannot encode; `save-buffer' would ask for another encoding."
+  (and (not (eq (coding-system-type coding) 'raw-text))
+       (save-restriction
+         (widen)
+         (unencodable-char-position (point-min) (point-max) coding))
+       (format "the file holds bytes that are not valid %s" coding)))
 
 (defun quarry-grep--unencodable (text coding)
   "Return why CODING cannot encode TEXT, a string, or nil when it can."
@@ -2806,36 +2818,49 @@ interrupt the writing."
                  (signal (car err) (cdr err)))))))
       (ignore-errors (unlock-file target)))))
 
-(defun quarry-grep--holds-buffer-p (bytes)
+(defun quarry-grep--save-coding ()
+  "Return the coding system to save the current buffer with.
+That is `buffer-file-coding-system', as `quarry-grep--write-coding' has
+it.  Without a kind of line end it says so: writing a file would take
+the system's, but the text in the buffer has the file's."
+  (let ((coding (quarry-grep--write-coding (or buffer-file-coding-system 'undecided))))
+    (if (vectorp (coding-system-eol-type coding))
+        (coding-system-change-eol-conversion coding 'unix)
+      coding)))
+
+(defun quarry-grep--holds-buffer-p (bytes coding)
   "Return non-nil when BYTES, those of a file, are the current buffer's text.
-That is the widened buffer encoded with `buffer-file-coding-system'."
+That is the widened buffer encoded with CODING."
   (string= (encode-coding-string
             (save-restriction
               (widen)
               (buffer-substring-no-properties (point-min) (point-max)))
-            buffer-file-coding-system t)
+            coding t)
            bytes))
 
-(defun quarry-grep--buffer-encoding-reason ()
-  "Return why the visited file cannot be changed exactly by saving, or nil.
+(defun quarry-grep--buffer-encoding-reason (coding)
+  "Return why saving with CODING would change other parts, or nil.
 The current buffer is unmodified, so its file must hold its text, else
 saving would change lines that are not replaced; and the encoding must
-not be ambiguous.  These are the checks of a file that no buffer visits.
+have all bytes of the file and not be ambiguous.  These are the checks
+of a file that no buffer visits.
 A buffer that holds the file's bytes as they are has no encoding to
 mistake."
   (let ((bytes (quarry-grep--file-bytes buffer-file-name)))
-    (cond ((not (quarry-grep--holds-buffer-p bytes))
+    (cond ((not (quarry-grep--holds-buffer-p bytes coding))
            quarry-grep--not-round-trip)
-          ((and (not (eq (coding-system-type buffer-file-coding-system) 'raw-text))
-                (quarry-grep--ambiguous-p buffer-file-coding-system
-                                          (quarry-grep--utf-8-p bytes)))
-           quarry-grep--ambiguous))))
+          ((and (not (eq (coding-system-type coding) 'raw-text))
+                (quarry-grep--ambiguous-p coding (quarry-grep--utf-8-p bytes)))
+           quarry-grep--ambiguous)
+          ((quarry-grep--bad-bytes coding)))))
 
 (defun quarry-grep--replace-in-buffer (lines)
   "Replace LINES in the current buffer, which visits a file, and save it.
 LINES and the result are as for `quarry-grep--replace-lines'.  The
 changes are one undo step.  The buffer is saved without
-`before-save-hook' and `require-final-newline'.  A buffer with unsaved
+`before-save-hook' and `require-final-newline', and with the encoding it
+was read with (`quarry-grep--save-coding'), whatever a coding cookie or
+the user's preferences say.  A write-protected file, a buffer with unsaved
 changes, one whose encoding cannot hold a new text, or one that saving
 would not write as the file is (`quarry-grep--buffer-encoding-reason'),
 is not changed.
@@ -2852,30 +2877,34 @@ message, and a `quit' is kept in `quit-flag' for the caller."
     (make-list (length lines) "buffer has unsaved changes"))
    ((not (verify-visited-file-modtime))
     (make-list (length lines) "buffer is not up to date with its file"))
+   ((not (file-writable-p buffer-file-name))
+    ;; `save-buffer' would ask whether to write it anyway.
+    (make-list (length lines) "file is write-protected"))
    ((and (or (not enable-multibyte-characters)
-             (eq (coding-system-type buffer-file-coding-system) 'raw-text))
+             (eq (coding-system-type (quarry-grep--save-coding)) 'raw-text))
          (cl-some (lambda (line) (string-match-p "[^[:ascii:]]" (nth 3 line))) lines))
     ;; Its bytes are characters: new text would be written as Emacs
     ;; holds it, not as the file's encoding.
     (make-list (length lines) "buffer is visited literally"))
-   ((when-let* ((coding buffer-file-coding-system)
-                ;; `save-buffer' picks an encoding for `undecided'.
-                ((not (eq (coding-system-type coding) 'undecided)))
-                (reason (cl-some (lambda (line) (quarry-grep--unencodable (nth 3 line) coding))
-                                 lines)))
-      ;; `save-buffer' would ask for another encoding.
-      (make-list (length lines) reason)))
-   ((when-let* ((reason (quarry-grep--buffer-encoding-reason)))
+   ((when-let* ((coding (quarry-grep--save-coding))
+                (reason (or (quarry-grep--buffer-encoding-reason coding)
+                            (cl-some (lambda (line)
+                                       (quarry-grep--unencodable (nth 3 line) coding))
+                                     lines))))
       (make-list (length lines) reason)))
    (t
-    (let* ((group (prepare-change-group))
+    (let* ((coding (quarry-grep--save-coding))
+           (group (prepare-change-group))
            ;; As `with-undo-amalgamate': the undo list is not truncated
            ;; in the middle, so the group can be undone.
            (undo-outer-limit nil)
            (undo-limit most-positive-fixnum)
            (undo-strong-limit most-positive-fixnum)
            (saved nil)
-           (mark-saved (lambda () (setq saved t)))
+           (mark-saved (lambda ()
+                         (setq saved t)
+                         ;; It was `undecided' for ASCII only.
+                         (setq buffer-file-coding-system coding)))
            (done nil))
       (unwind-protect
           (progn
@@ -2883,12 +2912,19 @@ message, and a `quit' is kept in `quit-flag' for the caller."
             (let ((results (let ((inhibit-quit nil))
                              (quarry-grep--replace-lines lines))))
               (when (memq nil results)
+                ;; So the `let' below is for this buffer only.
+                (make-local-variable 'save-buffer-coding-system)
                 ;; Runs first in `after-save-hook': the file is written.
                 (add-hook 'after-save-hook mark-saved -100 t)
                 (condition-case err
                     (let ((inhibit-quit nil)
                           (before-save-hook nil)
-                          (require-final-newline nil))
+                          (require-final-newline nil)
+                          ;; Else `save-buffer' chooses again: a coding
+                          ;; cookie wins, or it asks.  Unlike
+                          ;; `coding-system-for-write' this is not for
+                          ;; the files that save hooks write.
+                          (save-buffer-coding-system coding))
                       (save-buffer))
                   ((quit error)
                    (cond (saved)
@@ -2898,7 +2934,7 @@ message, and a `quit' is kept in `quit-flag' for the caller."
                          ;; finish, but the file holds the buffer.
                          ((ignore-errors
                             (quarry-grep--holds-buffer-p
-                             (quarry-grep--file-bytes buffer-file-name)))
+                             (quarry-grep--file-bytes buffer-file-name) coding))
                           (set-visited-file-modtime)
                           (set-buffer-modified-p nil))
                          (t
@@ -2944,6 +2980,8 @@ written; it waits while FILE is written."
               (make-list (length lines) quarry-grep--ambiguous))
              ((not exact)
               (make-list (length lines) quarry-grep--not-round-trip))
+             ((when-let* ((reason (quarry-grep--bad-bytes (quarry-grep--write-coding coding))))
+                (make-list (length lines) reason)))
              (t
               (let* ((coding (quarry-grep--write-coding coding))
                      (results (let ((inhibit-quit nil)
