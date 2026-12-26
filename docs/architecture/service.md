@@ -108,7 +108,7 @@ Events are translated by comparing each affected path with the disk, which
 makes paired and unpaired rename halves behave the same: a file that exists
 and is not ignored is added, a missing path is removed (a missing known
 directory removes everything below it), a new directory is walked and its
-directories watched. `notify-debouncer-full` drops a create and remove
+directories watched, and the entry of a file it replaced is removed. `notify-debouncer-full` drops a create and remove
 within its window, so raw remove and rename-away events also go straight
 to the translating thread. A changed ignore file in a non-ignored
 directory, a new `.git` that already has `info/exclude`, or lost events

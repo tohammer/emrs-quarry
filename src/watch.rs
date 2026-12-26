@@ -40,7 +40,8 @@
 //! nothing would remove it. The backend's handler therefore also sends the paths of raw removal and rename-away
 //! events straight to the watcher thread ([`translate_removed`]): each such path that is gone from the disk is
 //! removed from the index (a known directory with everything below it); paths that exist again are left to the
-//! debounced events. Removals are idempotent, so handling a path twice is harmless.
+//! debounced events, except that a directory's own path is removed, because a file may have had it.
+//! Removals are idempotent, so handling a path twice is harmless.
 //!
 //! **Translation** ([`translate`]). Only creations, removals and renames are considered; content and metadata
 //! changes are ignored. Each affected path is compared with the disk at translation time, which makes the
@@ -949,6 +950,10 @@ pub(crate) fn translate(events: &[DebouncedEvent], roots: &[PathBuf], fs: &mut i
                 }
             }
             Kind::Dir => {
+                if removed && !known {
+                    // A file may have been replaced by this directory.
+                    changes.push(Change::Remove(rel.clone()));
+                }
                 if !fs.is_ignored(&rel, true) {
                     changes.extend(fs.add_dir(&rel).into_iter().map(Change::Add));
                     covered.push(rel);
@@ -961,7 +966,7 @@ pub(crate) fn translate(events: &[DebouncedEvent], roots: &[PathBuf], fs: &mut i
 
 /// Translates the paths raw backend events reported removed or renamed away: each path that is gone from the
 /// disk now (or is no entry) is removed, like in [`translate`]; paths that exist are left to the debounced
-/// events.
+/// events. Of a path that is a directory now, only the entry is removed: it was a file, or there is none.
 pub(crate) fn translate_removed(paths: &[PathBuf], roots: &[PathBuf], fs: &mut impl Fs) -> Vec<Change> {
     let mut changes = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -972,8 +977,13 @@ pub(crate) fn translate_removed(paths: &[PathBuf], roots: &[PathBuf], fs: &mut i
         if rel.is_empty() || !seen.insert(rel.clone()) || covered.iter().any(|d| at_or_below(&rel, d)) {
             continue;
         }
-        if !matches!(fs.kind(&rel), Kind::Missing | Kind::Other) {
-            continue;
+        match fs.kind(&rel) {
+            Kind::File => continue,
+            Kind::Dir => {
+                changes.push(Change::Remove(rel));
+                continue;
+            }
+            Kind::Missing | Kind::Other => {}
         }
         if fs.is_known_dir(&rel) {
             changes.push(Change::RemoveDir(rel.clone()));
@@ -1440,6 +1450,23 @@ mod tests {
         assert_eq!(fs.log, vec!["forget d"]);
         // The root and paths outside it are skipped.
         assert_eq!(translate_removed(&[PathBuf::from(ROOT), "/x/y".into()], &[PathBuf::from(ROOT)], &mut fs), vec![]);
+    }
+
+    #[test]
+    fn file_replaced_by_directory() {
+        let fs = || FakeFs::default().with("x", Kind::Dir).with("x/f", Kind::File);
+        let got = changes(&[ev(REMOVE, &["x"]), ev(CREATE_DIR, &["x"])], &mut fs());
+        assert_eq!(got, vec![rm("x"), add("x/f")]);
+        // Also when the directory is ignored where the file was not.
+        let got = changes(&[ev(REMOVE, &["x"]), ev(CREATE_DIR, &["x"])], &mut fs().ignore("x"));
+        assert_eq!(got, vec![rm("x")]);
+        // The raw removal comes first, and is all there is when the debouncer swallows the file's events; a walk
+        // may know the directory by then.
+        let roots = [PathBuf::from(ROOT)];
+        assert_eq!(translate_removed(&abs(&["x"]), &roots, &mut fs()), vec![rm("x")]);
+        let mut known = fs().known("x");
+        assert_eq!(translate_removed(&abs(&["x"]), &roots, &mut known), vec![rm("x")]);
+        assert!(known.known.contains("x"));
     }
 
     #[test]

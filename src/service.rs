@@ -1685,6 +1685,23 @@ mod tests {
         assert!(status(&mut host).watching);
     }
 
+    /// A file replaced by a directory of the same name is no entry any more, also when the directory is there
+    /// before the removal is handled.
+    #[test]
+    fn watch_file_replaced_by_directory() {
+        let t = tree(&["keep"]);
+        let r = t.path();
+        let mut host = started(r);
+        for i in 0..10 {
+            let name = format!("thing{i}");
+            write(r, &name);
+            wait_fresh(&mut host, r, "the file");
+            std::fs::remove_file(r.join(&name)).unwrap();
+            write(r, &format!("{name}/inside"));
+            assert_follows(&mut host, r, &[&name], &format!("round {i}"));
+        }
+    }
+
     /// Directories renamed while a walk runs: the walk may watch the new path before the old one is forgotten.
     #[test]
     fn watch_directory_renamed_during_walk() {
