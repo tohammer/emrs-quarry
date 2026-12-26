@@ -152,8 +152,6 @@ decision or were found while fixing.
 - **embark, marginalia and vertico are not installed in CI;** the ERT tests
   imitate embark's transformers. Adding embark to
   `tests/install-test-packages.sh` would allow a real test.
-- **`quarry-test-ui-fido-keeps-quarry-style` logs an `invalid-function`
-  error** from icomplete's `post-command-hook` and passes; not looked into.
 - **`actions/checkout` in `ci.yml` is not pinned to a commit.**
 
 ## Extensions weighed on 2026-12-26: finder
