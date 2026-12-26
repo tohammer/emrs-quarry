@@ -486,6 +486,26 @@ UIs ask for the empty input once and do not refresh while indexing runs."
       (should (equal (quarry-test--find-file-with-keys dir "rs$ RET RET")
                      (concat dir "rs$")))))))
 
+(ert-deftest quarry-test-ui-existing-file-wins ()
+  "Input that names a file visits it, though it matches another one only.
+In a query `$', `^', `!' and \=' are syntax: `cost$' finds `xcost'."
+  (let ((dir (quarry-test--make-tree '("cost$" "xcost" "^top" "top" "src/main.rs"))))
+    (unwind-protect
+        (progn
+          (emrs-call-sync (quarry--rec-instance (quarry--ensure dir)) '(:rescan) 10)
+          (should (equal (plist-get (quarry-query dir "cost$" 10) :paths) '("xcost")))
+          (should (equal (quarry-test--find-file-with-keys dir "cost$ RET RET")
+                         (concat dir "cost$")))
+          (should (equal (plist-get (quarry-query dir "^top" 10) :paths) '("top")))
+          (should (equal (quarry-test--find-file-with-keys dir "^top RET RET")
+                         (concat dir "^top")))
+          ;; A directory is no answer: `src' still visits the only match.
+          (should (equal (quarry-test--find-file-with-keys dir "src RET RET")
+                         (concat dir "src/main.rs"))))
+      (quarry-stop-all)
+      (quarry-test--wait (lambda () (zerop (hash-table-count quarry--instances))) 3)
+      (delete-directory dir t))))
+
 ;; A style like orderless: asks the table for all candidates of the
 ;; empty prefix and relies on `completion-regexp-list' to filter them.
 (defun quarry-test--greedy-all (_string table pred _point)

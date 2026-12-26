@@ -297,7 +297,8 @@ characters get a face of their own (`quarry-match-0` to
 Your `completion-styles` (orderless, flex, ...) do not apply inside
 quarry's prompts; other prompts are unaffected. In the default
 completion UI, `TAB` completes the input when exactly one file matches,
-and `RET` on input that matches exactly one file visits it.
+and `RET` on input that matches exactly one file visits it, unless the
+input itself names a file.
 
 ### consult prompt
 

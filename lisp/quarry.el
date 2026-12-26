@@ -609,9 +609,13 @@ style applies in the prompt."
                       (setq-local completion-styles '(quarry))))
                  (completing-read prompt table nil 'confirm nil history)))
          ;; With `confirm', RET accepts the input as typed.  When it
-         ;; is not a file of the index but completes to exactly one,
-         ;; visit that one rather than a new file.
-         (match (and (not (equal path "")) (funcall table path nil nil))))
+         ;; names no file but completes to exactly one, visit that one
+         ;; rather than a new file.  Input that names a file means that
+         ;; file: as a query, `cost$' would find only `xcost'.
+         (match (and (not (equal path ""))
+                     (let ((file (concat dir path)))
+                       (or (not (file-exists-p file)) (file-directory-p file)))
+                     (funcall table path nil nil))))
     (if (stringp match) match path)))
 
 ;;;###autoload

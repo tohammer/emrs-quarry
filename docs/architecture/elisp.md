@@ -152,8 +152,9 @@ the candidates are relative to, as the consult commands do: embark's
 default action runs the command again from the prompt's directory.
 
 `quarry-find-file` reads with require-match `confirm` and history
-`quarry-file-history`; input that is not an indexed path but completes to
-exactly one is visited as that file.
+`quarry-file-history`; input that names no existing file but completes to
+exactly one is visited as that file. Input that names a file visits it,
+also when it reads as a query for another one (`cost$`).
 
 `quarry-mode-map` binds the remap of `project-find-file` directly to the
 value of `quarry-find-file-command` (`quarry-find-file` or
