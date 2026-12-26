@@ -909,6 +909,26 @@ In a query `$', `^', `!' and \=' are syntax: `cost$' finds `xcost'."
             (quarry-mode -1)))
       (delete-directory dir t))))
 
+(ert-deftest quarry-test-project-files-not-watching ()
+  "An index that is not watching can be stale: use the next method."
+  (let ((dir (quarry-test--files-tree)))
+    (unwind-protect
+        (let ((quarry-provide-project-files t)
+              (project (cons 'quarry-test dir))
+              (rec (quarry--ensure dir)))
+          (emrs-call-sync (quarry--rec-instance rec) '(:rescan) 10)
+          (unwind-protect
+              (progn
+                (quarry-mode 1)
+                (should-not (equal (project-files project) '("NEXT-METHOD")))
+                (cl-letf (((symbol-function 'display-warning) #'ignore))
+                  (quarry--on-event rec '(:watch-failed :message "limit")))
+                (should (equal (project-files project) '("NEXT-METHOD"))))
+            (quarry-mode -1)))
+      (quarry-stop-all)
+      (quarry-test--wait (lambda () (zerop (hash-table-count quarry--instances))) 3)
+      (delete-directory dir t))))
+
 (ert-deftest quarry-test-project-files-timeout ()
   "A timeout cancels the call and falls back to the next method.
 The wait reads only the module, so another process's filter does not

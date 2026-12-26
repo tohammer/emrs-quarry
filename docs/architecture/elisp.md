@@ -173,7 +173,8 @@ and menus show the key of the command it remaps to (ADR 0009).
 
 `project-files` is overridden by an `:around` method that applies only with
 `quarry-mode` and `quarry-provide-project-files`, for the whole root of a
-local project that has a running instance. It collects the `:files` stream
+local project that has a running instance whose watcher works: without
+one only the prompts rescan, so the index would be stale here. It collects the `:files` stream
 with `emrs-call-stream-sync`, which waits on the module's pipe only, so
 the filters of other processes do not run inside `project-files`
 (timers do; emrs ADR 0003), and falls back to the next method on timeout

@@ -672,7 +672,9 @@ DIR."
 (defun quarry--files-applicable-p (project dirs)
   "Return the root record when `project-files' of PROJECT in DIRS is served.
 That needs `quarry-mode', `quarry-provide-project-files', DIRS nil or
-the project root alone, a local root and a starting or running instance."
+the project root alone, a local root and a starting or running instance
+that is watching: without a watcher nothing keeps the index up to date
+between the prompts, which rescan."
   (and (bound-and-true-p quarry-mode)
        quarry-provide-project-files
        (let ((root (quarry--root (project-root project))))
@@ -682,6 +684,7 @@ the project root alone, a local root and a starting or running instance."
                        (equal (quarry--root (car dirs)) root)))
               (let ((rec (quarry--lookup root)))
                 (and rec
+                     (quarry--rec-watching rec)
                      (memq (emrs-instance-state (quarry--rec-instance rec))
                            '(starting running))
                      rec))))))

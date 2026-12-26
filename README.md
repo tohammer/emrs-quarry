@@ -361,7 +361,7 @@ With `(setq quarry-provide-project-files t)` and `quarry-mode` on,
 `project-files` is answered from the index instead of `git ls-files` or
 `find`. This speeds up commands built on it, such as
 `project-find-regexp`. It applies to local projects whose index is
-running, for the whole project root; otherwise, and after
+running and watched, for the whole project root; otherwise, and after
 `quarry-files-timeout` seconds, the normal method runs.
 
 For your own front end, `quarry-query` and `quarry-query-async` return a
