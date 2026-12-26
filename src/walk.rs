@@ -37,8 +37,16 @@ pub const VCS_DIRS: [&str; 4] = [".git", ".hg", ".svn", ".jj"];
 /// Maximum number of paths per batch passed to the callback.
 pub const BATCH_SIZE: usize = 1000;
 
-/// Called with the root-relative path of every directory a walk descends into (see [`walk_dirs`]).
-pub type OnDir = Arc<dyn Fn(&str) + Send + Sync>;
+/// Called with the root-relative path of a directory or symbolic link (see [`Visitor`]).
+pub type OnPath = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Told about what a walk meets, from several threads (see [`walk_dirs`]).
+pub struct Visitor {
+    /// Every directory below the start directory that the walk descends into, before its contents are listed.
+    pub on_dir: OnPath,
+    /// Every symbolic link that is not excluded, before its target is looked at.
+    pub on_link: OnPath,
+}
 
 #[derive(Debug, Clone)]
 pub struct WalkConfig {
@@ -190,7 +198,7 @@ struct Rules {
     types: Option<ignore::types::Types>,
     /// Consulted for entries that passed every other rule (not for the walk's start directory).
     filter: Option<EntryFilter>,
-    on_dir: Option<OnDir>,
+    on_dir: Option<OnPath>,
 }
 
 /// The configured walk builder: the one implementation of the rules (the index's parallel walk, the test
@@ -258,7 +266,7 @@ fn make_builder_from(rules: Rules, start: &Path) -> WalkBuilder {
 }
 
 /// The index's walk builder (shared by the parallel walk and the test reference walk).
-fn make_builder(config: &WalkConfig, start: &Path, extra: Gitignore, on_dir: Option<OnDir>) -> WalkBuilder {
+fn make_builder(config: &WalkConfig, start: &Path, extra: Gitignore, on_dir: Option<OnPath>) -> WalkBuilder {
     let rules = Rules {
         root: config.root.clone(),
         include_hidden: config.include_hidden,
@@ -365,8 +373,8 @@ pub fn walk(
     walk_dirs(config, dir, is_cancelled, on_batch, None)
 }
 
-/// [`walk`], also calling `on_dir` (from several threads) with the root-relative path of every directory below
-/// the start directory that the walk descends into: not ignored, not a VCS directory, not hidden when
+/// [`walk`], also telling `visitor` about directories and symbolic links. The directories are those below the
+/// start directory that the walk descends into: not ignored, not a VCS directory, not hidden when
 /// `include_hidden` is false, not a symbolic link, valid UTF-8. It is called before the directory's contents
 /// are listed. The start directory itself is not reported.
 pub fn walk_dirs(
@@ -374,7 +382,7 @@ pub fn walk_dirs(
     dir: Option<&Path>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
     on_batch: &(dyn Fn(Vec<String>) + Sync),
-    on_dir: Option<OnDir>,
+    visitor: Option<Visitor>,
 ) -> Result<WalkStats, String> {
     let started = Instant::now();
     let extra = build_extra(config)?;
@@ -394,10 +402,11 @@ pub fn walk_dirs(
     let skipped = AtomicUsize::new(0);
     let cancelled = AtomicBool::new(false);
     let root = config.root.as_path();
+    let (on_dir, on_link) = visitor.map_or((None, None), |v| (Some(v.on_dir), Some(v.on_link)));
 
     make_builder(config, &start, extra, on_dir).build_parallel().run(|| {
         let mut batcher = Batcher { buf: Vec::new(), on_batch, cancelled: &cancelled };
-        let (files, skipped, cancelled) = (&files, &skipped, &cancelled);
+        let (files, skipped, cancelled, on_link) = (&files, &skipped, &cancelled, &on_link);
         Box::new(move |res| {
             if cancelled.load(Ordering::Relaxed) || is_cancelled() {
                 cancelled.store(true, Ordering::Relaxed);
@@ -408,6 +417,13 @@ pub fn walk_dirs(
                     skipped.fetch_add(1, Ordering::Relaxed);
                 }
                 Ok(entry) => {
+                    if let Some(on_link) = on_link
+                        && entry.depth() > 0
+                        && entry.path_is_symlink()
+                        && let Some(rel) = rel_string(root, entry.path())
+                    {
+                        on_link(&rel);
+                    }
                     if entry.depth() > 0 && is_file_entry(&entry) {
                         match rel_string(root, entry.path()) {
                             Some(rel) => {
@@ -1093,10 +1109,11 @@ mod tests {
         let run_dirs = |c: &WalkConfig, dir: Option<&Path>| {
             let dirs = Arc::new(Mutex::new(BTreeSet::new()));
             let sink = dirs.clone();
-            let on_dir: OnDir = Arc::new(move |d: &str| {
+            let on_dir: OnPath = Arc::new(move |d: &str| {
                 sink.lock().unwrap().insert(d.to_string());
             });
-            walk_dirs(c, dir, &|| false, &|_| {}, Some(on_dir)).unwrap();
+            let visitor = Visitor { on_dir, on_link: Arc::new(|_: &str| {}) };
+            walk_dirs(c, dir, &|| false, &|_| {}, Some(visitor)).unwrap();
             dirs.lock().unwrap().clone()
         };
         assert_eq!(run_dirs(&cfg(r, true, &["skip/"]), None), set(&["a", "a/b", "a/c", ".hid"]));

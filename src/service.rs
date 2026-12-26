@@ -292,7 +292,7 @@ impl IndexService {
         }
         self.walk_again = false;
         self.pending_rescans.append(&mut self.next_rescans);
-        if self.has_index && self.current.len() > 0 {
+        if self.has_index && !self.current.is_empty() {
             ctx.emit(Event::Changed { added: 0, removed: self.current.len() });
         }
         self.current = Index::new();
@@ -307,10 +307,10 @@ impl IndexService {
         self.generation += 1;
         let generation = self.generation;
         let cancel = Arc::new(AtomicBool::new(false));
-        let (on_dir, watch_stamp) = match &self.watch {
+        let (visitor, watch_stamp) = match &self.watch {
             Some(watch) => {
                 let (tracker, stamp) = watch.begin_walk();
-                (Some(tracker.on_dir()), Some(stamp))
+                (Some(tracker.visitor()), Some(stamp))
             }
             None => (None, None),
         };
@@ -323,7 +323,7 @@ impl IndexService {
             let send = |request| address.lock().unwrap_or_else(|e| e.into_inner()).send(request);
             let is_cancelled = || cancel.load(Ordering::Relaxed) || token.is_cancelled();
             let on_batch = |paths| send(Request::WalkBatch { generation, paths });
-            let done = match walk::walk_dirs(&config, None, &is_cancelled, &on_batch, on_dir) {
+            let done = match walk::walk_dirs(&config, None, &is_cancelled, &on_batch, visitor) {
                 Ok(stats) => Request::WalkDone {
                     generation,
                     skipped: stats.skipped,
@@ -1756,6 +1756,72 @@ mod tests {
         std::fs::write(main.join(".git/info/exclude"), "a\n").unwrap();
         assert_eq!(host.call::<usize>(Request::Rescan).unwrap(), 5);
         assert_eq!(view_paths(&mut host), set(&[".git", "d/marker", "d/new.ex", "new.ex", "old.ex"]));
+    }
+
+    /// A symbolic link is an entry while it leads to a file, whatever happens to its target.
+    #[cfg(unix)]
+    #[test]
+    fn watch_link_follows_its_target() {
+        use std::os::unix::fs::symlink;
+        let t = tree(&["real/there", "keep"]);
+        let r = t.path();
+        std::fs::create_dir(r.join("links")).unwrap();
+        symlink("../real/there", r.join("links/listed")).unwrap();
+        symlink("../real/later", r.join("links/dangling")).unwrap();
+        symlink("dangling", r.join("links/chain")).unwrap();
+        let mut host = started(r);
+        assert_eq!(view_paths(&mut host), set(&["keep", "links/listed", "real/there"]));
+        // The target appears; a link to the link follows too.
+        write(r, "real/later");
+        wait_paths(&mut host, &["keep", "links/chain", "links/dangling", "links/listed", "real/later", "real/there"]);
+        // The target goes.
+        std::fs::remove_file(r.join("real/there")).unwrap();
+        wait_paths(&mut host, &["keep", "links/chain", "links/dangling", "real/later"]);
+        // The directory of the targets goes and comes back; a rescan in between forgets nothing.
+        rename(r, "real", "moved");
+        wait_paths(&mut host, &["keep", "moved/later"]);
+        host.call::<usize>(Request::Rescan).unwrap();
+        rename(r, "moved", "real");
+        wait_paths(&mut host, &["keep", "links/chain", "links/dangling", "real/later"]);
+        // Links that are created later, alone and in a directory that is moved in; ignored ones stay out.
+        std::fs::write(r.join(".gitignore"), "skipped\n").unwrap();
+        symlink("real/new", r.join("top")).unwrap();
+        symlink("real/new", r.join("skipped")).unwrap();
+        let outside = tree(&[]);
+        std::fs::create_dir(outside.path().join("dir")).unwrap();
+        symlink("../real/new", outside.path().join("dir/inner")).unwrap();
+        std::fs::rename(outside.path().join("dir"), r.join("dir")).unwrap();
+        eventually("the directory is watched", || watched(r).contains("dir"));
+        write(r, "marker");
+        let all = [".gitignore", "keep", "links/chain", "links/dangling", "marker", "real/later"];
+        wait_paths(&mut host, &all);
+        write(r, "real/new");
+        let with_new: Vec<&str> = all.iter().copied().chain(["dir/inner", "real/new", "top"]).collect();
+        wait_paths(&mut host, &with_new);
+        // A link that is replaced by a file is that file.
+        std::fs::remove_file(r.join("top")).unwrap();
+        write(r, "top");
+        std::fs::remove_file(r.join("real/new")).unwrap();
+        wait_paths(&mut host, &all.iter().copied().chain(["top"]).collect::<Vec<_>>());
+        wait_fresh(&mut host, r, "at the end");
+    }
+
+    /// The target changes while a walk runs, after the walk listed the link.
+    #[cfg(unix)]
+    #[test]
+    fn watch_link_target_changed_during_walk() {
+        let t = tree(&["target", "keep"]);
+        let r = t.path();
+        std::os::unix::fs::symlink("target", r.join("link")).unwrap();
+        let probe = hook::install(r);
+        probe.hold();
+        let mut host = Host::<IndexService>::start(args(r));
+        assert!(probe.wait_reached(1));
+        std::fs::remove_file(r.join("target")).unwrap();
+        wait_paths(&mut host, &["keep"]);
+        probe.release();
+        wait_indexed(&mut host, 1);
+        assert_eq!(view_paths(&mut host), set(&["keep"]));
     }
 
     /// A file replaced by a directory of the same name is no entry any more, also when the directory is there

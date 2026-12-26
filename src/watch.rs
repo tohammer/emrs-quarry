@@ -59,6 +59,12 @@
 //! with the same rules, its files added and its directories watched. A rename is thus a remove of the old
 //! path and an add of the new one, paired or not. All changes are idempotent.
 //!
+//! **Symbolic links.** A link to a file is an entry, so it comes and goes with its target, for which there is no
+//! event at the link's path. The watcher keeps the set of links that walks and events met and looks at all of them
+//! shortly after any change ([`Shared::check_links`]), at most every [`LINK_DELAY`]; that covers links to links and
+//! targets reached through linked directories. A target that is not watched (outside the root, or excluded) makes no
+//! event: its link is corrected at the next change somewhere below the root, or at the next full walk.
+//!
 //! **Full rescans.** A change to `.gitignore`, `.ignore` or `.git/info/exclude` in a directory that is not
 //! ignored, or lost events (notify's rescan flag, which inotify sets on queue overflow and FSEvents on dropped
 //! events), produce [`Output::Rescan`] instead of incremental changes; the rest of that batch is dropped,
@@ -76,7 +82,7 @@
 //! debouncer is therefore only used for debouncing: it is built over [`SharedWatcher`], whose backend watcher
 //! is shared with this module, and every watch is added and removed on the backend directly.
 
-use crate::walk::{self, IgnoreRules, OnDir, WalkConfig};
+use crate::walk::{self, IgnoreRules, Visitor, WalkConfig};
 use notify::event::{EventKind, ModifyKind, RenameMode};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
 use notify_debouncer_full::{DebounceEventResult, DebouncedEvent, Debouncer, NoCache, new_debouncer_opt};
@@ -84,12 +90,15 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The debouncing window.
 const DEBOUNCE: Duration = Duration::from_millis(100);
+
+/// How long after a change the symbolic links are looked at, together for all changes in between.
+const LINK_DELAY: Duration = Duration::from_millis(100);
 
 /// One change to the index, with a root-relative path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -277,6 +286,17 @@ struct Known {
     id: Option<DirId>,
 }
 
+/// A symbolic link that is not excluded.
+struct Link {
+    /// The clock value when a walk or the watcher met it last.
+    stamp: u64,
+    /// Another number each time it is met, so that a look at it does not overwrite a later meeting.
+    meeting: u64,
+    /// Whether it led to a file when it was looked at last; `None` before the first look after it was met, when
+    /// the walk may have listed it or not.
+    listed: Option<bool>,
+}
+
 #[derive(Default)]
 struct DirState {
     /// Known directories (root-relative; "" is the root). In [`Mode::PerDir`] each has a watch; so does a
@@ -284,6 +304,9 @@ struct DirState {
     dirs: BTreeMap<String, Known>,
     /// The path under which each directory was watched last (see "Renamed directories" in the module docs).
     ids: HashMap<DirId, String>,
+    /// The symbolic links (see "Symbolic links" in the module docs).
+    links: BTreeMap<String, Link>,
+    meetings: u64,
     clock: u64,
     failed: bool,
 }
@@ -544,6 +567,15 @@ impl Shared {
         self.with_state(|st| if st.dirs.contains_key(owner) { self.watch_git_info(st, owner, true) } else { Ok(()) });
     }
 
+    /// Records what a walk meets; see [`Shared::mark`] for `force`.
+    fn visitor(self: &Arc<Self>, force: bool) -> Visitor {
+        let (dirs, links) = (self.clone(), self.clone());
+        Visitor {
+            on_dir: Arc::new(move |rel: &str| dirs.mark(rel, force)),
+            on_link: Arc::new(move |rel: &str| links.meet_link(rel)),
+        }
+    }
+
     fn is_known(&self, rel: &str) -> bool {
         lock(&self.state).dirs.contains_key(rel)
     }
@@ -559,14 +591,58 @@ impl Shared {
             let below = st.dirs.range(prefix.clone()..).map(|(k, _)| k).take_while(|k| k.starts_with(&prefix));
             let keys: Vec<String> =
                 st.dirs.get_key_value(rel).map(|(k, _)| k).into_iter().chain(below).cloned().collect();
+            let below = st.links.range(prefix.clone()..).map(|(k, _)| k).take_while(|k| k.starts_with(&prefix));
+            for link in below.cloned().collect::<Vec<_>>() {
+                st.links.remove(&link);
+            }
             self.drop_dirs(st, &keys)
         });
     }
 
+    /// The walk or the watcher met the symbolic link `rel`, which is not excluded.
+    fn meet_link(&self, rel: &str) {
+        self.with_state(|st| {
+            st.meetings += 1;
+            st.links.insert(rel.to_string(), Link { stamp: st.clock, meeting: st.meetings, listed: None });
+            Ok(())
+        });
+    }
+
+    /// Looks at every symbolic link and returns the changes of those that lead to a file now and did not, or the
+    /// other way round.
+    fn check_links(&self) -> Vec<Change> {
+        let links: Vec<(String, u64, Option<bool>)> =
+            lock(&self.state).links.iter().map(|(rel, link)| (rel.clone(), link.meeting, link.listed)).collect();
+        let mut changes = Vec::new();
+        for (rel, meeting, listed) in links {
+            let abs = self.abs(&rel);
+            let is_link = std::fs::symlink_metadata(&abs).is_ok_and(|m| m.is_symlink());
+            let is_file = std::fs::metadata(&abs).is_ok_and(|m| m.is_file());
+            if is_link && listed == Some(is_file) {
+                continue;
+            }
+            self.with_state(|st| {
+                if let Some(link) = st.links.get_mut(&rel).filter(|link| link.meeting == meeting) {
+                    link.listed = Some(is_file);
+                    if !is_link {
+                        st.links.remove(&rel);
+                    }
+                }
+                Ok(())
+            });
+            // What became of a path that is no link any more, its own events tell.
+            if is_link {
+                changes.push(if is_file { Change::Add(rel) } else { Change::Remove(rel) });
+            }
+        }
+        changes
+    }
+
     /// Drops the directories not confirmed since the clock value `stamp` (the root and the `.git/info` entries
-    /// of kept directories stay).
+    /// of kept directories stay), and the symbolic links not met since.
     fn prune(&self, stamp: u64) {
         self.with_state(|st| {
+            st.links.retain(|_, link| link.stamp >= stamp);
             // A `.git/info` entry lives and dies with the directory holding `.git`.
             let stale = |k: &str| {
                 let owner = if k == ".git/info" { Some("") } else { k.strip_suffix("/.git/info") };
@@ -587,6 +663,7 @@ impl Shared {
             st.failed = true;
             st.dirs.clear();
             st.ids.clear();
+            st.links.clear();
         }
         self.active.store(false, Ordering::Relaxed);
         drop(lock(&self.backend).take());
@@ -633,16 +710,17 @@ pub struct WalkStamp {
     lost: u64,
 }
 
-/// Handed to a full walk: records the directories it visits.
+/// Handed to a full walk: records the directories and symbolic links it meets.
 pub struct DirTracker {
     shared: Arc<Shared>,
     force: bool,
 }
 
 impl DirTracker {
-    /// The directory callback for [`walk::walk_dirs`].
-    pub fn on_dir(self) -> OnDir {
-        Arc::new(move |rel: &str| self.shared.mark(rel, self.force))
+    /// The visitor for [`walk::walk_dirs`].
+    pub fn visitor(self) -> Visitor {
+        let DirTracker { shared, force } = self;
+        shared.visitor(force)
     }
 }
 
@@ -741,6 +819,7 @@ impl Watcher {
         }
         st.dirs.clear();
         st.ids.clear();
+        st.links.clear();
         // A new backend instead of removing each watch: nothing of the old tree can be left over in it.
         drop(lock(&shared.backend).take());
         // Before the number changes: whoever sees the new number must not use rules cached for the old tree.
@@ -816,19 +895,34 @@ fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
     let mut walks = shared.walks.load(Ordering::Relaxed);
     // A message taken from the channel while collecting removals, handled next.
     let mut next: Option<Msg> = None;
+    // When to look at the symbolic links, after a change that may have touched a target.
+    let mut links_due: Option<Instant> = None;
     loop {
-        let msg = match next.take() {
-            Some(msg) => msg,
-            None => match rx.recv() {
-                Ok(msg) => msg,
-                Err(_) => break,
-            },
+        if links_due.is_some_and(|due| due <= Instant::now()) {
+            links_due = None;
+            let backend = shared.backend_number();
+            let changes = shared.check_links();
+            if !changes.is_empty() && shared.is_active() {
+                (shared.sink)(Output::Changes { backend, changes });
+            }
+        }
+        let received = match (next.take(), links_due) {
+            (Some(msg), _) => Ok(msg),
+            (None, None) => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            (None, Some(due)) => rx.recv_timeout(due.saturating_duration_since(Instant::now())),
+        };
+        let msg = match received {
+            Ok(msg) => msg,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
         };
         if shared.closed.load(Ordering::Relaxed) {
             break;
         }
         // Read before anything is compared with the disk.
         let number = shared.backend_number();
+        let disk_fs =
+            |rules| DiskFs { shared: &shared, config: &config, rules, backend: number, links: RefCell::default() };
         // The rule cache is cleared at every full walk.
         let mut refresh_rules = |rules: &mut IgnoreRules| {
             let now = shared.walks.load(Ordering::Relaxed);
@@ -871,8 +965,10 @@ fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
                     continue;
                 }
                 refresh_rules(&mut rules);
-                let mut fs = DiskFs { shared: &shared, config: &config, rules: &mut rules, backend: number };
+                let mut fs = disk_fs(&mut rules);
                 let changes = translate_removed(&paths, &roots, &mut fs);
+                fs.meet_links();
+                links_due.get_or_insert_with(|| Instant::now() + LINK_DELAY);
                 if !changes.is_empty() && !shared.closed.load(Ordering::Relaxed) {
                     (shared.sink)(Output::Changes { backend: number, changes });
                 }
@@ -883,8 +979,13 @@ fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
                 }
                 refresh_rules(&mut rules);
                 let roots = lock(&shared.roots).clone();
-                let mut fs = DiskFs { shared: &shared, config: &config, rules: &mut rules, backend: number };
-                match translate(&events, &roots, &mut fs) {
+                let mut fs = disk_fs(&mut rules);
+                let outcome = translate(&events, &roots, &mut fs);
+                fs.meet_links();
+                if events.iter().any(is_structural) {
+                    links_due.get_or_insert_with(|| Instant::now() + LINK_DELAY);
+                }
+                match outcome {
                     Outcome::Rescan { lost } => {
                         rules.clear();
                         if lost {
@@ -934,6 +1035,19 @@ struct DiskFs<'a> {
     rules: &'a mut IgnoreRules,
     /// The number of the backend when the translation began.
     backend: u64,
+    /// The symbolic links looked at.
+    links: RefCell<Vec<String>>,
+}
+
+impl DiskFs<'_> {
+    /// Ends a translation: records the symbolic links it came across.
+    fn meet_links(self) {
+        for rel in self.links.into_inner() {
+            if !self.rules.is_ignored(&rel, false) {
+                self.shared.meet_link(&rel);
+            }
+        }
+    }
 }
 
 impl Fs for DiskFs<'_> {
@@ -944,11 +1058,8 @@ impl Fs for DiskFs<'_> {
             Ok(m) if m.is_dir() => Kind::Dir,
             Ok(m) if m.is_file() => Kind::File,
             Ok(m) if m.file_type().is_symlink() => {
-                if std::fs::metadata(&abs).is_ok_and(|t| t.is_file()) {
-                    Kind::File
-                } else {
-                    Kind::Other
-                }
+                self.links.borrow_mut().push(rel.to_string());
+                if std::fs::metadata(&abs).is_ok_and(|t| t.is_file()) { Kind::File } else { Kind::Other }
             }
             Ok(_) => Kind::Other,
         }
@@ -971,12 +1082,10 @@ impl Fs for DiskFs<'_> {
         self.rules.forget_below(&self.shared.abs(rel));
         self.shared.mark(rel, true);
         let files = Mutex::new(Vec::new());
-        let shared = self.shared.clone();
-        let on_dir: OnDir = Arc::new(move |d: &str| shared.mark(d, true));
         let closed = || self.shared.closed.load(Ordering::Relaxed);
         let on_batch = |paths: Vec<String>| lock(&files).extend(paths);
         // An error here is an invalid extra ignore pattern, which `start` already rejected.
-        let _ = walk::walk_dirs(self.config, Some(Path::new(rel)), &closed, &on_batch, Some(on_dir));
+        let _ = walk::walk_dirs(self.config, Some(Path::new(rel)), &closed, &on_batch, Some(self.shared.visitor(true)));
         files.into_inner().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -1258,7 +1367,6 @@ mod tests {
     use notify::Event;
     use notify::event::{CreateKind, DataChange, Flag, MetadataKind, RemoveKind};
     use std::collections::{BTreeMap, BTreeSet};
-    use std::time::Instant;
 
     const ROOT: &str = "/proj";
 
@@ -1700,7 +1808,7 @@ mod tests {
         watcher.shared.mark("p/old/sub", false);
         let (tracker, stamp) = watcher.begin_walk();
         std::fs::rename(t.path().join("p/old"), t.path().join("p/new")).unwrap();
-        tracker.on_dir()("p/new/sub");
+        (tracker.visitor().on_dir)("p/new/sub");
         // The walk did not see the old path.
         watcher.walk_done(stamp);
         let deadline = Instant::now() + Duration::from_secs(10);

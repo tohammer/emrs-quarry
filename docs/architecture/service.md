@@ -115,6 +115,12 @@ to the translating thread. A changed ignore file in a non-ignored
 directory, a new `.git` that already has `info/exclude`, or lost events
 produce a full rescan instead.
 
+A symbolic link to a file is an entry, but a change of its target makes no
+event at the link. The watcher keeps the set of links and looks at all of
+them, at most every 100 ms, after any change. A target that is not
+watched is therefore noticed only with the next change below the root, or
+the next walk.
+
 A known directory can have lost its watch without the watcher knowing:
 the directory was replaced, and the events were lost, or dropped with
 the batch of an ignore-file change (a `git checkout` does both at once).
