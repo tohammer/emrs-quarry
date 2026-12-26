@@ -79,8 +79,8 @@
 //!   character offsets into `:text` counted from 0, `END` exclusive, ascending and not overlapping; nil when
 //!   empty.
 //! - `:inexact` is t when `:text` is not exactly the file's line: it was cut after `:max-columns` characters, or
-//!   the line held bytes that are not valid UTF-8 (each shown as U+FFFD). The matches are found on the whole
-//!   line and listed as positions in `:text` as sent: a match that crosses the cut ends at the cut, a match
+//!   the line held bytes that are not valid UTF-8 (each shown as U+FFFD), or it is a line of a UTF-16 file with
+//!   U+FFFD in it, which malformed UTF-16 becomes. The matches are found on the whole line and listed as positions in `:text` as sent: a match that crosses the cut ends at the cut, a match
 //!   beyond it is not listed.
 //! - `:replacements` only with `:replace`, and only on a kept line whose `:inexact` is nil: a list of strings,
 //!   one per entry of `:spans` and in the same order, each the template interpolated for that match, on the
@@ -107,7 +107,8 @@
 //! - `:sorted`: every file item came in order of its path (byte order). That is so when the search ended within
 //!   `:sort-budget-ms`. Otherwise the items found until then are sent sorted and the rest as they are found.
 //! - `:millis`: from the arrival of the request to the summary. `:skipped`: files that could not be opened or
-//!   read, walk errors such as unreadable directories, and paths that are not valid UTF-8.
+//!   read, files with a line of more than 64 MiB (none of their lines is sent), walk errors such as unreadable
+//!   directories, and paths that are not valid UTF-8.
 //!
 //! A cancelled search (`emrs-cancel`, or the instance stops) sends nothing more, also no summary.
 //!
@@ -115,7 +116,7 @@
 //! is described in `src/grep/search.rs`.
 
 use crate::grep::filter::{Case, FilterSpec, Filters};
-use crate::grep::search::{Config, Item, Output, Search};
+use crate::grep::search::{Config, Item, MAX_BUFFER, Output, Search};
 use emrs::{CancelToken, Context, Error, Reply, Service, StreamSender};
 use ignore::overrides::{Override, OverrideBuilder};
 use ignore::types::{Types, TypesBuilder};
@@ -369,6 +370,7 @@ impl Service for GrepService {
                     started,
                     replace,
                     count_up_to,
+                    max_buffer: MAX_BUFFER,
                 };
                 let search = match Search::new(config) {
                     Ok(search) => search,

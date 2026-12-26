@@ -286,7 +286,8 @@ The other keys of wgrep work too, such as `C-c C-d` to delete a line.
 - Only line text can change. The filter block, headings, line numbers,
   the gap line and the status line are read-only.
 - A line shown cut (longer than `quarry-grep-max-columns`) or holding
-  bytes that are not valid UTF-8 is read-only, since writing it back
+  bytes that are not valid UTF-8 (in a UTF-16 file: malformed
+  characters, shown as `U+FFFD`) is read-only, since writing it back
   would damage the file. To edit a long line, raise
   `quarry-grep-max-columns` and search again.
 - If a file changed since the search, or a buffer visiting it has
@@ -341,6 +342,14 @@ The template syntax is that of `rg -r`:
   the line; on a file heading, all matches of the file (off when any is
   on). Point then moves to the next line with a match.
 - Filter commands keep the template and update the preview.
+- A match you switched off stays off when the preview is searched again:
+  by `g`, a filter, the history, a larger limit, or after `C-c C-c`. It
+  is recognized by its file, line number, line text and place in the
+  line. When the line changed or moved in the file, its match is on
+  again; the status line and the confirmation then say `N matches
+  switched off before not found again` (also when a filter hides them).
+- Another template, directory or primary filter pattern starts with all
+  matches on; the echo area says so when some were off.
 - The preview is an entry in the history: `C-c <` goes back to the
   search without the template.
 - `C-c C-k` leaves the preview. `e` is refused in a preview.
@@ -359,21 +368,24 @@ The template syntax is that of `rg -r`:
   `quarry-grep-max-lines` (see [Large replacements](#large-replacements)).
 
 The confirmation names the files that are folded or outside a
-narrowing: they are written too.
+narrowing: they are written too. While it waits you can leave the
+minibuffer and look around in the results. If you switch matches or
+start another search meanwhile, nothing is written, whatever you answer;
+press `C-c C-c` again.
 
-Each line is checked against the text the search found. A line is
-rejected, and its file left alone, when:
+Each line is checked against the text the search found. A line whose
+text in the file differs is rejected; the file's other lines are
+written. A file is left alone, and all its lines are rejected, when:
 
-- its text in the file differs;
 - the buffer visiting the file is read-only, has unsaved changes or is
   not up to date with the file;
 - the file cannot be read or written;
 - the file's encoding cannot hold the new text;
 - the file is UTF-8 with a stray byte that Emacs reads as Latin-1 or
-  another 8-bit encoding;
+  another 8-bit encoding, also when a buffer visits it;
 - the file, read as Emacs reads it, does not give its bytes back when
   written, such as a file whose coding cookie says CRLF but whose lines
-  end in LF;
+  end in LF, also when a buffer visits it;
 - the buffer visits the file literally (`find-file-literally`,
   `no-conversion`, `raw-text`) and the new text is not ASCII.
 
@@ -402,7 +414,10 @@ How a file is written:
   - A file with several hard links, another owner or group than a new
     file would get, or in a directory you cannot write is written in
     place, so links and owner stay. If that write fails, the old content
-    is written back.
+    is written back. If that fails too, as on a full disk, a warning
+    names the file that is cut and where its old content is: a file
+    `NAME.quarry-old-XXXXXX` next to it or in the directory for temporary
+    files, or a buffer.
   - The file is locked while it is written. When another Emacs holds the
     lock, you are asked; `C-g` there leaves the file as it was.
   - Like any Emacs save, the file is synced to disk only when
@@ -484,6 +499,9 @@ Faces: `quarry-grep-match`, `quarry-grep-match-secondary`,
 - Symbolic links are not followed; a file is found under its real path.
 - `.git`, `.hg`, `.svn` and `.jj` are never searched; files with a NUL
   byte are skipped as binary.
+- A file with a line of more than 64 MiB, such as a database dump on one
+  line, is not searched, since Emacs would run out of memory. The status
+  line counts it: `1 file skipped (could not be read)`.
 - `~/.ripgreprc`, PCRE2 and compressed files are not supported.
 - The result buffer is not a `compilation-mode` buffer: commands such as
   `grep-edit-mode` do not work in it; use `e`.

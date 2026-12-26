@@ -3768,6 +3768,166 @@ DISPLAY is the text of the `display' property, or nil."
     (goto-char (quarry-test-grep--line-pos "notes.txt" 1))
     (quarry-test-grep--refused "No filter at point" (quarry-grep-toggle-filter))))
 
+(ert-deftest quarry-test-grep-replace-touching-matches ()
+  "Matches that touch are switched one by one, also with the same new text."
+  (dolist (new '("" "b"))
+    (quarry-test-grep--with-tree (dir '(("a.txt" . "aaa\n")))
+      (quarry-test-grep--search dir "a")
+      (quarry-grep-replace new)
+      (quarry-test-grep--wait)
+      (let ((start (quarry-test-grep--text-start "a.txt" 1)))
+        (cl-flet ((off ()
+                    (mapcar (lambda (n) (get-text-property (+ start n) 'quarry-grep-replace-off))
+                            '(0 1 2))))
+          (should (equal (quarry-test-grep--replace-counts) "3 of 3"))
+          ;; The one in the middle.
+          (goto-char (1+ start))
+          (quarry-test-grep--keys "x")
+          (should (equal (off) '(nil t nil)))
+          (should (equal (quarry-test-grep--replace-counts) "2 of 3"))
+          (should (equal (quarry-test-grep--apply nil)
+                         '("Replace 2 matches on 1 line in 1 file? ")))
+          ;; The line: all off, then all on.
+          (goto-char (quarry-test-grep--line-pos "a.txt" 1))
+          (quarry-test-grep--keys "x")
+          (should (equal (off) '(t t t)))
+          (should (equal (quarry-test-grep--replace-counts) "0 of 3"))
+          (goto-char (quarry-test-grep--line-pos "a.txt" 1))
+          (quarry-test-grep--keys "x")
+          (should (equal (quarry-test-grep--replace-counts) "3 of 3"))
+          (goto-char start)
+          (quarry-test-grep--keys "x")
+          (quarry-test-grep--apply t)
+          (should (equal (quarry-test-grep--bytes dir "a.txt")
+                         (concat "a" new new "\n"))))))))
+
+(defun quarry-test-grep--off-matches ()
+  "Return the switched-off matches of the preview as a list (PATH LINE OLD)."
+  (with-current-buffer (quarry-test-grep--buffer)
+    (cl-loop for (start . end) in (quarry-grep--replacement-spans (point-min) (point-max))
+             when (get-text-property start 'quarry-grep-replace-off)
+             collect (list (get-text-property start 'quarry-grep-file)
+                           (get-text-property start 'quarry-grep-line)
+                           (buffer-substring-no-properties start end)))))
+
+(defun quarry-test-grep--switch (path line text)
+  "Press x on the first match TEXT of the result line LINE of PATH."
+  (pop-to-buffer-same-window (quarry-test-grep--buffer))
+  (goto-char (quarry-test-grep--line-pos path line))
+  (search-forward text (pos-eol))
+  (goto-char (match-beginning 0))
+  (quarry-test-grep--keys "x"))
+
+(ert-deftest quarry-test-grep-replace-off-survives-search ()
+  "A match that was switched off stays off when the preview is searched again."
+  (quarry-test-grep--with-replace (dir quarry-test-grep--apply-files "foo_([0-9])" "bar_$1")
+    (let ((off '(("a.txt" 1 "foo_2") ("b.txt" 1 "foo_5") ("d/e.txt" 1 "foo_9"))))
+      (quarry-test-grep--switch "a.txt" 1 "foo_2")
+      (quarry-test-grep--switch "b.txt" 1 "foo_5")
+      (quarry-test-grep--switch "d/e.txt" 1 "foo_9")
+      (should (equal (quarry-test-grep--off-matches) off))
+      (should-not (string-search "switched off" (quarry-test-grep--status)))
+      ;; g, a switch of the search, and context lines.
+      (dolist (keys '("g" "c" "2 C"))
+        (quarry-test-grep--keys keys)
+        (should (equal (cons keys (quarry-test-grep--off-matches)) (cons keys off)))
+        (should (equal (quarry-test-grep--replace-counts) "6 of 9"))
+        (should (string-match-p ", 3 matches switched off as before\\'"
+                                (quarry-test-grep--status))))
+      ;; One on again stays on.
+      (quarry-test-grep--switch "d/e.txt" 1 "foo_9")
+      (quarry-test-grep--keys "g")
+      (should (equal (quarry-test-grep--off-matches) (take 2 off)))
+      ;; Leaving the preview and coming back through the history.
+      (quarry-test-grep--keys "C-c C-k")
+      (quarry-test-grep--keys "C-c <")
+      (should (quarry-grep--replace-p))
+      (should (equal (quarry-test-grep--off-matches) (take 2 off)))
+      ;; A filter hides one; without the filter it is off again.
+      (quarry-test-grep--keys "- p b.txt RET")
+      (should (equal (quarry-test-grep--off-matches) (take 1 off)))
+      (should (string-match-p
+               ", 1 match switched off as before, 1 match switched off before not found again\\'"
+               (quarry-test-grep--status)))
+      (should (equal (quarry-test-grep--apply nil)
+                     '("Replace 7 matches on 5 lines in 3 files (1 match switched off before not found again)? ")))
+      (quarry-test-grep--keys "C-c <")
+      (should (equal (quarry-test-grep--off-matches) (take 2 off)))
+      ;; What is off is not written.
+      (quarry-test-grep--apply t)
+      (should (equal (quarry-test-grep--bytes dir "a.txt")
+                     "bar_1 and foo_2\nnothing\nbar_3 bar_4\n"))
+      (should (equal (quarry-test-grep--bytes dir "b.txt") "x foo_5\n"))
+      ;; Nor after that: the line of a.txt has a new text.
+      (quarry-test-grep--keys "g")
+      (should (equal (quarry-test-grep--off-matches) (take 2 off)))
+      (should-not (string-search "not found again" (quarry-test-grep--status)))
+      (quarry-test-grep--refused "No match is switched on" (quarry-grep-replace-apply)))))
+
+(ert-deftest quarry-test-grep-replace-off-not-found ()
+  "A switched-off match whose line changed or moved is counted as not found."
+  (quarry-test-grep--with-replace (dir '(("a.txt" . "foo_1\nfoo_2\nfoo_3\n")
+                                         ("b.txt" . "foo_4\nfoo_5\n"))
+                                       "foo_([0-9])" "bar_$1")
+    (quarry-test-grep--switch "a.txt" 2 "foo_2")
+    (quarry-test-grep--switch "b.txt" 1 "foo_4")
+    (quarry-test-grep--switch "b.txt" 2 "foo_5")
+    (quarry-test-grep--write-bytes dir "a.txt" "foo_1\nfoo_2 x\nfoo_3\n")
+    (quarry-test-grep--write-bytes dir "b.txt" "new\nfoo_4\nfoo_5\n")
+    (set-file-times (expand-file-name "a.txt" dir) 1000)
+    ;; "Search again first?"
+    (should (equal (length (quarry-test-grep--apply t)) 1))
+    (quarry-test-grep--wait)
+    (should (equal (quarry-test-grep--replace-counts) "5 of 5"))
+    (should (string-match-p ", 3 matches switched off before not found again\\'"
+                            (quarry-test-grep--status)))
+    (should (equal (quarry-test-grep--apply nil)
+                   '("Replace 5 matches on 5 lines in 2 files (3 matches switched off before not found again)? ")))))
+
+(ert-deftest quarry-test-grep-replace-off-larger-limit ()
+  "The search with a larger limit keeps the matches that were switched off."
+  (quarry-test-grep--with-tree (dir '(("a.txt" . "foo_1\nfoo_2\nfoo_3\n")))
+    (let ((quarry-grep-max-lines 2)
+          (quarry-grep-replace-max-lines 100))
+      (quarry-test-grep--search dir "foo_([0-9])")
+      (quarry-grep-replace "bar_$1")
+      (quarry-test-grep--wait)
+      (quarry-test-grep--switch "a.txt" 2 "foo_2")
+      (quarry-test-grep--apply t)
+      (quarry-test-grep--wait)
+      (should (equal (quarry-test-grep--replace-counts) "2 of 3"))
+      (should (equal (quarry-test-grep--off-matches) '(("a.txt" 2 "foo_2")))))))
+
+(ert-deftest quarry-test-grep-replace-off-belongs-to-preview ()
+  "Another template or pattern starts with all matches on, and says so."
+  (quarry-test-grep--with-replace (dir quarry-test-grep--apply-files "foo_([0-9])" "bar_$1")
+    (quarry-test-grep--switch "a.txt" 1 "foo_2")
+    (quarry-test-grep--switch "b.txt" 1 "foo_5")
+    (should (equal (quarry-test-grep--messages (lambda () (quarry-grep-replace "new_$1")))
+                   '("All matches are on; the 2 matches switched off belong to the preview before")))
+    (quarry-test-grep--wait)
+    (should (equal (quarry-test-grep--replace-counts) "9 of 9"))
+    (should-not (string-search "switched off" (quarry-test-grep--status)))
+    ;; Each preview has its own.
+    (quarry-test-grep--switch "c.txt" 2 "foo_6")
+    (should (equal (quarry-test-grep--messages (lambda () (quarry-test-grep--keys "C-c <")))
+                   nil))
+    (should (equal (quarry-test-grep--off-matches) '(("a.txt" 1 "foo_2") ("b.txt" 1 "foo_5"))))
+    (quarry-test-grep--keys "C-c >")
+    (should (equal (quarry-test-grep--off-matches) '(("c.txt" 2 "foo_6"))))
+    ;; A clone has its own from then on.
+    (let ((clone (clone-buffer "*quarry-grep-test-clone*")))
+      (unwind-protect
+          (progn
+            (let ((quarry-grep-buffer-name (buffer-name clone)))
+              (quarry-test-grep--switch "c.txt" 2 "foo_6")
+              (quarry-test-grep--switch "c.txt" 3 "foo_7")
+              (quarry-test-grep--keys "g")
+              (should (equal (quarry-test-grep--off-matches) '(("c.txt" 3 "foo_7")))))
+            (quarry-test-grep--keys "g")
+            (should (equal (quarry-test-grep--off-matches) '(("c.txt" 2 "foo_6")))))
+        (kill-buffer clone)))))
+
 (ert-deftest quarry-test-grep-replace-search-changes ()
   "A change keeps the template; C-c < and C-c C-k go back to the search."
   (quarry-test-grep--with-preview (dir)
@@ -4062,7 +4222,9 @@ and have the face of its result."
       (should-not (string-search "Replaced" (quarry-test-grep--status)))
       (should (equal (quarry-test-grep--results)
                      '(("a.txt" 1 "new_1x and foo_2") ("b.txt" 1 "x foo_5"))))
-      (should (quarry-grep--applicable-p)))))
+      ;; What was switched off stays off, also on the line that was written.
+      (should (equal (quarry-test-grep--replace-counts) "0 of 2"))
+      (should-not (quarry-grep--applicable-p)))))
 
 (ert-deftest quarry-test-grep-replace-apply-after-narrowing ()
   "Files and lines that a change after R leaves out are not written."
@@ -4115,6 +4277,10 @@ and have the face of its result."
       (quarry-test-grep--keys "x"))
     (should-not (quarry-grep--applicable-p))
     (quarry-test-grep--refused "No match is switched on" (quarry-grep-replace-apply))
+    ;; On again, since a match that is off stays off.
+    (dolist (path '("a.txt" "b.txt" "c.txt" "d/e.txt"))
+      (goto-char (quarry-test-grep--heading-pos path))
+      (quarry-test-grep--keys "x"))
     ;; Running, cancelled and failed.
     (quarry-test-grep--with-fake-stream
       (quarry-grep-rerun)
@@ -4142,6 +4308,163 @@ and have the face of its result."
       (quarry-test-grep--refused "narrow the search or raise `quarry-grep-max-lines'"
         (quarry-grep-replace-apply)))
     (should (equal (quarry-test-grep--bytes dir "a.txt") "foo_1 and foo_2\nnothing\nfoo_3 foo_4\n"))))
+
+;; `y-or-n-p' reads in an ordinary minibuffer: the user can leave it, work
+;; in the result buffer and answer afterwards.
+
+(defun quarry-test-grep--apply-during (function)
+  "Run `quarry-grep-replace-apply', calling FUNCTION while its question is open.
+FUNCTION is called in the result buffer, then the answer is yes.  Return
+the message of the `user-error' the command ends with, or nil."
+  (with-current-buffer (quarry-test-grep--buffer)
+    (cl-letf (((symbol-function 'y-or-n-p)
+               (lambda (_prompt) (funcall function) t)))
+      (condition-case err
+          (progn (quarry-grep-replace-apply) nil)
+        (user-error (cadr err))))))
+
+(defun quarry-test-grep--apply-files-unchanged (dir)
+  "Assert that the files of `quarry-test-grep--apply-files' in DIR are as made."
+  (pcase-dolist (`(,path . ,content) quarry-test-grep--apply-files)
+    (should (equal (list path (quarry-test-grep--bytes dir path)) (list path content)))))
+
+(ert-deftest quarry-test-grep-replace-apply-changed-during-question ()
+  "What was confirmed is written, or nothing: a change during the question stops."
+  (quarry-test-grep--with-replace (dir quarry-test-grep--apply-files "foo_([0-9])" "bar_$1")
+    (let ((other (quarry-test-grep--tree quarry-test-grep--apply-files)))
+      (unwind-protect
+          (progn
+            ;; A match switched off.
+            (should (string-match-p
+                     "matches changed while the question was open"
+                     (or (quarry-test-grep--apply-during
+                          (lambda ()
+                            (goto-char (quarry-test-grep--heading-pos "b.txt"))
+                            (quarry-grep-toggle-filter)))
+                         "written")))
+            (quarry-test-grep--apply-files-unchanged dir)
+            (should-not quarry-grep--replace-applied)
+            ;; Another one off instead: as many matches as confirmed.
+            (should (quarry-test-grep--apply-during
+                     (lambda ()
+                       (goto-char (quarry-test-grep--heading-pos "b.txt"))
+                       (quarry-grep-toggle-filter)
+                       (goto-char (quarry-test-grep--line-pos "c.txt" 2))
+                       (quarry-grep-toggle-filter))))
+            (quarry-test-grep--apply-files-unchanged dir)
+            ;; The same search again, and one in another directory that has
+            ;; the same lines.
+            (should (string-match-p
+                     "search of this buffer changed while the question was open"
+                     (or (quarry-test-grep--apply-during
+                          (lambda ()
+                            (quarry-grep-rerun)
+                            (quarry-test-grep--wait)))
+                         "written")))
+            (quarry-test-grep--apply-files-unchanged dir)
+            (should (quarry-test-grep--apply-during
+                     (lambda ()
+                       (quarry-grep--change
+                        (lambda (search) (setf (quarry-grep--search-dir search) other)))
+                       (quarry-test-grep--wait))))
+            (quarry-test-grep--apply-files-unchanged dir)
+            (quarry-test-grep--apply-files-unchanged other)
+            (should-not quarry-grep--replace-applied)
+            ;; Leaving the preview.
+            (should (quarry-test-grep--apply-during
+                     (lambda ()
+                       (quarry-grep-cancel)
+                       (quarry-test-grep--wait))))
+            (quarry-test-grep--apply-files-unchanged other)
+            (quarry-grep-history-back)
+            (quarry-test-grep--wait)
+            (should (quarry-grep--replace-p))
+            ;; The result buffer killed.
+            (should (quarry-test-grep--apply-during #'kill-current-buffer))
+            (quarry-test-grep--apply-files-unchanged dir)
+            (quarry-test-grep--apply-files-unchanged other))
+        (delete-directory other t)))))
+
+(ert-deftest quarry-test-grep-replace-apply-looked-around-during-question ()
+  "Moving, folding and narrowing during the question change nothing."
+  (quarry-test-grep--with-replace (dir quarry-test-grep--apply-files "foo_([0-9])" "bar_$1")
+    (should-not (quarry-test-grep--apply-during
+                 (lambda ()
+                   (goto-char (quarry-test-grep--heading-pos "c.txt"))
+                   (quarry-grep-toggle-fold)
+                   (goto-char (quarry-test-grep--line-pos "b.txt" 1))
+                   ;; Off and on again.
+                   (quarry-grep-toggle-filter)
+                   (goto-char (quarry-test-grep--line-pos "b.txt" 1))
+                   (quarry-grep-toggle-filter)
+                   (narrow-to-region (point-min) (quarry-test-grep--heading-pos "b.txt")))))
+    (should (equal (quarry-test-grep--bytes dir "b.txt") "x bar_5\n"))
+    (should (equal (quarry-test-grep--bytes dir "c.txt") "keep\nbar_6 end\nbar_7\nlast line\n"))
+    (should (equal (plist-get quarry-grep--replace-applied :lines) 6))))
+
+(ert-deftest quarry-test-grep-replace-other-questions-during-change ()
+  "The questions to search again do nothing for a search that replaced theirs."
+  (quarry-test-grep--with-replace (dir quarry-test-grep--apply-files "foo_([0-9])" "bar_$1")
+    (cl-flet ((search-other ()
+                (quarry-grep-change-literal)
+                (quarry-test-grep--wait)))
+      (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "foo_5")))
+        ;; The larger limit.
+        (quarry-test-grep--fake-total 73412)
+        (should (quarry-test-grep--apply-during #'search-other))
+        (should-not (quarry-grep--search-max-lines quarry-grep--current))
+        (should (equal (quarry-grep--filter-pattern
+                        (quarry-grep--primary quarry-grep--current))
+                       "foo_5"))
+        ;; Files that changed since the search.
+        (let ((b (expand-file-name "b.txt" dir)))
+          (set-file-times b (time-add (file-attribute-modification-time (file-attributes b)) 3)))
+        (let ((sent nil))
+          (should (quarry-test-grep--apply-during
+                   (lambda ()
+                     (quarry-grep-rerun)
+                     (quarry-test-grep--wait)
+                     (setq sent (length quarry-test-grep--requests)))))
+          (should (= (length quarry-test-grep--requests) sent)))
+        (quarry-test-grep--apply-files-unchanged dir)))))
+
+(ert-deftest quarry-test-grep-replace-apply-search-while-writing ()
+  "A search started while files are written stops it; its results stay unmarked."
+  (quarry-test-grep--with-replace (dir quarry-test-grep--apply-files "foo_([0-9])" "bar_$1")
+    (let ((other (quarry-test-grep--tree quarry-test-grep--apply-files))
+          (results (quarry-test-grep--buffer)))
+      (unwind-protect
+          (progn
+            (with-current-buffer (find-file-noselect (expand-file-name "b.txt" dir))
+              (add-hook 'after-save-hook
+                        (lambda ()
+                          (with-current-buffer results
+                            (quarry-grep--change
+                             (lambda (search) (setf (quarry-grep--search-dir search) other)))
+                            (quarry-test-grep--wait)))
+                        nil t))
+            (let ((messages (quarry-test-grep--messages
+                             (lambda () (quarry-test-grep--apply t)))))
+              (should (equal (car (last messages))
+                             "Replaced 3 lines in 2 files; 0 rejected; stopped, 2 files not processed")))
+            (should (equal (quarry-test-grep--bytes dir "a.txt")
+                           "bar_1 and bar_2\nnothing\nbar_3 bar_4\n"))
+            (should (equal (quarry-test-grep--bytes dir "b.txt") "x bar_5\n"))
+            (should (equal (quarry-test-grep--bytes dir "c.txt")
+                           "keep\nfoo_6 end\nfoo_7\nlast line\n"))
+            (quarry-test-grep--apply-files-unchanged other)
+            (with-current-buffer results
+              (should-not quarry-grep--replace-applied))
+            (should-not (quarry-test-grep--replace-results)))
+        (delete-directory other t))))
+  ;; The buffer killed.
+  (quarry-test-grep--with-replace (dir quarry-test-grep--apply-files "foo_([0-9])" "bar_$1")
+    (let ((results (quarry-test-grep--buffer)))
+      (with-current-buffer (find-file-noselect (expand-file-name "b.txt" dir))
+        (add-hook 'after-save-hook (lambda () (kill-buffer results)) nil t))
+      (quarry-test-grep--apply t)
+      (should (equal (quarry-test-grep--bytes dir "b.txt") "x bar_5\n"))
+      (should (equal (quarry-test-grep--bytes dir "d/e.txt") "foo_8foo_9\n")))))
 
 (defun quarry-test-grep--fake-total (total)
   "Make the summary of the current preview a truncated one with TOTAL."
@@ -4737,6 +5060,70 @@ and have the face of its result."
                      '("the file does not read back as it is (encoding or line ends)")))
       (should (equal (quarry-test-grep--bytes dir "dos.txt") bytes)))))
 
+(ert-deftest quarry-test-grep-replace-apply-visited-encodings ()
+  "A buffer is saved only when that writes the file's other bytes as they are."
+  (quarry-test-grep--with-tree (dir '(("x.txt" . "")))
+    (let ((make-backup-files nil)
+          (file (expand-file-name "x.txt" dir))
+          (round-trip "the file does not read back as it is (encoding or line ends)")
+          (ambiguous "the file's encoding is ambiguous (UTF-8 mixed with other bytes)"))
+      ;; (BYTES CODING N NEW RESULT AFTER): the file visited with CODING, or
+      ;; as Emacs detects it, line N of which has `foo' replaced by NEW.
+      (pcase-dolist
+          (`(,bytes ,coding ,n ,new ,result ,after)
+           `(;; The cookie says CRLF; the lines end in LF.
+             ("-*- coding: utf-8-dos -*-\nfoo\nx\n" nil 2 "bar" ,round-trip nil)
+             ;; UTF-8 with a stray byte, which Emacs reads as Latin-1.
+             ("\xc3\xbc\nfoo\nbad \xff\n" nil 2 "b\u00e9" ,ambiguous nil)
+             ("\xc3\xbc\nfoo\n" latin-1 2 "bar" ,ambiguous nil)
+             ;; These are saved as they were read.
+             ("foo\r\nx\r\n" nil 1 "b\u00e9" nil "b\xc3\xa9\r\nx\r\n")
+             ("\xef\xbb\xbf\x66oo\nx\n" nil 1 "bar" nil "\xef\xbb\xbf\x62\x61r\nx\n")
+             ("\xff\xfe\x66\0o\0o\0\n\0\xc2\x80\n\0" nil 1 "bar" nil
+              "\xff\xfe\x62\0a\0r\0\n\0\xc2\x80\n\0")
+             ("caf\xe9\nfoo\n" nil 2 "b\u00e9" nil "caf\xe9\nb\xe9\n")
+             ;; A buffer that holds the bytes as they are.
+             ("\xc3\xbc\nfoo\nbad \xff\n" no-conversion 2 "bar" nil
+              "\xc3\xbc\nbar\nbad \xff\n")))
+        (quarry-test-grep--write-bytes dir "x.txt" bytes)
+        (let ((buffer (let ((coding-system-for-read coding))
+                        (find-file-noselect file))))
+          (with-current-buffer buffer
+            (let ((text (buffer-string)))
+              (should (equal (list bytes
+                                   (quarry-grep--replace-in-file file `((nil ,n "foo" ,new))))
+                             (list bytes (list result))))
+              (should (equal (list bytes (quarry-test-grep--bytes dir "x.txt"))
+                             (list bytes (or after bytes))))
+              (should-not (buffer-modified-p))
+              (unless after
+                (should (equal (buffer-string) text)))))
+          (kill-buffer buffer))))))
+
+(ert-deftest quarry-test-grep-replace-apply-mixed-line-ends ()
+  "In a file with mixed line ends every line is replaced and keeps its end."
+  (dolist (visit '(nil t))
+    (quarry-test-grep--with-tree (dir '(("m.txt" . "")))
+      (let ((make-backup-files nil))
+        (quarry-test-grep--write-bytes dir "m.txt" "foo_1 x\r\nfoo_2\nfoo_3\r\n\r\nfoo_4\r")
+        (when visit
+          (find-file-noselect (expand-file-name "m.txt" dir)))
+        (quarry-test-grep--search dir "foo_([0-9])")
+        (quarry-grep-replace "b\u00e4r_$1")
+        (quarry-test-grep--wait)
+        (quarry-test-grep--apply t)
+        (should (equal (mapcar (lambda (result) (nth 2 result))
+                               (quarry-test-grep--replace-results))
+                       '(applied applied applied applied)))
+        (should (equal (quarry-test-grep--bytes dir "m.txt")
+                       "b\xc3\xa4r_1 x\r\nb\xc3\xa4r_2\nb\xc3\xa4r_3\r\n\r\nb\xc3\xa4r_4\r")))))
+  ;; A carriage return that ends no line is text.
+  (with-temp-buffer
+    (insert "foo\rx\nfoo\r")
+    (should (equal (quarry-grep--replace-lines '((nil 1 "foo" "bar") (nil 2 "foo" "bar")))
+                   '("line changed since the search" "line changed since the search")))
+    (should (equal (buffer-string) "foo\rx\nfoo\r"))))
+
 (ert-deftest quarry-test-grep-replace-apply-utf-16 ()
   "A UTF-16 file is not taken for UTF-8 mixed with other bytes."
   (quarry-test-grep--with-tree (dir '(("u16.txt" . "")))
@@ -4873,6 +5260,63 @@ and have the face of its result."
           (should (equal (directory-files dir nil "\\`[^.]\\|\\`\\.[^.]")
                          '("hard.txt" "hard2.txt" "kept.txt" "link.txt" "modes.txt" "target.txt"))))
       (delete-directory dir t))))
+
+(ert-deftest quarry-test-grep-replace-apply-write-back-fails ()
+  "When a file is cut and cannot be written back, its old content is kept."
+  ;; WHERE the old content must be: back in the file, in a file next to it,
+  ;; or, when nothing can be written, in a buffer.
+  (dolist (where '(back file buffer))
+    (quarry-test-grep--with-tree (dir '(("h.txt" . "")))
+      (let* ((bytes "caf\xe9\nfoo\n")
+             (target (expand-file-name "h.txt" dir))
+             (write (symbol-function 'write-region))
+             (failures 0)
+             (warnings nil))
+        (quarry-test-grep--write-bytes dir "h.txt" bytes)
+        ;; Two names: written in place.
+        (add-name-to-file target (expand-file-name "h2.txt" dir))
+        (let ((result
+               (cl-letf (((symbol-function 'write-region)
+                          (lambda (start end file &rest args)
+                            (cond ((and (equal file target)
+                                        (or (not (eq where 'back)) (zerop failures)))
+                                   ;; As on a full disk: truncated, then nothing.
+                                   (cl-incf failures)
+                                   (apply write "" nil file args)
+                                   (signal 'file-error '("Write error" "No space left on device")))
+                                  ((eq where 'buffer)
+                                   (signal 'file-error '("Write error" "No space left on device")))
+                                  (t (apply write start end file args)))))
+                         ((symbol-function 'display-warning)
+                          (lambda (_type message &rest _) (push message warnings))))
+                 (car (quarry-grep--replace-in-file target '((nil 2 "foo" "bar"))))))
+              (new (cl-remove-if-not (lambda (buffer)
+                                         (string-search "quarry-old" (buffer-name buffer)))
+                                       (buffer-list)))
+              (old (directory-files dir t "quarry-old")))
+          (unwind-protect
+              (progn
+                (should (string-prefix-p "Write error: No space left on device" result))
+                (should (= failures (if (eq where 'back) 1 2)))
+                (pcase where
+                  ('back
+                   (should (equal (quarry-test-grep--bytes dir "h.txt") bytes))
+                   (should-not (or warnings old new)))
+                  ('file
+                   (should (equal (length old) 1))
+                   (should-not new)
+                   (should (equal (quarry-test-grep--bytes dir (car old)) bytes))
+                   (should (string-search (car old) result))
+                   (should (string-search (car old) (car warnings)))
+                   (should (string-search target (car warnings))))
+                  ('buffer
+                   (should-not old)
+                   (should (equal (length new) 1))
+                   (with-current-buffer (car new)
+                     (should (equal (buffer-string) bytes))
+                     (should (string-search (buffer-name) result))
+                     (should (string-search (buffer-name) (car warnings)))))))
+            (mapc #'kill-buffer new)))))))
 
 (ert-deftest quarry-test-grep-replace-apply-search-directory ()
   "The files are those of the search directory, wherever the buffer is."

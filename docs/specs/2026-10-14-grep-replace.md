@@ -124,10 +124,20 @@ properties over its span:
 |---|---|
 | `quarry-grep-replacement` | the new text of this match |
 | `quarry-grep-replace-off` | t when the match is switched off |
+| `quarry-grep-replace-id` | the number of this match (added on 2026-12-26: matches that touch can have the same new text, such as an empty one, and `x` must switch one of them) |
 | `display` | when on: the old text in the face `quarry-grep-replace-old` (struck through) followed by the new text in `quarry-grep-replace-new`. When off: not set; the match shows in `quarry-grep-match` as without a template |
 
 `x` changes only `quarry-grep-replace-off` and `display`, with
 `inhibit-read-only`, and updates the header counts.
+
+(Added on 2026-12-26: any search again switched all matches on, and the
+next `C-c C-c` wrote them.) A match that is off stays off when the
+search with the same directory, template and primary pattern runs again,
+whatever filters, files, context or limit it has, and when the history
+comes back to it. It is identified by path, line number, line text and
+place in the line. The status line and the question to replace say how
+many were not found again, since a changed line's match is on; another
+template or pattern starts with all matches on, and a message says so.
 
 A kept line without `:replacements` (an inexact line) has no
 `quarry-grep-replacement`. It is shown as without a template, and the
@@ -166,7 +176,10 @@ it asks "Replace N matches
 on L lines in F files? " (`y-or-n-p`). (Changed on 2026-10-17, asked
 for by the author: the question adds "(N files folded, M files outside
 the narrowing)" with the parts that apply, since those files are
-written too.)
+written too. Changed on 2026-12-26: the question can be left like any
+minibuffer, so after the answer the buffer must still show the same
+search with the same matches switched on; otherwise nothing is written
+and a `user-error` says why.)
 
 For each file block with switched-on matches, in buffer order:
 
@@ -203,11 +216,16 @@ For each file block with switched-on matches, in buffer order:
    exactly, else its lines are rejected with "the file does not read
    back as it is (encoding or line ends)"; a `utf-8-dos` cookie on a file
    with LF lines would have got CRLF on every line. UTF-16 is exempt
-   from the ambiguity check, whose byte pairs often look like UTF-8.)
+   from the ambiguity check, whose byte pairs often look like UTF-8.
+   Changed on 2026-12-26: a visiting buffer gets the same two checks,
+   round trip and ambiguity, before anything changes.)
 3. For each line, in ascending order: go to line N (counted from the
    start of the widened buffer). The line must equal the old line
    exactly; otherwise the line is rejected with "line changed since
-   the search", and the file's other lines go on. Replacing a line
+   the search", and the file's other lines go on. (Changed on
+   2026-12-26: a `\r` before the newline, which Emacs keeps in the buffer
+   of a file with mixed line ends and the search leaves out, is no
+   difference and stays.) Replacing a line
    never changes the line count, since templates have no newline, so
    the numbers stay valid.
 4. If at least one line was changed: a visiting buffer is saved with

@@ -126,6 +126,33 @@ searcher reports matches only, as before. A distance above 1000 is taken
 as 1000 (`MAX_CONTEXT`, ADR 0015): the searcher holds that many lines of
 every file across the refills of its buffer, with or without a match.
 
+## Memory
+
+The searcher reads a file through a buffer that holds a whole line. Each
+walker thread's buffer is limited to 64 MiB (`MAX_BUFFER` in
+`search.rs`, the searcher's `heap_limit`); a line that does not fit is an
+error of its file, which is counted as `:skipped` like one that cannot be
+read, gives no lines, also not those before the long one, and the search
+goes on. A thread keeps its buffer until the search ends.
+
+Measured on 2026-12-26 in batch Emacs (release build, 8 threads), peak
+resident size of the Emacs process, of which about 70 MB are Emacs and
+the module:
+
+| Files, each one line without a line end | Limit | Peak | Time |
+|---|---|---|---|
+| 1 of 300 MB | none | 491 MB | 1.0 s |
+| 1 of 300 MB | 256 MiB | 333 MB | 0.6 s |
+| 1 of 300 MB | 64 MiB | 136 MB | 0.2 s |
+| 8 of 150 MB | 128 MiB | 1,119 MB | 4.4 s |
+| 8 of 150 MB | 64 MiB | 595 MB | 1.5 s |
+| 8 of 150 MB | 32 MiB | 333 MB | 0.4 s |
+| 8 of 150 MB | 16 MiB | 202 MB | 0.2 s |
+
+The worst case is the limit times the number of threads. 64 MiB keeps
+that at about 0.5 GB for 8 threads and still searches minified code and
+JSON files of tens of MB on one line.
+
 ## Order
 
 Finished file items go into a buffer behind a mutex until
@@ -353,6 +380,7 @@ first character.
 | `quarry-grep-separator` | the empty line that ends a file block | t |
 | `quarry-grep-status` | the status line | t |
 | `quarry-grep-replacement` | the span of a primary match with a new text, during a preview | the new text of this match |
+| `quarry-grep-replace-id` | the same span | the number of this match; tells touching matches apart, whose new texts can be the same |
 | `quarry-grep-replace-off` | the same span | t when the match is switched off |
 | `display` | the same span, when the match is on | the old text in `quarry-grep-replace-old` followed by the new text in `quarry-grep-replace-new` |
 
@@ -544,8 +572,8 @@ edited with wgrep.
 **Rendering.** The buffer text is what it is without a template. For
 each primary span of a line item with `:replacements`,
 `quarry-grep--put-replacement` puts `quarry-grep-replacement` (the new
-text) and `display` over the span (`quarry-grep--replace-display`); a switched-off
-match has `quarry-grep-replace-off` t and no `display`. Three buffer
+text), `quarry-grep-replace-id` and `display` over the span
+(`quarry-grep--replace-display`); a switched-off match has `quarry-grep-replace-off` t and no `display`. Three buffer
 local counters feed the header and the status line:
 `quarry-grep--replace-total` and `quarry-grep--replace-on` (matches that
 have a new text, and those switched on) and `quarry-grep--replace-inexact`
@@ -558,11 +586,30 @@ file whose lines are all inexact is shown.
 During a preview that was not applied it goes to
 `quarry-grep--toggle-replacements`, which takes its target from
 `quarry-grep--replacement-target`: the matches (found through
-`quarry-grep-replacement`) of the line, or of the whole block when point
+`quarry-grep-replace-id`) of the line, or of the whole block when point
 is on a heading. On a match it switches that one, otherwise all of them
 (off when any is on, else on). Only `quarry-grep-replace-off` and
 `display` change, with `inhibit-read-only`, and the counters. Then point
 moves to the next visible line with a match.
+
+**Searching again.** `quarry-grep--run` calls
+`quarry-grep--remember-switched-off` before it erases a preview. It
+keeps the switched-off matches in the buffer-local alist
+`quarry-grep--replace-switched-off`, from what the preview is
+(`quarry-grep--preview`: directory, template, primary pattern and
+whether it is a regexp) to a hash table of matches
+(`quarry-grep--match`: path, line number, line text, start and end in
+the line). Matches in the buffer are entered or removed as they are
+switched; those not in the buffer stay, so a filter can hide one and the
+history can go back to another preview. On a line that was written, a
+match that was off is entered with the new text and its new place. The
+lists and tables are replaced, never modified, since a clone shares
+them. `quarry-grep--insert-file` switches the matches in the table off
+and counts them (`quarry-grep--replace-restored`); the rest of the table
+is what a complete search did not find (`quarry-grep--missing-off`),
+which the status line and the question to replace name. A change to a
+preview with no table of its own is told in the echo area when matches
+were off.
 
 **Old module.** `quarry-grep--on-batch` checks the first items of a
 search that has a template (`quarry-grep--replace-unknown-p`): a kept
@@ -579,6 +626,14 @@ switched on) and nil otherwise; `quarry-grep--applicable-p` is its
 negation and the menu's predicate. Then the stale check of `e` runs;
 stale files lead to the question to search again, and nothing is written
 either way (a modified visiting buffer would be saved with its edits).
+`y-or-n-p` reads in an ordinary minibuffer, so while a question is open
+the user can switch matches, search again or kill the buffer. Every
+question about the results, also that of `e`, therefore goes through
+`quarry-grep--ask`, which signals a `user-error` when the buffer is gone
+or shows another search afterwards (`quarry-grep--results-shown-p`:
+buffer, search number and search value). After the question to replace,
+the refusals are checked again and a new work list must equal the
+confirmed one.
 `quarry-grep--replace-work` reads the buffer, widened, into a list of
 (PATH . LINES) per file block, each line (BOL N OLD NEW): OLD is the text
 after the prefix, NEW the same with each switched-on span replaced by its
@@ -620,7 +675,10 @@ the same helper.
   cost is one `encode-coding-string` per file, too small to show in the
   bench.
 - `quarry-grep--replace-lines` goes to each line N, counted from the
-  start of the widened buffer, and compares it with OLD. A mismatch is
+  start of the widened buffer, and compares it with OLD
+  (`quarry-grep--line-is-p`). In a file with mixed line ends Emacs leaves
+  the `\r` of a CRLF line in the buffer, while the service takes it off;
+  such a line counts as equal and keeps its `\r`. A mismatch is
   rejected with "line changed since the search". A template has no
   newline, so replacing a line never changes the line count. A line is
   changed by `quarry-grep--replace-text`, which replaces only what
@@ -636,7 +694,12 @@ the same helper.
   encode (`quarry-grep--unencodable`, with the message of the temporary
   buffer path; checked before any change, so `save-buffer` never asks
   for another encoding; skipped for `undecided`, for which `save-buffer`
-  picks one). Otherwise the changes run in a change group
+  picks one). The two checks of the temporary buffer path hold here too
+  (`quarry-grep--buffer-encoding-reason`): the unmodified buffer, encoded
+  with `buffer-file-coding-system`, must give the file's bytes, and a
+  file whose encoding is ambiguous is rejected, except in a buffer that
+  holds its bytes as they are (`raw-text`), where ASCII text is exact.
+  Otherwise the changes run in a change group
   (`prepare-change-group`, `activate-change-group`, with the undo limits
   of `with-undo-amalgamate`) and, when a line changed, `save-buffer` runs
   with `before-save-hook` and `require-final-newline` bound to nil;
@@ -702,11 +765,17 @@ the same helper.
     cannot be written), is written in place
     (`quarry-grep--write-in-place`), since a rename would split the links
     or change the owner; its old bytes are read first and written back
-    if the write fails.
+    if the write fails. When that fails too, `quarry-grep--keep-old`
+    puts them into a new file next to the target, or in
+    `temporary-file-directory`, or into a buffer; a warning and the
+    reason of the rejected lines name the place.
 - A read or write error rejects all the file's lines with the error
   message; the other files go on.
 
-`quarry-grep--apply` loops over the files with `inhibit-quit` t, so a
+`quarry-grep--apply` takes the search directory once. A save hook or a
+question of `save-buffer` can start another search in the buffer or kill
+it while the loop runs; the loop then stops after that file and only
+reports in the echo area. It runs with `inhibit-quit` t, so a
 `C-g` in its own bookkeeping only sets `quit-flag`, which it looks at
 after each file. `quarry-grep--replace-in-file` binds `inhibit-quit` nil
 while it reads and changes a file and while `save-buffer` runs, so a
@@ -741,7 +810,8 @@ the expected content. Measured on 2026-10-14: release build, Emacs 31.1,
 Intel Core i5-8365U (8 threads), tree on tmpfs, two runs each, about 10%
 apart. *Preview* is from the start of the search to its end with
 everything rendered; *work* is collecting the switched-on lines
-(`quarry-grep--replace-work`); *apply* is the write loop
+(`quarry-grep--replace-work`), which since 2026-12-26 is done twice,
+before and after the question; *apply* is the write loop
 (`quarry-grep--apply`).
 
 | Tree | Files | Matches | Preview | Work | Apply |

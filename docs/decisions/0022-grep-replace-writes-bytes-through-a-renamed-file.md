@@ -43,7 +43,8 @@ save without the before-save hooks.
   symbolic link is followed, so it stays a link. A file with more than
   one hard link, or one whose new file would get another owner or
   group, is written in place, with its old bytes written back if that
-  fails.
+  fails. (Since 2026-12-26 a failed write-back leaves them in a new file
+  or a buffer, which a warning names.)
 - A file decoded with a coding system other than UTF-8 or `undecided`
   whose bytes contain a valid multibyte UTF-8 sequence is not written:
   its encoding is ambiguous.
