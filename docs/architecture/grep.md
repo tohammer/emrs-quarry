@@ -59,6 +59,10 @@ searches without replacements.
 The walker comes from `walk::walker`, so the rules for version control
 directories, hidden files, ignore files and extra ignore lines are those
 of the index, with ignore files and hidden files switchable per search.
+That includes the `info/exclude` of a linked worktree or a submodule,
+where `.git` is a file that names the git directory: the `ignore` crate
+does not look there, so `walk::walker` adds it (`LinkedExcludes`), unless
+ignore files are switched off.
 Only regular files are searched. Symbolic links are not, neither to
 directories (the walker never follows them) nor to files (the index lists
 those; grep leaves them out as `rg` does, so that a file is found once,
@@ -988,12 +992,15 @@ would hide the input. Of a message with several lines the last one is
 shown, where the regexp engine names the mistake.
 
 **Candidates** have the shape of `consult-ripgrep`'s (ADR 0018):
-`PATH:LINE:TEXT`, `consult-file` and `consult--prefix-group` on the
-path, `consult-line-number` on the number, `consult-highlight-match` on
-the primary matches, and the face list `(quarry-grep-match-secondary
+`PATH:LINE:TEXT`, `consult-file` and quarry's own property
+`quarry-consult-grep--path` on the path, `consult-line-number` on the
+number, `consult-highlight-match` on the primary matches, and the face
+list `(quarry-grep-match-secondary
 consult-grep-context)` on the others, which consult leaves out of its
 matches. Category `consult-grep`, state `consult--grep-state`, so
-preview, grouping and embark's export are consult's.
+preview and embark's export work as for `consult-ripgrep`. The group
+function is quarry's own, `quarry-consult-grep--group`, which reads that
+property: consult 3.9 renamed the one its own function reads.
 
 **The prompt** is `consult--read` over split, min-input, throttle (the
 two options of this file), the step, indicator and refresh, with

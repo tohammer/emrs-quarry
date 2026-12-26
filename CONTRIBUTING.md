@@ -81,8 +81,8 @@ QUARRY_TEST_LOAD_PATH=~/.emacs.d/straight/build/consult:~/.emacs.d/straight/buil
 ```
 
 - `tests/quarry-consult-tests.el` and `tests/quarry-consult-grep-tests.el`
-  need consult (2.0 or later for the file finder; the live grep is
-  tested with 3.7) and compat. Without them the script says so and skips
+  need consult 2.0 or later (the suite passes with 2.0, 2.9, 3.0 and 3.7
+  to 3.10) and compat. Without them the script says so and skips
   the tests that call consult; the tests of the async steps, of the
   input syntax, of the directory logic and of loading without consult
   still run.

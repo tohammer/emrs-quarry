@@ -91,7 +91,9 @@ Options (group `projdex`):
    `:require-match t`, `:history '(:input projdex-consult-history)`,
    `:async-wrap #'identity` (the pipeline is complete; consult's default
    wrapper would add split, indicator and refresh a second time),
-   `default-directory` bound to the root.
+   `default-directory` bound to the root. (Changed on 2026-12-26: the
+   category is `multi-category`, and each candidate names its absolute
+   file in the text property of that name, as in `quarry-find-file`.)
 5. `find-file` of root plus the chosen path (concatenated, not
    `expand-file-name`, as in `projdex-find-file`).
 

@@ -36,7 +36,9 @@ results into it were compared:
   the pipeline protocol breaks the adapter; the end-to-end ERT tests
   catch that when `tests/run-ert.sh` finds consult through
   `PROJDEX_TEST_LOAD_PATH`, and are skipped otherwise. (Corrected
-  2026-10-09: the step tests do not load consult.)
+  2026-10-09: the step tests do not load consult. Added 2026-12-26: in
+  CI and before a release a missing consult is an error, since
+  `QUARRY_TEST_REQUIRE_PACKAGES` is set there.)
 - Text properties of consult's candidates are internals too, and can
   change without an error: consult 3.9 renamed `consult--prefix-group` to
   `consult--group`, and the live grep lost its file headings. (Added

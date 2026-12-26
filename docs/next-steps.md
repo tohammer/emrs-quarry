@@ -68,8 +68,8 @@ architecture.md or an ADR.
   `tests/run-ert.sh` with `QUARRY_TEST_LOAD_PATH` pointing at it (and at
   compat); without it the tests that call consult are skipped.
 - The live grep uses more consult internals than the file finder's front
-  end (ADR 0018): `consult--grep-state`, `consult--prefix-group`,
-  `consult--lookup-member`, the candidate layout `consult--grep-position`
+  end (ADR 0018): `consult--grep-state`, `consult--lookup-member`, the
+  candidate layout `consult--grep-position`
   reads, the face `consult-grep-context`, and the split functions in
   `consult-async-split-styles-alist`. After a consult upgrade, rerun
   `tests/run-ert.sh` with consult on `QUARRY_TEST_LOAD_PATH`;
