@@ -138,6 +138,10 @@ comes back to it. It is identified by path, line number, line text and
 place in the line. The status line and the question to replace say how
 many were not found again, since a changed line's match is on; another
 template or pattern starts with all matches on, and a message says so.
+A match in a file that something else changed, whose line text is or was
+on several lines of the file, is switched off by its line number and
+counted as uncertain in the status line and the question, until the user
+switches it or applies the replacement.
 
 A kept line without `:replacements` (an inexact line) has no
 `quarry-grep-replacement`. It is shown as without a template, and the
@@ -218,7 +222,11 @@ For each file block with switched-on matches, in buffer order:
    with LF lines would have got CRLF on every line. UTF-16 is exempt
    from the ambiguity check, whose byte pairs often look like UTF-8.
    Changed on 2026-12-26: a visiting buffer gets the same two checks,
-   round trip and ambiguity, before anything changes.)
+   round trip and ambiguity, before anything changes. A file with bytes
+   that its encoding does not have is rejected with "the file holds bytes
+   that are not valid CODING", visited or not, and a visiting buffer
+   whose file is write-protected with "file is write-protected":
+   `save-buffer` would ask about either.)
 3. For each line, in ascending order: go to line N (counted from the
    start of the widened buffer). The line must equal the old line
    exactly; otherwise the line is rejected with "line changed since
@@ -233,7 +241,9 @@ For each file block with switched-on matches, in buffer order:
    the file, with `coding-system-for-write` bound to the coding system
    it was read with, and then killed. (Added in task 4: a file read as
    `undecided`, that is pure ASCII, is written as UTF-8 with its line
-   ends, the encoding of the new text.) A file that cannot be read or
+   ends, the encoding of the new text. Changed on 2026-12-26: a visiting
+   buffer is saved with exactly the coding system that was checked, its
+   own or UTF-8 for `undecided`, whatever a coding cookie says.) A file that cannot be read or
    written rejects all its lines, with the error message.
    (Changed after the review: a visiting buffer is saved with
    `before-save-hook` and `require-final-newline` bound to nil, the
@@ -327,6 +337,8 @@ about 13 s without; the backlog records it.)
 | A visiting buffer has unsaved changes (added after the second review) | its lines are rejected: "buffer has unsaved changes" |
 | A visiting buffer's encoding cannot hold a new text (added after the second review) | its lines are rejected with the message of the temporary buffer; the buffer is not changed |
 | A file's decoded text does not encode back to its bytes (added after the second review) | its lines are rejected: "the file does not read back as it is (encoding or line ends)"; nothing is written |
+| A file holds bytes that its encoding does not have (added on 2026-12-26) | its lines are rejected: "the file holds bytes that are not valid CODING"; nothing is written |
+| A visiting buffer's file is write-protected (added on 2026-12-26: `save-buffer` would ask) | its lines are rejected: "file is write-protected" |
 | A hook fails or quits after a visiting buffer's file was written (added after the second review) | the lines count as applied; the error is shown, a quit stops after this file |
 | Another Emacs holds the file's lock (added after the second review) | `ask-user-about-lock` asks once; an answer that refuses rejects the file's lines, `C-g` stops; nothing is written either way |
 | A module older than this feature | it ignores `:replace`; the rebuild message below |

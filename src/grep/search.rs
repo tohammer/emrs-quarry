@@ -88,7 +88,7 @@ use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -96,8 +96,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The largest line buffer of a walker thread: 64 MiB. The searcher reads a file through a buffer that must hold
 /// a whole line (and the lines before it that may become context), so without a bound a file of some GB without
-/// a line end is read into memory. A file that needs more is skipped and counted as such. Measured
-/// (`docs/architecture/grep.md`, "Memory"): 8 threads that meet such files at once take 0.5 GB.
+/// a line end is read into memory. A file that needs more is searched again without context, and when a line alone
+/// does not fit it is skipped and counted as such. Measured (`docs/architecture/grep.md`, "Memory"): 8 threads that
+/// meet such files at once take 0.5 GB.
 pub const MAX_BUFFER: usize = 64 << 20;
 
 /// What one search is asked to do; the checked form of the `(:search …)` request.
@@ -294,6 +295,7 @@ impl Search {
             replace: config.replace.as_deref().map(str::as_bytes),
             before: config.before as u64,
             after: config.after as u64,
+            max_buffer: config.max_buffer,
             deadline: config.started.checked_add(config.sort_budget),
             lines: AtomicUsize::new(0),
             beyond: AtomicUsize::new(0),
@@ -311,18 +313,8 @@ impl Search {
                 shared: &shared,
                 // Each thread has its own matchers: a shared regex makes the threads contend for its cache.
                 filters: config.filters.clone(),
-                // The terminator must be the line matchers' (`filter.rs`), or the searcher refuses the matcher.
-                // Lines still end at `\n` only; a `\r` before it belongs to the terminator.
-                searcher: SearcherBuilder::new()
-                    .binary_detection(BinaryDetection::quit(0))
-                    .line_terminator(LineTerminator::crlf())
-                    .line_number(true)
-                    // A line that does not fit is an error of its file, as a failed read is.
-                    .heap_limit(Some(config.max_buffer))
-                    // From the primary filter's matches; `LineSink` picks what is near a kept line.
-                    .before_context(config.before)
-                    .after_context(config.after)
-                    .build(),
+                // From the primary filter's matches; `LineSink` picks what is near a kept line.
+                searcher: searcher(config.max_buffer, config.before, config.after),
             };
             Box::new(move |entry| worker.visit(entry))
         });
@@ -368,6 +360,7 @@ struct Shared<'a> {
     /// The context distances, as line numbers are counted.
     before: u64,
     after: u64,
+    max_buffer: usize,
     /// Until then file items are collected in `pending`.
     /// `None`: never (the budget is beyond what the clock can express).
     deadline: Option<Instant>,
@@ -504,6 +497,21 @@ impl Shared<'_> {
     }
 }
 
+/// The searcher of a walker thread, with `before` and `after` context lines.
+fn searcher(max_buffer: usize, before: usize, after: usize) -> Searcher {
+    SearcherBuilder::new()
+        .binary_detection(BinaryDetection::quit(0))
+        // The terminator must be the line matchers' (`filter.rs`), or the searcher refuses the matcher.
+        // Lines still end at `\n` only; a `\r` before it belongs to the terminator.
+        .line_terminator(LineTerminator::crlf())
+        .line_number(true)
+        // What does not fit is an error of its file, as a failed read is.
+        .heap_limit(Some(max_buffer))
+        .before_context(before)
+        .after_context(after)
+        .build()
+}
+
 /// The state of one walker thread.
 struct Worker<'a> {
     shared: &'a Shared<'a>,
@@ -548,7 +556,7 @@ impl Worker<'_> {
         };
         // Before the content is read: a change during the search then shows as a newer time on disk.
         let mtime = file.metadata().and_then(|meta| meta.modified()).ok().map(unix_millis);
-        let mut sink = LineSink {
+        let new_sink = || LineSink {
             shared,
             path,
             utf_16: None,
@@ -564,7 +572,23 @@ impl Worker<'_> {
             counted: 0,
             binary_late: false,
         };
-        if self.searcher.search_file(self.filters.primary(), &file, &mut sink).is_err() {
+        let mut sink = new_sink();
+        let mut result = self.searcher.search_file(self.filters.primary(), &file, &mut sink);
+        // The context lines share the buffer. The searcher's own errors, among them that something does not fit, are
+        // not the system's; without context only a line can be too long.
+        let retry =
+            (shared.before > 0 || shared.after > 0) && result.as_ref().is_err_and(|err| err.raw_os_error().is_none());
+        if retry {
+            // Nothing of the first sink was delivered or counted. One searcher at a time: each keeps its buffer.
+            self.searcher = searcher(shared.max_buffer, 0, 0);
+            sink = new_sink();
+            result =
+                (&file).rewind().and_then(|()| self.searcher.search_file(self.filters.primary(), &file, &mut sink));
+            self.searcher = searcher(shared.max_buffer, shared.before as usize, shared.after as usize);
+            // Matches of the primary filter that are not kept: only some of the lines around.
+            sink.lines.retain(|line| !line.context);
+        }
+        if result.is_err() {
             shared.skipped.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -1900,6 +1924,7 @@ mod tests {
             replace: None,
             before: 0,
             after: 0,
+            max_buffer: MAX_BUFFER,
             deadline: None,
             lines: AtomicUsize::new(0),
             beyond: AtomicUsize::new(0),
@@ -1999,6 +2024,52 @@ mod tests {
         let Some(Item::Summary { files_searched, skipped, lines, truncated, .. }) = out.summary() else { panic!() };
         assert_eq!((files_searched, skipped, truncated), (3 + 2 * threads(), 2 * threads(), false));
         assert_eq!(lines, 2 + 3 + 2 * threads());
+    }
+
+    #[test]
+    fn a_file_whose_context_is_beyond_the_buffer_is_searched_without() {
+        let t = tree(&[]);
+        // The held context lines take more than the buffer's limit, a single line does not. The first is a match
+        // of the primary filter that is not kept.
+        let wide = "x".repeat(10 << 10);
+        let filler = format!("{wide}\n").repeat(60);
+        for n in 0..2 * threads() {
+            write(t.path(), &format!("a/wide{n}.txt"), format!("{filler}needle no\nneedle yes\n{filler}needle yes\n"));
+            write(t.path(), &format!("b/{n}.txt"), "before\nneedle yes\nafter\n");
+        }
+        write(t.path(), "c/long.txt", format!("needle yes\n{}\n", "x".repeat(300 << 10)));
+        let config = Config {
+            dir: t.path().to_path_buf(),
+            filters: Filters::compile(&[line("needle"), line("yes")], Case::Smart).unwrap(),
+            types: None,
+            globs: None,
+            use_ignore_files: true,
+            include_hidden: true,
+            ignores: Vec::new(),
+            max_lines: usize::MAX,
+            max_columns: 500,
+            before: 50,
+            after: 50,
+            sort_budget: Duration::from_secs(60),
+            started: Instant::now(),
+            replace: None,
+            count_up_to: None,
+            max_buffer: 256 << 10,
+        };
+        let out = Mock::new(usize::MAX, usize::MAX);
+        assert!(Search::new(config).unwrap().run(&out));
+        let Some(Item::Summary { files_searched, skipped, lines, .. }) = out.summary() else { panic!() };
+        assert_eq!((files_searched, skipped, lines), (4 * threads(), 1, 6 * threads()));
+        for item in out.sent.lock().unwrap().iter() {
+            let Item::File { path, lines, .. } = item else { continue };
+            let shown: Vec<_> = lines.iter().map(|line| (line.n, line.context)).collect();
+            let expected = if path.starts_with("a/") {
+                vec![(62, false), (123, false)]
+            } else {
+                vec![(1, true), (2, false), (3, true)]
+            };
+            assert_eq!(shown, expected, "{path}");
+        }
     }
 
     #[test]

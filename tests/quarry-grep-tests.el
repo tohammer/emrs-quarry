@@ -3884,6 +3884,90 @@ DISPLAY is the text of the `display' property, or nil."
     (should (equal (quarry-test-grep--apply nil)
                    '("Replace 5 matches on 5 lines in 2 files (3 matches switched off before not found again)? ")))))
 
+(defconst quarry-test-grep--uncertain-1
+  "1 match switched off by line number alone: equal lines in a changed file")
+
+(ert-deftest quarry-test-grep-replace-off-equal-lines ()
+  "A match off among equal lines of a changed file is named as uncertain."
+  (quarry-test-grep--with-replace (dir '(("a.txt" . "foo_1\nfoo_1\nfoo_1\n"))
+                                       "foo_([0-9])" "bar_$1")
+    (quarry-test-grep--switch "a.txt" 3 "foo_1")
+    ;; The match that was switched off is on line 4 now.
+    (quarry-test-grep--write-bytes dir "a.txt" "foo_1\nfoo_1\nfoo_1\nfoo_1\n")
+    (set-file-times (expand-file-name "a.txt" dir) 1000)
+    ;; Searching again does not settle it.
+    (dotimes (_ 2)
+      (quarry-test-grep--keys "g")
+      (should (equal (quarry-test-grep--off-matches) '(("a.txt" 3 "foo_1"))))
+      (should (string-suffix-p (concat ", 1 match switched off as before, "
+                                       quarry-test-grep--uncertain-1)
+                               (quarry-test-grep--status)))
+      (should (equal (quarry-test-grep--apply nil)
+                     (list (format "Replace 3 matches on 3 lines in 1 file (%s)? "
+                                   quarry-test-grep--uncertain-1)))))
+    ;; The user does.
+    (quarry-test-grep--switch "a.txt" 3 "foo_1")
+    (should-not (string-search "line number alone" (quarry-test-grep--status)))
+    (quarry-test-grep--switch "a.txt" 4 "foo_1")
+    (quarry-test-grep--keys "g")
+    (should (equal (quarry-test-grep--off-matches) '(("a.txt" 4 "foo_1"))))
+    (should (string-suffix-p ", 1 match switched off as before" (quarry-test-grep--status)))
+    (quarry-test-grep--apply t)
+    (should (equal (quarry-test-grep--bytes dir "a.txt") "bar_1\nbar_1\nbar_1\nfoo_1\n")))
+  ;; The equal line is gone: which of the two was it?
+  (quarry-test-grep--with-replace (dir '(("a.txt" . "x\nfoo_1\nfoo_1\n")) "foo_([0-9])" "bar_$1")
+    (quarry-test-grep--switch "a.txt" 2 "foo_1")
+    (quarry-test-grep--write-bytes dir "a.txt" "x\nfoo_1\n")
+    (set-file-times (expand-file-name "a.txt" dir) 1000)
+    (quarry-test-grep--keys "g")
+    (should (string-suffix-p quarry-test-grep--uncertain-1 (quarry-test-grep--status))))
+  ;; No equal line, and equal lines in a file that did not change.
+  (quarry-test-grep--with-replace (dir '(("a.txt" . "foo_1\nfoo_2\n") ("b.txt" . "foo_1\nfoo_1\n"))
+                                       "foo_([0-9])" "bar_$1")
+    (quarry-test-grep--switch "a.txt" 1 "foo_1")
+    (quarry-test-grep--switch "b.txt" 1 "foo_1")
+    (quarry-test-grep--write-bytes dir "a.txt" "foo_1\nfoo_3\n")
+    (set-file-times (expand-file-name "a.txt" dir) 1000)
+    (quarry-test-grep--keys "g")
+    (should (string-suffix-p ", 2 matches switched off as before" (quarry-test-grep--status)))))
+
+(ert-deftest quarry-test-grep-replace-off-equal-lines-own-write ()
+  "Writing a file does not make its matches among equal lines uncertain."
+  (dolist (visit '(nil t hook))
+    (quarry-test-grep--with-replace (dir '(("a.txt" . "foo_1\nfoo_1\nfoo_1\nfoo_1\nfoo_2\n"))
+                                         "foo_([0-9])" "bar_$1")
+      (let ((file (expand-file-name "a.txt" dir)))
+        (when visit
+          (with-current-buffer (find-file-noselect file)
+            (when (eq visit 'hook)
+              ;; As a formatter does after the save: not our write.
+              (add-hook 'after-save-hook
+                        (lambda ()
+                          (write-region "foo_1\n" nil file t 'silent)
+                          (set-file-times file 1000)
+                          (set-visited-file-modtime))
+                        nil t))))
+        (quarry-test-grep--switch "a.txt" 2 "foo_1")
+        (quarry-test-grep--switch "a.txt" 4 "foo_1")
+        ;; A filter hides them while the file is written.
+        (quarry-test-grep--keys "+ l foo_2 RET")
+        (should (equal (quarry-test-grep--replace-counts) "1 of 1"))
+        (quarry-test-grep--apply t)
+        (quarry-test-grep--keys "C-c <")
+        (should (equal (cons visit (quarry-test-grep--off-matches))
+                       (cons visit '(("a.txt" 2 "foo_1") ("a.txt" 4 "foo_1")))))
+        (should (equal (list visit (and (string-search "line number alone"
+                                                       (quarry-test-grep--status))
+                                        t))
+                       (list visit (eq visit 'hook))))
+        (unless (eq visit 'hook)
+          (quarry-test-grep--apply t)
+          (should (equal (quarry-test-grep--bytes dir "a.txt")
+                         "bar_1\nfoo_1\nbar_1\nfoo_1\nbar_2\n"))
+          (quarry-test-grep--keys "g")
+          (should (string-suffix-p ", 2 matches switched off as before"
+                                   (quarry-test-grep--status))))))))
+
 (ert-deftest quarry-test-grep-replace-off-larger-limit ()
   "The search with a larger limit keeps the matches that were switched off."
   (quarry-test-grep--with-tree (dir '(("a.txt" . "foo_1\nfoo_2\nfoo_3\n")))
@@ -4327,6 +4411,41 @@ the message of the `user-error' the command ends with, or nil."
   "Assert that the files of `quarry-test-grep--apply-files' in DIR are as made."
   (pcase-dolist (`(,path . ,content) quarry-test-grep--apply-files)
     (should (equal (list path (quarry-test-grep--bytes dir path)) (list path content)))))
+
+(ert-deftest quarry-test-grep-replace-apply-applied-during-question ()
+  "When the replacement was applied while its question was open, it is not again."
+  (quarry-test-grep--with-replace (dir quarry-test-grep--apply-files "foo_([0-9])" "bar_$1")
+    (let ((applied nil))
+      (should (equal (quarry-test-grep--apply-during
+                      (lambda ()
+                        (quarry-test-grep--apply t)
+                        (setq applied quarry-grep--replace-applied)
+                        ;; What a second run would overwrite.
+                        (quarry-test-grep--write-bytes dir "b.txt" "x foo_5\n")))
+                     "The replacement was applied; g searches again"))
+      (should applied)
+      (should (eq quarry-grep--replace-applied applied))
+      (should (equal (quarry-test-grep--bytes dir "b.txt") "x foo_5\n")))))
+
+(ert-deftest quarry-test-grep-replace-apply-buffer-killed-in-question ()
+  "Killing the result buffer from the minibuffer of a question is no other error."
+  (quarry-test-grep--with-replace (dir quarry-test-grep--apply-files "foo_([0-9])" "bar_$1")
+    (let* ((buffer (quarry-test-grep--buffer))
+           (minibuffer-setup-hook minibuffer-setup-hook)
+           (map (define-keymap "C-c k" (lambda () (interactive) (kill-buffer buffer)))))
+      (add-hook 'minibuffer-setup-hook
+                (lambda () (use-local-map (make-composed-keymap map (current-local-map)))))
+      (dolist (keys '("C-c C-c C-c k y RET" "C-c C-c C-c k n RET"))
+        (unless (buffer-live-p buffer)
+          (quarry-test-grep--search dir "foo_([0-9])")
+          (quarry-grep-replace "bar_$1")
+          (quarry-test-grep--wait)
+          (setq buffer (quarry-test-grep--buffer)))
+        (pop-to-buffer-same-window buffer)
+        (let ((err (should-error (execute-kbd-macro (kbd keys)))))
+          (should-not (buffer-live-p buffer))
+          (should (equal err '(user-error "The search of this buffer changed while the question was open; nothing was done"))))
+        (quarry-test-grep--apply-files-unchanged dir)))))
 
 (ert-deftest quarry-test-grep-replace-apply-changed-during-question ()
   "What was confirmed is written, or nothing: a change during the question stops."
@@ -4788,11 +4907,10 @@ the message of the `user-error' the command ends with, or nil."
           (progn
             (with-current-buffer buffer
               (setq buffer-read-only nil))
-            ;; No to "try to save anyway?".
             (cl-letf (((symbol-function 'yes-or-no-p)
-                       (lambda (prompt) (push prompt asked) nil)))
+                       (lambda (prompt) (push prompt asked) t)))
               (quarry-test-grep--apply t))
-            (should (string-match-p "write-protected" (car asked)))
+            (should-not asked)
             (with-current-buffer buffer
               (should (equal (buffer-string) "foo_2\nfoo_3\n"))
               (should-not (buffer-modified-p))
@@ -4802,10 +4920,26 @@ the message of the `user-error' the command ends with, or nil."
             (let ((results (quarry-test-grep--replace-results)))
               (should (equal (mapcar (lambda (result) (seq-take result 3)) results)
                              '(("a.txt" 1 applied) ("c.txt" 1 rejected) ("c.txt" 2 rejected))))
-              (should (string-match-p "allowed to write" (nth 3 (nth 1 results)))))
+              (should (equal (nth 3 (nth 1 results)) "file is write-protected")))
             (should (string-match-p "\nReplaced 1 line in 1 file; 2 rejected\\'"
                                     (quarry-test-grep--status))))
-        (set-file-modes c #o644)))))
+        (set-file-modes c #o644))))
+  ;; The writing itself fails.
+  (quarry-test-grep--with-replace (dir '(("c.txt" . "foo_2\nfoo_3\n")) "foo_([0-9])" "bar_$1")
+    (let ((buffer (find-file-noselect (expand-file-name "c.txt" dir)))
+          (write (symbol-function 'write-region)))
+      (cl-letf (((symbol-function 'write-region)
+                 (lambda (start end file &rest args)
+                   (if (equal file (buffer-file-name buffer))
+                       (signal 'file-error '("Write error" "No space left on device"))
+                     (apply write start end file args)))))
+        (quarry-test-grep--apply t))
+      (with-current-buffer buffer
+        (should (equal (buffer-string) "foo_2\nfoo_3\n"))
+        (should-not (buffer-modified-p)))
+      (should (equal (quarry-test-grep--replace-results)
+                     '(("c.txt" 1 rejected "Write error: No space left on device")
+                       ("c.txt" 2 rejected "Write error: No space left on device")))))))
 
 (ert-deftest quarry-test-grep-replace-apply-quit-in-save ()
   "C-g while a buffer is saved restores it and stops; after the writing it stops."
@@ -5066,7 +5200,9 @@ the message of the `user-error' the command ends with, or nil."
     (let ((make-backup-files nil)
           (file (expand-file-name "x.txt" dir))
           (round-trip "the file does not read back as it is (encoding or line ends)")
-          (ambiguous "the file's encoding is ambiguous (UTF-8 mixed with other bytes)"))
+          (ambiguous "the file's encoding is ambiguous (UTF-8 mixed with other bytes)")
+          (bad-bytes (lambda (coding)
+                       (format "the file holds bytes that are not valid %s" coding))))
       ;; (BYTES CODING N NEW RESULT AFTER): the file visited with CODING, or
       ;; as Emacs detects it, line N of which has `foo' replaced by NEW.
       (pcase-dolist
@@ -5076,6 +5212,19 @@ the message of the `user-error' the command ends with, or nil."
              ;; UTF-8 with a stray byte, which Emacs reads as Latin-1.
              ("\xc3\xbc\nfoo\nbad \xff\n" nil 2 "b\u00e9" ,ambiguous nil)
              ("\xc3\xbc\nfoo\n" latin-1 2 "bar" ,ambiguous nil)
+             ;; Bytes that the encoding does not have.
+             ("# -*- coding: utf-8 -*-\r\nfoo\r\nbad \xe9 x\r\n" nil 2 "bar"
+              ,(funcall bad-bytes "utf-8-dos") nil)
+             ("foo\r\nx \xc3" nil 1 "bar" ,(funcall bad-bytes "utf-8-dos") nil)
+             ;; Visited with another encoding than the cookie names.
+             ("-*- coding: utf-8-dos -*-\nfoo\nother\n" utf-8-unix 2 "bar" nil
+              "-*- coding: utf-8-dos -*-\nbar\nother\n")
+             ("-*- coding: utf-8-dos -*-\nfoo\nother\n" latin-1-unix 2 "bar" nil
+              "-*- coding: utf-8-dos -*-\nbar\nother\n")
+             ("-*- coding: utf-8-dos -*-\r\nfoo\nx\r\n" utf-8-unix 2 "bar" nil
+              "-*- coding: utf-8-dos -*-\r\nbar\nx\r\n")
+             ("-*- coding: utf-8 -*-\nfoo\ncaf\xe9\n" latin-1-unix 2 "bar" nil
+              "-*- coding: utf-8 -*-\nbar\ncaf\xe9\n")
              ;; These are saved as they were read.
              ("foo\r\nx\r\n" nil 1 "b\u00e9" nil "b\xc3\xa9\r\nx\r\n")
              ("\xef\xbb\xbf\x66oo\nx\n" nil 1 "bar" nil "\xef\xbb\xbf\x62\x61r\nx\n")
@@ -5089,16 +5238,96 @@ the message of the `user-error' the command ends with, or nil."
         (let ((buffer (let ((coding-system-for-read coding))
                         (find-file-noselect file))))
           (with-current-buffer buffer
-            (let ((text (buffer-string)))
-              (should (equal (list bytes
-                                   (quarry-grep--replace-in-file file `((nil ,n "foo" ,new))))
-                             (list bytes (list result))))
+            (let ((text (buffer-string))
+                  (asked nil)
+                  (visited-coding buffer-file-coding-system))
+              (cl-letf (((symbol-function 'yes-or-no-p)
+                         (lambda (prompt) (push prompt asked) t))
+                        ((symbol-function 'select-safe-coding-system-interactively)
+                         (lambda (&rest args) (push args asked) 'utf-8)))
+                (should (equal (list bytes
+                                     (quarry-grep--replace-in-file file `((nil ,n "foo" ,new))))
+                               (list bytes (list result)))))
+              (should-not asked)
+              (should (coding-system-equal
+                       (coding-system-base buffer-file-coding-system)
+                       ;; ASCII only is saved as UTF-8.
+                       (if (eq (coding-system-type visited-coding) 'undecided)
+                           'utf-8
+                         (coding-system-base visited-coding))))
               (should (equal (list bytes (quarry-test-grep--bytes dir "x.txt"))
                              (list bytes (or after bytes))))
               (should-not (buffer-modified-p))
               (unless after
                 (should (equal (buffer-string) text)))))
           (kill-buffer buffer))))))
+
+(ert-deftest quarry-test-grep-replace-apply-visited-ascii ()
+  "An open file with ASCII only gets new text as UTF-8, as one that is not open."
+  (dolist (case '(("x.txt" . "foo\r\nx\r\n") ("x.txt" . "foo\nx\n") ("x.el" . "foo\nx\n")))
+    (dolist (visit '(nil t))
+      (quarry-test-grep--with-tree (dir (list (cons (car case) "")))
+        (let ((make-backup-files nil)
+              (default (default-value 'buffer-file-coding-system))
+              (file (expand-file-name (car case) dir)))
+          (quarry-test-grep--write-bytes dir (car case) (cdr case))
+          (when visit
+            (find-file-noselect file))
+          (unwind-protect
+              (progn
+                (setq-default buffer-file-coding-system 'latin-1-unix)
+                (should (equal (quarry-grep--replace-in-file file '((nil 1 "foo" "b\u00e9")))
+                               '(nil))))
+            (setq-default buffer-file-coding-system default))
+          (let ((after (string-replace "foo" "b\xc3\xa9" (cdr case))))
+            (should (equal (quarry-test-grep--bytes dir (car case)) after))
+            (when visit
+              ;; The next save of the user keeps that.
+              (with-current-buffer (get-file-buffer file)
+                (goto-char (point-max))
+                (insert "y")
+                (save-buffer)
+                (should (string-prefix-p after (quarry-test-grep--bytes dir (car case))))))))))))
+
+(ert-deftest quarry-test-grep-replace-apply-hooks-keep-their-encoding ()
+  "The encoding of the saved file is not that of files its save hooks write."
+  (quarry-test-grep--with-tree (dir '(("latin.txt" . "")))
+    (let ((make-backup-files nil)
+          (coding-system-for-write nil)
+          (default (default-value 'buffer-file-coding-system)))
+      (quarry-test-grep--write-bytes dir "latin.txt" "caf\xe9\nfoo\n")
+      (setq-default buffer-file-coding-system 'utf-8-unix)
+      (unwind-protect
+          (with-current-buffer (find-file-noselect (expand-file-name "latin.txt" dir))
+            (dolist (hook '(write-file-functions after-save-hook))
+              (add-hook hook
+                        (lambda ()
+                          (with-temp-file (expand-file-name (format "%s.log" hook) dir)
+                            (insert "\u00e9\n"))
+                          (with-current-buffer (find-file-noselect
+                                                (expand-file-name (format "%s.txt" hook) dir))
+                            (insert "\u00e9\n")
+                            (save-buffer)
+                            (kill-buffer))
+                          nil)
+                        nil t))
+            (should (equal (quarry-grep--replace-in-file buffer-file-name '((nil 2 "foo" "bar")))
+                           '(nil)))
+            (should (equal (quarry-test-grep--bytes dir "latin.txt") "caf\xe9\nbar\n"))
+            (dolist (log '("write-file-functions.log" "after-save-hook.log"
+                           "write-file-functions.txt" "after-save-hook.txt"))
+              (should (equal (quarry-test-grep--bytes dir log) "\xc3\xa9\n"))))
+        (setq-default buffer-file-coding-system default)))))
+
+(ert-deftest quarry-test-grep-replace-apply-bad-bytes-not-open ()
+  "A file with bytes its encoding does not have says so when it is not open."
+  (quarry-test-grep--with-tree (dir '(("x.txt" . "")))
+    (let ((bytes "# -*- coding: utf-8 -*-\r\nfoo\r\nbad \xe9 x\r\n"))
+      (quarry-test-grep--write-bytes dir "x.txt" bytes)
+      (should (equal (quarry-grep--replace-in-file (expand-file-name "x.txt" dir)
+                                                   '((nil 2 "foo" "bar")))
+                     '("the file holds bytes that are not valid utf-8-dos")))
+      (should (equal (quarry-test-grep--bytes dir "x.txt") bytes)))))
 
 (ert-deftest quarry-test-grep-replace-apply-mixed-line-ends ()
   "In a file with mixed line ends every line is replaced and keeps its end."

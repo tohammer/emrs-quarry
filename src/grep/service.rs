@@ -108,7 +108,8 @@
 //!   `:sort-budget-ms`. Otherwise the items found until then are sent sorted and the rest as they are found.
 //! - `:millis`: from the arrival of the request to the summary. `:skipped`: files that could not be opened or
 //!   read, files with a line of more than 64 MiB (none of their lines is sent), walk errors such as unreadable
-//!   directories, and paths that are not valid UTF-8.
+//!   directories, and paths that are not valid UTF-8. A file whose lines only exceed that together with the
+//!   context lines before them is no such file; it is sent without context lines.
 //!
 //! A cancelled search (`emrs-cancel`, or the instance stops) sends nothing more, also no summary.
 //!

@@ -390,13 +390,15 @@ Without FACE, any face of `quarry-match-faces'."
               ;; In batch mode the minibuffer would read stdin, but not
               ;; while a keyboard macro runs, so drive the command with one.
               (let ((seen nil))
-                (let ((minibuffer-setup-hook
-                       (cons (lambda ()
-                               (push (list (minibuffer-prompt)
-                                           (cadr (assq 'styles (assq 'multi-category
-                                                                     completion-category-overrides))))
-                                     seen))
-                             minibuffer-setup-hook)))
+                (let ((minibuffer-setup-hook minibuffer-setup-hook))
+                  ;; After our own setup.
+                  (add-hook 'minibuffer-setup-hook
+                            (lambda ()
+                              (push (list (minibuffer-prompt)
+                                          (cadr (assq 'styles (assq 'multi-category
+                                                                    completion-category-overrides))))
+                                    seen))
+                            95)
                   (execute-kbd-macro (kbd "M-x quarry-find-file RET src/main.rs RET")))
                 (should (equal (car seen) (list (format "Find file in %s: "
                                                   (project-name (project-current)))
@@ -588,6 +590,53 @@ In a query `$', `^', `!' and \=' are syntax: `cost$' finds `xcost'."
               (quarry-test--find-file-with-keys dir "src/main.rs RET")))
         (fido-mode (if fido 1 -1)))
       (should (equal (car seen) '(quarry))))))
+
+(defun quarry-test--nested-prompt-overrides (dir)
+  "Return the category overrides in our prompt and in one opened from it.
+The prompt is that of `quarry-find-file' in DIR."
+  (let* ((minibuffer-setup-hook minibuffer-setup-hook)
+         (enable-recursive-minibuffers t)
+         (seen nil)
+         (map (define-keymap
+                "C-c n" (lambda ()
+                          (interactive)
+                          (push completion-category-overrides seen)
+                          (completing-read
+                           "Nested: "
+                           (lambda (string pred action)
+                             (if (eq action 'metadata)
+                                 '(metadata (category . multi-category))
+                               (complete-with-action action '("one" "two") string pred))))))))
+    (add-hook 'minibuffer-setup-hook
+              (lambda ()
+                (use-local-map (make-composed-keymap map (current-local-map)))
+                (when (equal (minibuffer-prompt) "Nested: ")
+                  (push completion-category-overrides seen)))
+              95)
+    (should (equal (quarry-test--find-file-with-keys
+                    dir "C-c n one RET src/main.rs RET")
+                   (concat dir "src/main.rs")))
+    (nreverse seen)))
+
+(ert-deftest quarry-test-ui-nested-prompt-keeps-styles ()
+  "A prompt opened from ours has the user's completion styles."
+  (quarry-test--with-index dir
+    (let* ((completion-category-overrides '((multi-category (styles basic)) (file (styles flex))))
+           (user completion-category-overrides)
+           (ours (cons '(multi-category (styles quarry)) user)))
+      (should (equal (quarry-test--nested-prompt-overrides dir) (list ours user)))
+      (should (equal completion-category-overrides user))
+      ;; With fido, whose setup sets styles too.
+      (let ((fido fido-mode))
+        (unwind-protect
+            (progn
+              (fido-mode 1)
+              (cl-letf (((symbol-function 'icomplete-simple-completing-p) (lambda () t)))
+                (pcase-let ((`(,in-ours ,in-nested) (quarry-test--nested-prompt-overrides dir)))
+                  (should (equal (assq 'multi-category in-ours)
+                                 '(multi-category (styles quarry))))
+                  (should-not (rassoc '((styles quarry)) in-nested)))))
+          (fido-mode (if fido 1 -1)))))))
 
 (ert-deftest quarry-test-ui-multiple-matches-keep-input ()
   (quarry-test--with-index dir

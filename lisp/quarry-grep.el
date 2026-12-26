@@ -399,12 +399,26 @@ Those are the lines shown shortened or with bytes that are not UTF-8.")
 (defvar-local quarry-grep--replace-switched-off nil
   "The matches switched off in the previews of this buffer, for searching again.
 An alist from what a preview is (`quarry-grep--preview') to a hash table
-whose keys are matches (`quarry-grep--match').  `quarry-grep--run' brings
+whose keys are matches (`quarry-grep--match'), and whose values say how
+well the line is known (MTIME . EQUAL): the modification time of the
+file it was seen in, nil when it is uncertain, and whether that file
+shows more lines with its text.  `quarry-grep--run' brings
 it up to date before it erases a preview.  A list or a table that is in
 use is never modified: a clone of the buffer shares it.")
 
 (defvar-local quarry-grep--replace-restored 0
   "Number of matches this search switched off because they were before.")
+
+(defvar-local quarry-grep--replace-uncertain 0
+  "Number of matches switched off by their line number alone.
+The file changed and has, or had, other lines with the same text, so the
+match that the user switched off can be on another line now.  Switching
+a match settles it.")
+
+(defvar-local quarry-grep--own-writes nil
+  "The files that replacements of this buffer wrote, or nil.
+A hash table from (FILE . MTIME), a file and its modification time
+before, to the time after.  Such a change moves no line.")
 
 (defvar-local quarry-grep--replace-applied nil
   "Non-nil when the replacement shown was applied.  A new search resets it.
@@ -445,6 +459,8 @@ The value is a plist of the counts: `:lines' and `:files' replaced,
 ;;                        touch can have the same new text, so only this
 ;;                        property tells where one ends.
 ;; `quarry-grep-replace-off' on such a match: t when it is switched off.
+;; `quarry-grep-replace-uncertain' on a match that a search switched off
+;;                        by its line number alone: t.
 ;;
 ;; The properties of a line cover its newline, so the line at point is
 ;; identified at the beginning of the line.  A match that is switched
@@ -560,6 +576,9 @@ Only `quarry-grep-replace-off' and `display' change, and the count of
 the matches that are on."
   (unless (eq (and on t) (not (get-text-property start 'quarry-grep-replace-off)))
     (with-silent-modifications
+      (when (get-text-property start 'quarry-grep-replace-uncertain)
+        (put-text-property start end 'quarry-grep-replace-uncertain nil)
+        (cl-decf quarry-grep--replace-uncertain))
       (if on
           (progn
             (put-text-property start end 'quarry-grep-replace-off nil)
@@ -609,6 +628,23 @@ That is 0 for a search that did not run to its end."
          (concat (quarry-grep--matches-text missing)
                  " switched off before not found again"))))
 
+(defun quarry-grep--uncertain-off-text ()
+  "Return a note on `quarry-grep--replace-uncertain', or nil when that is 0."
+  (and (> quarry-grep--replace-uncertain 0)
+       (concat (quarry-grep--matches-text quarry-grep--replace-uncertain)
+               " switched off by line number alone: equal lines in a changed file")))
+
+(defun quarry-grep--unmoved-p (file seen now)
+  "Return non-nil when only this buffer wrote FILE between SEEN and NOW.
+Those are modification times; one that is not known is no evidence."
+  (when (and seen now)
+    (when quarry-grep--own-writes
+      (cl-loop repeat (hash-table-count quarry-grep--own-writes)
+               until (= seen now)
+               for after = (gethash (cons file seen) quarry-grep--own-writes)
+               while after do (setq seen after)))
+    (= seen now)))
+
 (defun quarry-grep--remember-switched-off ()
   "Bring `quarry-grep--replace-switched-off' up to date with the preview shown.
 The matches in the buffer count as they are switched now; those the
@@ -621,11 +657,16 @@ the matches switched off are remembered where they are now."
                    (< quarry-grep--replace-on quarry-grep--replace-total))))
     (let ((table (if (hash-table-p known)
                      (copy-hash-table known)
-                   (make-hash-table :test #'equal))))
+                   (make-hash-table :test #'equal)))
+          ;; How many lines of a file have the same text now.
+          (equal-lines (make-hash-table :test #'equal))
+          (off nil))
       (save-excursion
         (save-restriction
           (widen)
-          (let ((spans (quarry-grep--replacement-spans (point-min) (point-max))))
+          (let ((spans (quarry-grep--replacement-spans (point-min) (point-max)))
+                (file nil)
+                (mtime nil))
             (while spans
               (goto-char (car (car spans)))
               (let* ((bol (pos-bol))
@@ -641,18 +682,33 @@ the matches switched off are remembered where they are now."
                      (new (and written (quarry-grep--new-text start eol on)))
                      ;; How far the text before a match has moved it.
                      (shift 0))
+                (unless (equal path file)
+                  (setq file path
+                        mtime (get-text-property (car (quarry-grep--block-at bol))
+                                                 'quarry-grep-mtime)))
+                (cl-incf (gethash (cons path (or new text)) equal-lines 0))
                 (pcase-dolist (`(,beg . ,end) here)
                   (let ((from (- beg start))
                         (to (- end start)))
                     (remhash (quarry-grep--match path line text from to) table)
                     (cond ((get-text-property beg 'quarry-grep-replace-off)
-                           (puthash (quarry-grep--match path line (or new text)
-                                                        (+ from shift) (+ to shift))
-                                    t table))
+                           (push (cons (quarry-grep--match path line (or new text)
+                                                           (+ from shift) (+ to shift))
+                                       ;; Uncertain until the user switches
+                                       ;; it or writes with it.
+                                       (and (or quarry-grep--replace-applied
+                                                (not (get-text-property
+                                                      beg 'quarry-grep-replace-uncertain)))
+                                            mtime))
+                                 off))
                           (written
                            (cl-incf shift (- (length (get-text-property
                                                       beg 'quarry-grep-replacement))
                                              (- end beg))))))))))))
+      (pcase-dolist (`(,match . ,mtime) off)
+        (puthash match
+                 (cons mtime (> (gethash (cons (nth 0 match) (nth 2 match)) equal-lines) 1))
+                 table))
       (setq quarry-grep--replace-switched-off
             (append (and (> (hash-table-count table) 0)
                          (list (cons preview table)))
@@ -672,6 +728,16 @@ replacement, the matches of a line with new texts get them."
                    (> (quarry-grep--search-after quarry-grep--current) 0)))
          (replace (quarry-grep--search-replace quarry-grep--current))
          (switched-off (quarry-grep--switched-off))
+         (equal-lines nil)
+         (equal-line-p
+          (lambda (text)
+            ;; Counted once, when it matters.
+            (unless equal-lines
+              (setq equal-lines (make-hash-table :test #'equal))
+              (dolist (line lines)
+                (unless (plist-get line :context)
+                  (cl-incf (gethash (plist-get line :text) equal-lines 0)))))
+            (> (gethash text equal-lines) 1)))
          (previous nil)
          (start (point)))
     (insert "File: " path (format " (%d)" hits))
@@ -732,14 +798,22 @@ replacement, the matches of a line with new texts get them."
                          for beg = (+ text-start (car span))
                          for end = (+ text-start (cadr span))
                          do (quarry-grep--put-replacement beg end new)
-                         when (and switched-off
-                                   (gethash (quarry-grep--match
-                                             path (plist-get line :n) (plist-get line :text)
-                                             (car span) (cadr span))
-                                            switched-off))
-                         do
+                         for known = (and switched-off
+                                          (gethash (quarry-grep--match
+                                                    path (plist-get line :n)
+                                                    (plist-get line :text)
+                                                    (car span) (cadr span))
+                                                   switched-off))
+                         when known do
                          (quarry-grep--switch-replacement beg end nil)
-                         (cl-incf quarry-grep--replace-restored))
+                         (cl-incf quarry-grep--replace-restored)
+                         (unless (or (quarry-grep--unmoved-p (quarry-grep--result-file path)
+                                                             (car known)
+                                                             (plist-get item :mtime))
+                                     (not (or (cdr known)
+                                              (funcall equal-line-p (plist-get line :text)))))
+                           (put-text-property beg end 'quarry-grep-replace-uncertain t)
+                           (cl-incf quarry-grep--replace-uncertain)))
               ;; Without its new text: shortened or not UTF-8.
               (cl-incf quarry-grep--replace-inexact))))))
     (put-text-property start (point) 'quarry-grep-file path)
@@ -765,6 +839,10 @@ replacement, the matches of a line with new texts get them."
                    (> quarry-grep--replace-restored 0))
               (format ", %s switched off as before"
                       (quarry-grep--matches-text quarry-grep--replace-restored))
+            "")
+          (if-let* ((uncertain (and (memq quarry-grep--state '(done cancelled))
+                                    (quarry-grep--uncertain-off-text))))
+              (concat ", " uncertain)
             "")
           (if-let* ((missing (quarry-grep--missing-off-text)))
               (concat ", " missing)
@@ -1086,6 +1164,7 @@ stop the search from starting any more."
           quarry-grep--replace-on 0
           quarry-grep--replace-inexact 0
           quarry-grep--replace-restored 0
+          quarry-grep--replace-uncertain 0
           quarry-grep--replace-applied nil)
     (unless quarry-grep--status-marker
       (setq quarry-grep--status-marker (make-marker)))
@@ -2064,7 +2143,8 @@ line or a heading with a match that has a new text.  Does not signal."
   (pcase-let* ((`(,heading ,range ,spans) (quarry-grep--replacement-target))
                (at (and (not heading)
                         (cl-find-if (lambda (span) (and (<= (car span) (point)) (< (point) (cdr span))))
-                                    spans))))
+                                    spans)))
+               (uncertain quarry-grep--replace-uncertain))
     (unless spans
       (user-error (if (get-text-property (pos-bol) 'quarry-grep-heading)
                       "No match in this file can be replaced"
@@ -2078,6 +2158,8 @@ line or a heading with a match that has a new text.  Does not signal."
                           spans)))
         (pcase-dolist (`(,start . ,end) spans)
           (quarry-grep--switch-replacement start end on))))
+    (unless (= uncertain quarry-grep--replace-uncertain)
+      (quarry-grep--update-status))
     (force-mode-line-update)
     (when-let* ((next (quarry-grep--next-replacement-line (cdr range))))
       (goto-char next))))
@@ -2155,7 +2237,11 @@ Signal a `user-error', whatever the answer, when the buffer does not
 show these results any more or edits them; else it is current
 afterwards."
   (let* ((results (quarry-grep--results))
-         (answer (y-or-n-p prompt)))
+         (answer (condition-case err
+                     (y-or-n-p prompt)
+                   ;; The minibuffer cannot go back to a killed buffer.
+                   (error (when (quarry-grep--results-shown-p results)
+                            (signal (car err) (cdr err)))))))
     (unless (quarry-grep--results-shown-p results)
       (user-error "The search of this buffer changed while the question was open; nothing was done"))
     (set-buffer (car results))
@@ -2529,8 +2615,9 @@ number, its text and its text with each switched-on match replaced."
 
 (defun quarry-grep--unseen-text (work)
   "Return a note on what the user may have missed before writing WORK.
-That is \" (N files folded, M outside the narrowing, L matches switched
-off before not found again)\" with the parts that apply, or \"\".  A file
+That is \" (N files folded, M outside the narrowing, K matches switched
+off by line number alone: equal lines in a changed file, L matches
+switched off before not found again)\" with the parts that apply, or \"\".  A file
 counts as outside the narrowing when one of its changed lines is."
   (let ((folded 0)
         (outside 0))
@@ -2548,6 +2635,7 @@ counts as outside the narrowing when one of its changed lines is."
                                  (and (> outside 0)
                                       (concat (quarry-grep--plural outside "file")
                                               " outside the narrowing"))
+                                 (quarry-grep--uncertain-off-text)
                                  (quarry-grep--missing-off-text)))))
       (if parts (format " (%s)" (string-join parts ", ")) ""))))
 
@@ -2623,7 +2711,8 @@ replaced, else the reason why not."
   "Return the coding system to write a file with that was read with CODING.
 A file that held only ASCII was read as `undecided'; it is written as
 UTF-8, the encoding of the new text, with its line ends."
-  (if (eq (coding-system-base coding) 'undecided)
+  ;; By type, for `prefer-utf-8' too.
+  (if (eq (coding-system-type coding) 'undecided)
       (coding-system-change-text-conversion coding 'utf-8)
     coding))
 
@@ -2647,6 +2736,17 @@ character can be mistaken for UTF-8 with stray bytes."
     (set-buffer-multibyte nil)
     (insert-file-contents-literally file)
     (buffer-string)))
+
+(defun quarry-grep--bad-bytes (coding)
+  "Return why the current buffer's text does not fit CODING, or nil.
+The buffer holds the text of a file that was decoded with CODING.  A
+byte that CODING does not have stays a character of its own, which
+CODING cannot encode; `save-buffer' would ask for another encoding."
+  (and (not (eq (coding-system-type coding) 'raw-text))
+       (save-restriction
+         (widen)
+         (unencodable-char-position (point-min) (point-max) coding))
+       (format "the file holds bytes that are not valid %s" coding)))
 
 (defun quarry-grep--unencodable (text coding)
   "Return why CODING cannot encode TEXT, a string, or nil when it can."
@@ -2806,36 +2906,54 @@ interrupt the writing."
                  (signal (car err) (cdr err)))))))
       (ignore-errors (unlock-file target)))))
 
-(defun quarry-grep--holds-buffer-p (bytes)
+(defun quarry-grep--save-coding ()
+  "Return the coding system to save the current buffer with.
+That is `buffer-file-coding-system', as `quarry-grep--write-coding' has
+it.  Without a kind of line end it says so: writing a file would take
+the system's, but the text in the buffer has the file's."
+  (let ((coding (quarry-grep--write-coding (or buffer-file-coding-system 'undecided))))
+    (if (vectorp (coding-system-eol-type coding))
+        (coding-system-change-eol-conversion coding 'unix)
+      coding)))
+
+(defun quarry-grep--holds-buffer-p (bytes coding)
   "Return non-nil when BYTES, those of a file, are the current buffer's text.
-That is the widened buffer encoded with `buffer-file-coding-system'."
+That is the widened buffer encoded with CODING."
   (string= (encode-coding-string
             (save-restriction
               (widen)
               (buffer-substring-no-properties (point-min) (point-max)))
-            buffer-file-coding-system t)
+            coding t)
            bytes))
 
-(defun quarry-grep--buffer-encoding-reason ()
-  "Return why the visited file cannot be changed exactly by saving, or nil.
+(defun quarry-grep--buffer-encoding-reason (coding)
+  "Return why saving with CODING would change other parts, or nil.
 The current buffer is unmodified, so its file must hold its text, else
 saving would change lines that are not replaced; and the encoding must
-not be ambiguous.  These are the checks of a file that no buffer visits.
+have all bytes of the file and not be ambiguous.  These are the checks
+of a file that no buffer visits.
 A buffer that holds the file's bytes as they are has no encoding to
 mistake."
   (let ((bytes (quarry-grep--file-bytes buffer-file-name)))
-    (cond ((not (quarry-grep--holds-buffer-p bytes))
+    (cond ((not (quarry-grep--holds-buffer-p bytes coding))
            quarry-grep--not-round-trip)
-          ((and (not (eq (coding-system-type buffer-file-coding-system) 'raw-text))
-                (quarry-grep--ambiguous-p buffer-file-coding-system
-                                          (quarry-grep--utf-8-p bytes)))
-           quarry-grep--ambiguous))))
+          ((and (not (eq (coding-system-type coding) 'raw-text))
+                (quarry-grep--ambiguous-p coding (quarry-grep--utf-8-p bytes)))
+           quarry-grep--ambiguous)
+          ((quarry-grep--bad-bytes coding)))))
+
+(defvar quarry-grep--own-write nil
+  "The modification times (BEFORE . AFTER) of the file written last, or nil.
+Set when a replacement wrote a file, before the hooks that run after a
+save, which can change the file again.")
 
 (defun quarry-grep--replace-in-buffer (lines)
   "Replace LINES in the current buffer, which visits a file, and save it.
 LINES and the result are as for `quarry-grep--replace-lines'.  The
 changes are one undo step.  The buffer is saved without
-`before-save-hook' and `require-final-newline'.  A buffer with unsaved
+`before-save-hook' and `require-final-newline', and with the encoding it
+was read with (`quarry-grep--save-coding'), whatever a coding cookie or
+the user's preferences say.  A write-protected file, a buffer with unsaved
 changes, one whose encoding cannot hold a new text, or one that saving
 would not write as the file is (`quarry-grep--buffer-encoding-reason'),
 is not changed.
@@ -2852,30 +2970,37 @@ message, and a `quit' is kept in `quit-flag' for the caller."
     (make-list (length lines) "buffer has unsaved changes"))
    ((not (verify-visited-file-modtime))
     (make-list (length lines) "buffer is not up to date with its file"))
+   ((not (file-writable-p buffer-file-name))
+    ;; `save-buffer' would ask whether to write it anyway.
+    (make-list (length lines) "file is write-protected"))
    ((and (or (not enable-multibyte-characters)
-             (eq (coding-system-type buffer-file-coding-system) 'raw-text))
+             (eq (coding-system-type (quarry-grep--save-coding)) 'raw-text))
          (cl-some (lambda (line) (string-match-p "[^[:ascii:]]" (nth 3 line))) lines))
     ;; Its bytes are characters: new text would be written as Emacs
     ;; holds it, not as the file's encoding.
     (make-list (length lines) "buffer is visited literally"))
-   ((when-let* ((coding buffer-file-coding-system)
-                ;; `save-buffer' picks an encoding for `undecided'.
-                ((not (eq (coding-system-type coding) 'undecided)))
-                (reason (cl-some (lambda (line) (quarry-grep--unencodable (nth 3 line) coding))
-                                 lines)))
-      ;; `save-buffer' would ask for another encoding.
-      (make-list (length lines) reason)))
-   ((when-let* ((reason (quarry-grep--buffer-encoding-reason)))
+   ((when-let* ((coding (quarry-grep--save-coding))
+                (reason (or (quarry-grep--buffer-encoding-reason coding)
+                            (cl-some (lambda (line)
+                                       (quarry-grep--unencodable (nth 3 line) coding))
+                                     lines))))
       (make-list (length lines) reason)))
    (t
-    (let* ((group (prepare-change-group))
+    (let* ((coding (quarry-grep--save-coding))
+           (group (prepare-change-group))
            ;; As `with-undo-amalgamate': the undo list is not truncated
            ;; in the middle, so the group can be undone.
            (undo-outer-limit nil)
            (undo-limit most-positive-fixnum)
            (undo-strong-limit most-positive-fixnum)
            (saved nil)
-           (mark-saved (lambda () (setq saved t)))
+           (before (quarry-grep--file-mtime buffer-file-name))
+           (mark-saved (lambda ()
+                         (setq saved t)
+                         (setq quarry-grep--own-write
+                               (cons before (quarry-grep--file-mtime buffer-file-name)))
+                         ;; It was `undecided' for ASCII only.
+                         (setq buffer-file-coding-system coding)))
            (done nil))
       (unwind-protect
           (progn
@@ -2883,12 +3008,19 @@ message, and a `quit' is kept in `quit-flag' for the caller."
             (let ((results (let ((inhibit-quit nil))
                              (quarry-grep--replace-lines lines))))
               (when (memq nil results)
+                ;; So the `let' below is for this buffer only.
+                (make-local-variable 'save-buffer-coding-system)
                 ;; Runs first in `after-save-hook': the file is written.
                 (add-hook 'after-save-hook mark-saved -100 t)
                 (condition-case err
                     (let ((inhibit-quit nil)
                           (before-save-hook nil)
-                          (require-final-newline nil))
+                          (require-final-newline nil)
+                          ;; Else `save-buffer' chooses again: a coding
+                          ;; cookie wins, or it asks.  Unlike
+                          ;; `coding-system-for-write' this is not for
+                          ;; the files that save hooks write.
+                          (save-buffer-coding-system coding))
                       (save-buffer))
                   ((quit error)
                    (cond (saved)
@@ -2898,7 +3030,9 @@ message, and a `quit' is kept in `quit-flag' for the caller."
                          ;; finish, but the file holds the buffer.
                          ((ignore-errors
                             (quarry-grep--holds-buffer-p
-                             (quarry-grep--file-bytes buffer-file-name)))
+                             (quarry-grep--file-bytes buffer-file-name) coding))
+                          (setq quarry-grep--own-write
+                                (cons before (quarry-grep--file-mtime buffer-file-name)))
                           (set-visited-file-modtime)
                           (set-buffer-modified-p nil))
                          (t
@@ -2936,7 +3070,8 @@ written; it waits while FILE is written."
           (with-current-buffer buffer
             (quarry-grep--replace-in-buffer lines))
         (with-temp-buffer
-          (pcase-let ((`(,coding ,utf-8 ,exact) (let ((inhibit-quit nil))
+          (pcase-let ((before (quarry-grep--file-mtime file))
+                      (`(,coding ,utf-8 ,exact) (let ((inhibit-quit nil))
                                                   (quarry-grep--read-file file))))
             (cond
              ((quarry-grep--ambiguous-p coding utf-8)
@@ -2944,6 +3079,8 @@ written; it waits while FILE is written."
               (make-list (length lines) quarry-grep--ambiguous))
              ((not exact)
               (make-list (length lines) quarry-grep--not-round-trip))
+             ((when-let* ((reason (quarry-grep--bad-bytes (quarry-grep--write-coding coding))))
+                (make-list (length lines) reason)))
              (t
               (let* ((coding (quarry-grep--write-coding coding))
                      (results (let ((inhibit-quit nil)
@@ -2954,7 +3091,9 @@ written; it waits while FILE is written."
                     (error "The new text has a character that %s cannot encode: %c"
                            coding (char-after pos)))
                   (encode-coding-region (point-min) (point-max) coding)
-                  (quarry-grep--write-file file))
+                  (quarry-grep--write-file file)
+                  (setq quarry-grep--own-write
+                        (cons before (quarry-grep--file-mtime file))))
                 results))))))
     ;; As a `file-error', its message would be only the file and the
     ;; lock's holder.
@@ -3101,15 +3240,22 @@ question of `save-buffer' makes possible, stop after the current file."
       (let ((inhibit-quit t))
         (while (and work (not stopped))
           (pcase-let* ((`(,path . ,lines) (pop work))
+                       (file (quarry-grep--result-file path dir))
+                       (quarry-grep--own-write nil)
                        (reasons (condition-case nil
-                                    (quarry-grep--replace-in-file
-                                     (quarry-grep--result-file path dir) lines)
+                                    (quarry-grep--replace-in-file file lines)
                                   (quit
                                    (setq stopped t)
                                    (make-list (length lines) "stopped"))))
                        (shown (quarry-grep--results-shown-p results)))
             (unless shown
               (setq stopped t))
+            (when (and shown quarry-grep--own-write)
+              (unless quarry-grep--own-writes
+                (setq quarry-grep--own-writes (make-hash-table :test #'equal)))
+              (puthash (cons file (car quarry-grep--own-write))
+                       (cdr quarry-grep--own-write)
+                       quarry-grep--own-writes))
             (cl-loop for line in lines
                      for reason in reasons
                      when shown do (quarry-grep--mark-result (car line) reason)

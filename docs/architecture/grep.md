@@ -139,6 +139,16 @@ error of its file, which is counted as `:skipped` like one that cannot be
 read, gives no lines, also not those before the long one, and the search
 goes on. A thread keeps its buffer until the search ends.
 
+The same buffer holds the context lines before the current one, or as
+many as `:after` when that is more, so a file of long lines can exceed
+it although each line fits (1,000 lines of 100 kB). `Worker::search`
+therefore reads a file whose search failed with an error of the searcher
+itself (not of the system) a second time without context, when the
+search has any, and sends it without context lines. Only a line that
+does not fit alone gets the file skipped. The searcher of the second
+read replaces the first one meanwhile, so a thread never has two
+buffers.
+
 Measured on 2026-12-26 in batch Emacs (release build, 8 threads), peak
 resident size of the Emacs process, of which about 70 MB are Emacs and
 the module:
@@ -607,8 +617,20 @@ the line). Matches in the buffer are entered or removed as they are
 switched; those not in the buffer stay, so a filter can hide one and the
 history can go back to another preview. On a line that was written, a
 match that was off is entered with the new text and its new place. The
-lists and tables are replaced, never modified, since a clone shares
-them. `quarry-grep--insert-file` switches the matches in the table off
+value of an entry is (MTIME . EQUAL): the modification time of the file
+it was seen in, and whether other result lines of that file had the same
+text. When the file has another time now and the text was or is on more
+than one line, the line number does not tell which of them was meant.
+The match is still switched off by it, but marked
+`quarry-grep-replace-uncertain` and counted
+(`quarry-grep--replace-uncertain`); the status line and the question to
+replace name the count. It stays uncertain (MTIME nil) through further
+searches until the user switches the match or applies the replacement.
+Our own writes move no line: `quarry-grep--own-writes` maps a file and
+its time before a write to the time after it, taken before the
+`after-save-hook` functions run, and `quarry-grep--unmoved-p` follows
+that chain. The lists and tables of switched-off matches are replaced,
+never modified, since a clone shares them. `quarry-grep--insert-file` switches the matches in the table off
 and counts them (`quarry-grep--replace-restored`); the rest of the table
 is what a complete search did not find (`quarry-grep--missing-off`),
 which the status line and the question to replace name. A change to a
@@ -634,9 +656,10 @@ either way (a modified visiting buffer would be saved with its edits).
 the user can switch matches, search again or kill the buffer. Every
 question about the results, also that of `e`, therefore goes through
 `quarry-grep--ask`, which signals a `user-error` when the buffer is gone
+(also in place of the error with which the minibuffer returns to it)
 or shows another search afterwards (`quarry-grep--results-shown-p`:
-buffer, search number and search value). After the question to replace,
-the refusals are checked again and a new work list must equal the
+buffer, search number and search value), or when the results are being
+edited by then. After the question to replace, the refusals are checked again and a new work list must equal the
 confirmed one.
 `quarry-grep--replace-work` reads the buffer, widened, into a list of
 (PATH . LINES) per file block, each line (BOL N OLD NEW): OLD is the text
@@ -675,7 +698,11 @@ the same helper.
   (encoding or line ends)". That catches a coding cookie that names
   other line ends than the file has (`utf-8-dos` on LF lines, whose
   other lines would get CRLF) and any other decoding that loses bytes.
-  Pure ASCII read as `undecided` and written as UTF-8 round-trips. The
+  Pure ASCII read as `undecided` and written as UTF-8 round-trips. A
+  decoded text with characters that the coding system cannot encode
+  (bytes that are not valid in it, which Emacs keeps as raw bytes) is
+  rejected with "the file holds bytes that are not valid CODING"
+  (`quarry-grep--bad-bytes`). The
   cost is one `encode-coding-string` per file, too small to show in the
   bench.
 - `quarry-grep--replace-lines` goes to each line N, counted from the
@@ -692,21 +719,29 @@ the same helper.
   unsaved changes ("buffer has unsaved changes": `save-buffer` would
   write them too; the stale check misses a buffer that visits a hard
   link of the file outside the tree), not up to date with its file,
+  write-protected (`save-buffer` would ask),
   visited literally (unibyte, or a coding system of type `raw-text`,
   which `no-conversion` is too) while a new text is not ASCII, or when a
-  new text has a character that `buffer-file-coding-system` cannot
+  new text has a character that the buffer's coding system cannot
   encode (`quarry-grep--unencodable`, with the message of the temporary
-  buffer path; checked before any change, so `save-buffer` never asks
-  for another encoding; skipped for `undecided`, for which `save-buffer`
-  picks one). The two checks of the temporary buffer path hold here too
-  (`quarry-grep--buffer-encoding-reason`): the unmodified buffer, encoded
-  with `buffer-file-coding-system`, must give the file's bytes, and a
-  file whose encoding is ambiguous is rejected, except in a buffer that
-  holds its bytes as they are (`raw-text`), where ASCII text is exact.
+  buffer path). That coding system (`quarry-grep--save-coding`) is
+  `buffer-file-coding-system`, with `undecided` changed to UTF-8 as
+  below. The three checks of the temporary buffer path hold here too
+  (`quarry-grep--buffer-encoding-reason`), before any change: the
+  unmodified buffer, encoded with it, must give the file's bytes, and a
+  file whose encoding is ambiguous or that holds bytes not valid in it is
+  rejected, except in a buffer that holds its bytes as they are
+  (`raw-text`), where ASCII text is exact.
   Otherwise the changes run in a change group
   (`prepare-change-group`, `activate-change-group`, with the undo limits
   of `with-undo-amalgamate`) and, when a line changed, `save-buffer` runs
-  with `before-save-hook` and `require-final-newline` bound to nil;
+  with `before-save-hook` and `require-final-newline` bound to nil and
+  `save-buffer-coding-system` bound, in this buffer only, to the checked
+  coding system. Otherwise `select-safe-coding-system` would choose
+  again: a coding cookie wins over `buffer-file-coding-system`, line ends
+  can change in the whole file, and it can ask in the middle of the
+  apply. `coding-system-for-write` would also reach the files that save
+  hooks write. The buffer keeps the coding system;
   `after-save-hook`, `write-file-functions`, backups and the rest of
   `save-buffer` stay. On success the group is accepted and amalgamated:
   one undo step. Whether the file was written is decided from the save,
@@ -717,7 +752,7 @@ the same helper.
   `write-contents-functions` or `write-file-functions` function that
   writes the file and then signals never gets there; for that, when the
   flag is not set, the file's bytes are compared with the buffer encoded
-  with `buffer-file-coding-system` (`quarry-grep--holds-buffer-p`), and
+  with that coding system (`quarry-grep--holds-buffer-p`), and
   when they are equal the file counts as written and the buffer is
   marked unmodified with the file's modification time. The modification
   time alone would not say what was written. When the changes or
