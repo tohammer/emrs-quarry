@@ -348,6 +348,12 @@ The template syntax is that of `rg -r`:
   line. When the line changed or moved in the file, its match is on
   again; the status line and the confirmation then say `N matches
   switched off before not found again` (also when a filter hides them).
+  When the file was changed by something else than the replacement and
+  has, or had, equal lines, the line number may now name another of
+  them. The match on that line is off, and the status line and the
+  confirmation say `N matches switched off by line number alone: equal
+  lines in a changed file`. Check these lines; switching the match with
+  `x` settles it.
 - Another template, directory or primary filter pattern starts with all
   matches on; the echo area says so when some were off.
 - The preview is an entry in the history: `C-c <` goes back to the

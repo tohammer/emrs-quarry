@@ -138,6 +138,10 @@ comes back to it. It is identified by path, line number, line text and
 place in the line. The status line and the question to replace say how
 many were not found again, since a changed line's match is on; another
 template or pattern starts with all matches on, and a message says so.
+A match in a file that something else changed, whose line text is or was
+on several lines of the file, is switched off by its line number and
+counted as uncertain in the status line and the question, until the user
+switches it or applies the replacement.
 
 A kept line without `:replacements` (an inexact line) has no
 `quarry-grep-replacement`. It is shown as without a template, and the

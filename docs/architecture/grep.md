@@ -603,6 +603,19 @@ the line). Matches in the buffer are entered or removed as they are
 switched; those not in the buffer stay, so a filter can hide one and the
 history can go back to another preview. On a line that was written, a
 match that was off is entered with the new text and its new place. The
+value of an entry is (MTIME . EQUAL): the modification time of the file
+it was seen in, and whether other result lines of that file had the same
+text. When the file has another time now and the text was or is on more
+than one line, the line number does not tell which of them was meant.
+The match is still switched off by it, but marked
+`quarry-grep-replace-uncertain` and counted
+(`quarry-grep--replace-uncertain`); the status line and the question to
+replace name the count. It stays uncertain (MTIME nil) through further
+searches until the user switches the match or applies the replacement.
+Our own writes move no line: `quarry-grep--own-writes` maps a file and
+its time before a write to the time after it, taken before the
+`after-save-hook` functions run, and `quarry-grep--unmoved-p` follows
+that chain. The
 lists and tables are replaced, never modified, since a clone shares
 them. `quarry-grep--insert-file` switches the matches in the table off
 and counts them (`quarry-grep--replace-restored`); the rest of the table

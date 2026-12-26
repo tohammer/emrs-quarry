@@ -3884,6 +3884,90 @@ DISPLAY is the text of the `display' property, or nil."
     (should (equal (quarry-test-grep--apply nil)
                    '("Replace 5 matches on 5 lines in 2 files (3 matches switched off before not found again)? ")))))
 
+(defconst quarry-test-grep--uncertain-1
+  "1 match switched off by line number alone: equal lines in a changed file")
+
+(ert-deftest quarry-test-grep-replace-off-equal-lines ()
+  "A match off among equal lines of a changed file is named as uncertain."
+  (quarry-test-grep--with-replace (dir '(("a.txt" . "foo_1\nfoo_1\nfoo_1\n"))
+                                       "foo_([0-9])" "bar_$1")
+    (quarry-test-grep--switch "a.txt" 3 "foo_1")
+    ;; The match that was switched off is on line 4 now.
+    (quarry-test-grep--write-bytes dir "a.txt" "foo_1\nfoo_1\nfoo_1\nfoo_1\n")
+    (set-file-times (expand-file-name "a.txt" dir) 1000)
+    ;; Searching again does not settle it.
+    (dotimes (_ 2)
+      (quarry-test-grep--keys "g")
+      (should (equal (quarry-test-grep--off-matches) '(("a.txt" 3 "foo_1"))))
+      (should (string-suffix-p (concat ", 1 match switched off as before, "
+                                       quarry-test-grep--uncertain-1)
+                               (quarry-test-grep--status)))
+      (should (equal (quarry-test-grep--apply nil)
+                     (list (format "Replace 3 matches on 3 lines in 1 file (%s)? "
+                                   quarry-test-grep--uncertain-1)))))
+    ;; The user does.
+    (quarry-test-grep--switch "a.txt" 3 "foo_1")
+    (should-not (string-search "line number alone" (quarry-test-grep--status)))
+    (quarry-test-grep--switch "a.txt" 4 "foo_1")
+    (quarry-test-grep--keys "g")
+    (should (equal (quarry-test-grep--off-matches) '(("a.txt" 4 "foo_1"))))
+    (should (string-suffix-p ", 1 match switched off as before" (quarry-test-grep--status)))
+    (quarry-test-grep--apply t)
+    (should (equal (quarry-test-grep--bytes dir "a.txt") "bar_1\nbar_1\nbar_1\nfoo_1\n")))
+  ;; The equal line is gone: which of the two was it?
+  (quarry-test-grep--with-replace (dir '(("a.txt" . "x\nfoo_1\nfoo_1\n")) "foo_([0-9])" "bar_$1")
+    (quarry-test-grep--switch "a.txt" 2 "foo_1")
+    (quarry-test-grep--write-bytes dir "a.txt" "x\nfoo_1\n")
+    (set-file-times (expand-file-name "a.txt" dir) 1000)
+    (quarry-test-grep--keys "g")
+    (should (string-suffix-p quarry-test-grep--uncertain-1 (quarry-test-grep--status))))
+  ;; No equal line, and equal lines in a file that did not change.
+  (quarry-test-grep--with-replace (dir '(("a.txt" . "foo_1\nfoo_2\n") ("b.txt" . "foo_1\nfoo_1\n"))
+                                       "foo_([0-9])" "bar_$1")
+    (quarry-test-grep--switch "a.txt" 1 "foo_1")
+    (quarry-test-grep--switch "b.txt" 1 "foo_1")
+    (quarry-test-grep--write-bytes dir "a.txt" "foo_1\nfoo_3\n")
+    (set-file-times (expand-file-name "a.txt" dir) 1000)
+    (quarry-test-grep--keys "g")
+    (should (string-suffix-p ", 2 matches switched off as before" (quarry-test-grep--status)))))
+
+(ert-deftest quarry-test-grep-replace-off-equal-lines-own-write ()
+  "Writing a file does not make its matches among equal lines uncertain."
+  (dolist (visit '(nil t hook))
+    (quarry-test-grep--with-replace (dir '(("a.txt" . "foo_1\nfoo_1\nfoo_1\nfoo_1\nfoo_2\n"))
+                                         "foo_([0-9])" "bar_$1")
+      (let ((file (expand-file-name "a.txt" dir)))
+        (when visit
+          (with-current-buffer (find-file-noselect file)
+            (when (eq visit 'hook)
+              ;; As a formatter does after the save: not our write.
+              (add-hook 'after-save-hook
+                        (lambda ()
+                          (write-region "foo_1\n" nil file t 'silent)
+                          (set-file-times file 1000)
+                          (set-visited-file-modtime))
+                        nil t))))
+        (quarry-test-grep--switch "a.txt" 2 "foo_1")
+        (quarry-test-grep--switch "a.txt" 4 "foo_1")
+        ;; A filter hides them while the file is written.
+        (quarry-test-grep--keys "+ l foo_2 RET")
+        (should (equal (quarry-test-grep--replace-counts) "1 of 1"))
+        (quarry-test-grep--apply t)
+        (quarry-test-grep--keys "C-c <")
+        (should (equal (cons visit (quarry-test-grep--off-matches))
+                       (cons visit '(("a.txt" 2 "foo_1") ("a.txt" 4 "foo_1")))))
+        (should (equal (list visit (and (string-search "line number alone"
+                                                       (quarry-test-grep--status))
+                                        t))
+                       (list visit (eq visit 'hook))))
+        (unless (eq visit 'hook)
+          (quarry-test-grep--apply t)
+          (should (equal (quarry-test-grep--bytes dir "a.txt")
+                         "bar_1\nfoo_1\nbar_1\nfoo_1\nbar_2\n"))
+          (quarry-test-grep--keys "g")
+          (should (string-suffix-p ", 2 matches switched off as before"
+                                   (quarry-test-grep--status))))))))
+
 (ert-deftest quarry-test-grep-replace-off-larger-limit ()
   "The search with a larger limit keeps the matches that were switched off."
   (quarry-test-grep--with-tree (dir '(("a.txt" . "foo_1\nfoo_2\nfoo_3\n")))
