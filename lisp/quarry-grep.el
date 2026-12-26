@@ -431,6 +431,9 @@ The value is a plist of the counts: `:lines' and `:files' replaced,
 ;; `quarry-grep-status'   t on the status line.
 ;; `quarry-grep-replacement' on a primary match that a replacement can
 ;;                        change: its new text.
+;; `quarry-grep-replace-id' on such a match: its number.  Two matches that
+;;                        touch can have the same new text, so only this
+;;                        property tells where one ends.
 ;; `quarry-grep-replace-off' on such a match: t when it is switched off.
 ;;
 ;; The properties of a line cover its newline, so the line at point is
@@ -534,10 +537,11 @@ That is its old text, struck through, followed by its new text."
 
 (defun quarry-grep--put-replacement (start end new)
   "Make the match from START to END a switched-on match with the new text NEW."
+  (cl-incf quarry-grep--replace-total)
   (add-text-properties start end (list 'quarry-grep-replacement new
+                                       'quarry-grep-replace-id quarry-grep--replace-total
                                        'quarry-grep-replace-off nil))
   (put-text-property start end 'display (quarry-grep--replace-display start end))
-  (cl-incf quarry-grep--replace-total)
   (cl-incf quarry-grep--replace-on))
 
 (defun quarry-grep--switch-replacement (start end on)
@@ -1880,8 +1884,8 @@ Each is (BEG . FIN), in buffer order."
   (let ((pos start)
         (spans nil))
     (while (and (< pos end)
-                (setq pos (text-property-not-all pos end 'quarry-grep-replacement nil)))
-      (let ((next (next-single-property-change pos 'quarry-grep-replacement nil end)))
+                (setq pos (text-property-not-all pos end 'quarry-grep-replace-id nil)))
+      (let ((next (next-single-property-change pos 'quarry-grep-replace-id nil end)))
         (push (cons pos next) spans)
         (setq pos next)))
     (nreverse spans)))

@@ -124,6 +124,7 @@ properties over its span:
 |---|---|
 | `quarry-grep-replacement` | the new text of this match |
 | `quarry-grep-replace-off` | t when the match is switched off |
+| `quarry-grep-replace-id` | the number of this match (added on 2026-12-26: matches that touch can have the same new text, such as an empty one, and `x` must switch one of them) |
 | `display` | when on: the old text in the face `quarry-grep-replace-old` (struck through) followed by the new text in `quarry-grep-replace-new`. When off: not set; the match shows in `quarry-grep-match` as without a template |
 
 `x` changes only `quarry-grep-replace-off` and `display`, with

@@ -353,6 +353,7 @@ first character.
 | `quarry-grep-separator` | the empty line that ends a file block | t |
 | `quarry-grep-status` | the status line | t |
 | `quarry-grep-replacement` | the span of a primary match with a new text, during a preview | the new text of this match |
+| `quarry-grep-replace-id` | the same span | the number of this match; tells touching matches apart, whose new texts can be the same |
 | `quarry-grep-replace-off` | the same span | t when the match is switched off |
 | `display` | the same span, when the match is on | the old text in `quarry-grep-replace-old` followed by the new text in `quarry-grep-replace-new` |
 
@@ -544,8 +545,8 @@ edited with wgrep.
 **Rendering.** The buffer text is what it is without a template. For
 each primary span of a line item with `:replacements`,
 `quarry-grep--put-replacement` puts `quarry-grep-replacement` (the new
-text) and `display` over the span (`quarry-grep--replace-display`); a switched-off
-match has `quarry-grep-replace-off` t and no `display`. Three buffer
+text), `quarry-grep-replace-id` and `display` over the span
+(`quarry-grep--replace-display`); a switched-off match has `quarry-grep-replace-off` t and no `display`. Three buffer
 local counters feed the header and the status line:
 `quarry-grep--replace-total` and `quarry-grep--replace-on` (matches that
 have a new text, and those switched on) and `quarry-grep--replace-inexact`
@@ -558,7 +559,7 @@ file whose lines are all inexact is shown.
 During a preview that was not applied it goes to
 `quarry-grep--toggle-replacements`, which takes its target from
 `quarry-grep--replacement-target`: the matches (found through
-`quarry-grep-replacement`) of the line, or of the whole block when point
+`quarry-grep-replace-id`) of the line, or of the whole block when point
 is on a heading. On a match it switches that one, otherwise all of them
 (off when any is on, else on). Only `quarry-grep-replace-off` and
 `display` change, with `inhibit-read-only`, and the counters. Then point
