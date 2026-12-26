@@ -126,6 +126,33 @@ searcher reports matches only, as before. A distance above 1000 is taken
 as 1000 (`MAX_CONTEXT`, ADR 0015): the searcher holds that many lines of
 every file across the refills of its buffer, with or without a match.
 
+## Memory
+
+The searcher reads a file through a buffer that holds a whole line. Each
+walker thread's buffer is limited to 64 MiB (`MAX_BUFFER` in
+`search.rs`, the searcher's `heap_limit`); a line that does not fit is an
+error of its file, which is counted as `:skipped` like one that cannot be
+read, gives no lines, also not those before the long one, and the search
+goes on. A thread keeps its buffer until the search ends.
+
+Measured on 2026-12-26 in batch Emacs (release build, 8 threads), peak
+resident size of the Emacs process, of which about 70 MB are Emacs and
+the module:
+
+| Files, each one line without a line end | Limit | Peak | Time |
+|---|---|---|---|
+| 1 of 300 MB | none | 491 MB | 1.0 s |
+| 1 of 300 MB | 256 MiB | 333 MB | 0.6 s |
+| 1 of 300 MB | 64 MiB | 136 MB | 0.2 s |
+| 8 of 150 MB | 128 MiB | 1,119 MB | 4.4 s |
+| 8 of 150 MB | 64 MiB | 595 MB | 1.5 s |
+| 8 of 150 MB | 32 MiB | 333 MB | 0.4 s |
+| 8 of 150 MB | 16 MiB | 202 MB | 0.2 s |
+
+The worst case is the limit times the number of threads. 64 MiB keeps
+that at about 0.5 GB for 8 threads and still searches minified code and
+JSON files of tens of MB on one line.
+
 ## Order
 
 Finished file items go into a buffer behind a mutex until

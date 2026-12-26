@@ -107,7 +107,8 @@
 //! - `:sorted`: every file item came in order of its path (byte order). That is so when the search ended within
 //!   `:sort-budget-ms`. Otherwise the items found until then are sent sorted and the rest as they are found.
 //! - `:millis`: from the arrival of the request to the summary. `:skipped`: files that could not be opened or
-//!   read, walk errors such as unreadable directories, and paths that are not valid UTF-8.
+//!   read, files with a line of more than 64 MiB (none of their lines is sent), walk errors such as unreadable
+//!   directories, and paths that are not valid UTF-8.
 //!
 //! A cancelled search (`emrs-cancel`, or the instance stops) sends nothing more, also no summary.
 //!
@@ -115,7 +116,7 @@
 //! is described in `src/grep/search.rs`.
 
 use crate::grep::filter::{Case, FilterSpec, Filters};
-use crate::grep::search::{Config, Item, Output, Search};
+use crate::grep::search::{Config, Item, MAX_BUFFER, Output, Search};
 use emrs::{CancelToken, Context, Error, Reply, Service, StreamSender};
 use ignore::overrides::{Override, OverrideBuilder};
 use ignore::types::{Types, TypesBuilder};
@@ -369,6 +370,7 @@ impl Service for GrepService {
                     started,
                     replace,
                     count_up_to,
+                    max_buffer: MAX_BUFFER,
                 };
                 let search = match Search::new(config) {
                     Ok(search) => search,

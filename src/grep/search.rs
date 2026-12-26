@@ -17,7 +17,7 @@
 //! gives no lines, also not those found before that byte. (The searcher does not look further than it reads: a
 //! file that fills the line cap before its NUL byte is read counts as text.) A byte order mark selects the
 //! encoding, otherwise the bytes are taken as UTF-8. A file that fails while it is read gives no lines either
-//! and is counted as skipped.
+//! and is counted as skipped; so does one with a line that does not fit into the line buffer ([`MAX_BUFFER`]).
 //!
 //! **Lines.** For every line the primary filter matches, the terminator (`\n` and a `\r` before it) is removed
 //! and [`Filters::keep_line`] decides on the whole line. The text that is sent is the line as UTF-8, converted
@@ -92,6 +92,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// The largest line buffer of a walker thread: 64 MiB. The searcher reads a file through a buffer that must hold
+/// a whole line (and the lines before it that may become context), so without a bound a file of some GB without
+/// a line end is read into memory. A file that needs more is skipped and counted as such. Measured
+/// (`docs/architecture/grep.md`, "Memory"): 8 threads that meet such files at once take 0.5 GB.
+pub const MAX_BUFFER: usize = 64 << 20;
+
 /// What one search is asked to do; the checked form of the `(:search …)` request.
 pub struct Config {
     /// Absolute path of an existing directory.
@@ -123,6 +129,8 @@ pub struct Config {
     /// When the cap is reached, the search goes on counting kept lines up to this many in all (module docs,
     /// "Counting beyond the cap"); `None`: it stops at the cap.
     pub count_up_to: Option<usize>,
+    /// The largest line buffer of a walker thread, in bytes ([`MAX_BUFFER`]).
+    pub max_buffer: usize,
 }
 
 /// One line of a file. A kept line: `(:n 12 :text "let x = 1;" :spans ((4 5)) :secondary nil :inexact nil)`,
@@ -204,8 +212,8 @@ pub enum Item {
         sorted: bool,
         /// Time from the arrival of the request to this item.
         millis: u64,
-        /// Files that could not be opened or read, walk errors (such as unreadable directories) and files
-        /// whose path is not valid UTF-8.
+        /// Files that could not be opened or read, also for a line longer than [`MAX_BUFFER`], walk errors (such
+        /// as unreadable directories) and files whose path is not valid UTF-8.
         skipped: usize,
         /// Only with `count_up_to` and `truncated`: the kept lines of the tree, at most `count_up_to`. Left out
         /// of the Lisp form when `None`, so that without counting the summary is as it was before.
@@ -306,6 +314,8 @@ impl Search {
                     .binary_detection(BinaryDetection::quit(0))
                     .line_terminator(LineTerminator::crlf())
                     .line_number(true)
+                    // A line that does not fit is an error of its file, as a failed read is.
+                    .heap_limit(Some(config.max_buffer))
                     // From the primary filter's matches; `LineSink` picks what is near a kept line.
                     .before_context(config.before)
                     .after_context(config.after)
@@ -1514,6 +1524,7 @@ mod tests {
                 started: self.started,
                 replace: None,
                 count_up_to: None,
+                max_buffer: MAX_BUFFER,
             };
             Search::new(config).unwrap().run(self)
         }
@@ -1924,6 +1935,44 @@ mod tests {
     }
 
     #[test]
+    fn a_file_with_a_line_beyond_the_buffer_is_skipped() {
+        let t = tree(&[("a/first.txt", "needle\n"), ("z/last.txt", "needle\n")]);
+        let long = |len: usize| format!("needle\n{} needle\nneedle\n", "x".repeat(len));
+        write(t.path(), "b/fits.txt", long(100 << 10));
+        // More of them than threads, so that every thread goes on after one.
+        for n in 0..2 * threads() {
+            write(t.path(), &format!("b/huge{n}.txt"), long(300 << 10));
+            write(t.path(), &format!("c/{n}.txt"), "needle\n");
+        }
+        let config = Config {
+            dir: t.path().to_path_buf(),
+            filters: Filters::compile(&[line("needle")], Case::Smart).unwrap(),
+            types: None,
+            globs: None,
+            use_ignore_files: true,
+            include_hidden: true,
+            ignores: Vec::new(),
+            max_lines: usize::MAX,
+            max_columns: 500,
+            before: 0,
+            after: 0,
+            sort_budget: Duration::from_secs(60),
+            started: Instant::now(),
+            replace: None,
+            count_up_to: None,
+            max_buffer: 256 << 10,
+        };
+        let out = Mock::new(usize::MAX, usize::MAX);
+        assert!(Search::new(config).unwrap().run(&out));
+        let paths = out.paths();
+        assert!(!paths.iter().any(|path| path.contains("huge")), "{paths:?}");
+        assert_eq!(paths.len(), 3 + 2 * threads(), "{paths:?}");
+        let Some(Item::Summary { files_searched, skipped, lines, truncated, .. }) = out.summary() else { panic!() };
+        assert_eq!((files_searched, skipped, truncated), (3 + 2 * threads(), 2 * threads(), false));
+        assert_eq!(lines, 2 + 3 + 2 * threads());
+    }
+
+    #[test]
     fn a_search_cancelled_while_it_counts_sends_no_summary() {
         let t = many(2000, 1);
         let out = CancelAfterFirstItem::default();
@@ -1944,6 +1993,7 @@ mod tests {
             started: Instant::now(),
             replace: None,
             count_up_to: Some(100_000),
+            max_buffer: MAX_BUFFER,
         };
         assert!(!Search::new(config).unwrap().run(&out));
         let sent = out.sent.lock().unwrap();

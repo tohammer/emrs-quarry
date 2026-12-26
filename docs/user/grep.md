@@ -498,6 +498,9 @@ Faces: `quarry-grep-match`, `quarry-grep-match-secondary`,
 - Symbolic links are not followed; a file is found under its real path.
 - `.git`, `.hg`, `.svn` and `.jj` are never searched; files with a NUL
   byte are skipped as binary.
+- A file with a line of more than 64 MiB, such as a database dump on one
+  line, is not searched, since Emacs would run out of memory. The status
+  line counts it: `1 file skipped (could not be read)`.
 - `~/.ripgreprc`, PCRE2 and compressed files are not supported.
 - The result buffer is not a `compilation-mode` buffer: commands such as
   `grep-edit-mode` do not work in it; use `e`.
