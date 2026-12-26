@@ -38,7 +38,7 @@ the module with cargo.
 | Grep in a terminal frame | tested |
 | Grep in a GUI frame, its faces in any theme | untested |
 | Replace (`R`) | ERT suite and benchmark only |
-| Live grep | consult 3.7 only |
+| Live grep | ERT suite with consult 2.0 to 3.10; used by hand with 3.7 only |
 
 ## Quick start
 

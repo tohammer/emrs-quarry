@@ -5,8 +5,9 @@ type in the minibuffer and show the hits as candidates, in the manner of
 `consult-ripgrep`. Each input cancels the search for the previous one.
 `RET` visits the hit.
 
-Prerequisite: [consult](https://github.com/minad/consult). Tested with
-consult 3.7 only; without consult the commands say so.
+Prerequisite: [consult](https://github.com/minad/consult) 2.0 or later.
+The ERT suite passes with consult 2.0, 2.9, 3.0 and 3.7 to 3.10; without
+consult the commands say so.
 
 | Command | Searches | With a prefix argument |
 |---|---|---|
@@ -197,7 +198,7 @@ case rule and the hidden switch (see the
 ## Limitations
 
 - Uses consult internals: a consult upgrade can break the commands until
-  quarry is updated. Versions older than 3.7 are untested.
+  quarry is updated.
 - The live search stops at `quarry-consult-grep-max-lines` hits; use
   `C-c C-o` for more.
 - Same regexp and file limits as the result buffer (see

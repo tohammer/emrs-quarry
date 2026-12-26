@@ -426,12 +426,10 @@ character in consult 3.")
                      (12 16 consult-line-number)
                      (17 21 consult-highlight-match)
                      (22 26 consult-highlight-match))))
-    ;; The group is on the path only, one string for the whole file.
-    (let ((group (get-text-property 0 'consult--prefix-group (nth 0 cands))))
-      (should (equal group "src/walk.rs"))
-      (should (eq group (get-text-property 10 'consult--prefix-group (nth 0 cands))))
-      (should (eq group (get-text-property 0 'consult--prefix-group (nth 1 cands))))
-      (should-not (get-text-property 11 'consult--prefix-group (nth 0 cands))))
+    ;; The title is one string for the whole file.
+    (let ((title (quarry-consult-grep--group (nth 0 cands) nil)))
+      (should (equal title "src/walk.rs"))
+      (should (eq title (quarry-consult-grep--group (nth 1 cands) nil))))
     (should-not (text-property-not-all 0 (length (nth 0 cands))
                                        'font-lock-face nil (nth 0 cands)))))
 
@@ -613,8 +611,32 @@ at once with `cancelled'.  No instance is started."
     (should (equal-including-properties
              (car quarry-test-consult-grep--log)
              (quarry-consult-grep--candidates quarry-test-consult-grep--item)))
-    (should (get-text-property 0 'consult--prefix-group
-                               (caar quarry-test-consult-grep--log)))))
+    (should (equal (quarry-consult-grep--group
+                    (caar quarry-test-consult-grep--log) nil)
+                   "src/walk.rs"))))
+
+(ert-deftest quarry-test-consult-grep-group ()
+  "The prompt groups by file and shows LINE:TEXT below the heading.
+This tests the `:group' function given to consult, on candidates of the
+step, with whatever version of consult is installed."
+  (skip-unless (quarry-consult-grep--available-p))
+  (let ((group nil))
+    (cl-letf (((symbol-function 'consult--read)
+               (lambda (_table &rest options)
+                 (setq group (plist-get options :group))
+                 nil)))
+      (quarry-consult-grep--read temporary-file-directory nil))
+    (let ((cands (quarry-consult-grep--candidates quarry-test-consult-grep--item)))
+      (should (equal (mapcar (lambda (c) (funcall group c nil)) cands)
+                     '("src/walk.rs" "src/walk.rs")))
+      (should (equal (mapcar (lambda (c) (funcall group c t)) cands)
+                     '("169:pub fn walk(" "1200:walk walk")))
+      ;; The faces of the rest stay.
+      (should (equal (quarry-test-consult-grep--faces
+                      (funcall group (nth 1 cands) t))
+                     '((0 4 consult-line-number)
+                       (5 9 consult-highlight-match)
+                       (10 14 consult-highlight-match)))))))
 
 (ert-deftest quarry-test-consult-grep-step-done-without-batch ()
   (quarry-test-consult-grep--with-step step
