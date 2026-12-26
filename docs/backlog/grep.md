@@ -32,6 +32,11 @@ thousands of lines may be slow; not measured. Origin: task 7 of the grep
 spec and its review (2026-10-10). Revisit on the first report, or test
 the three file kinds before announcing quarry-grep to others.
 
+The review of 2026-12-26 tried wgrep commits on CRLF, Latin-1 and UTF-16LE
+(byte order mark) files with wgrep 3.0.0: correct. No test covers them
+yet, and lines ending in CRLF in a file with mixed line ends stay
+unapplied.
+
 ## A file that fills the line cap before its NUL byte counts as text
 
 A binary file gives no lines, but when its first lines fill the rest of
@@ -292,3 +297,84 @@ The replace spec (2026-10-14) left these out on purpose. Origin: spec
   set `quarry-grep-max-lines`); counting for searches without a template
   and in the live grep (ADR 0025). Origin: spec
   2026-10-17-replace-over-the-limit, "Scope". Revisit if one is missed.
+
+## Review of 2026-12-26: results buffer, replace, live grep
+
+Origin: full review of emrs, quarry and emrs-dirdiff, 2026-12-26, at commit
+1db3d8f (line numbers are of that commit). Not fixed yet; "run" means
+reproduced, "read" means found by reading only. The first four concern what
+replace writes. The write path for files no buffer visits held up in all
+cases tried, and 2,500 random searches showed no wrong result.
+
+- **High: `C-c C-c` applies what was computed before its question**
+  (`lisp/quarry-grep.el:2790-2802`; run). The prompt is an ordinary
+  minibuffer: leave it with `C-x o`, switch a match off, answer `y`, and the
+  match is written anyway. `quarry-grep--result-file` reads the current
+  search for each file, so a search in another directory started meanwhile
+  sends the old edits there. After `g` (read) the old positions are used for
+  the results. Fix: after `y`, check that the buffer lives, that
+  `quarry-grep--serial` and `quarry-grep--current` are unchanged and that a
+  new work list equals the confirmed one; bind the directory once. Every
+  apply test stubs `y-or-n-p` with a constant, so none can see this.
+- **Medium: a file open in a buffer skips the encoding checks** (`:2576`;
+  run). With `coding: utf-8-dos` on a file with `\n`, replacing one word
+  turned every line end into CRLF; a UTF-8 file with a stray byte opened as
+  Latin-1 got a Latin-1 `é`. Both are rejected when not open. Against ADRs
+  0022 and 0023. Fix: `quarry-grep--holds-buffer-p` before the change, and
+  the UTF-8 sequence check for other codings; visited variants of the
+  round-trip and ambiguity tests.
+- **Medium: searching again switches excluded matches back on** (`:535`; run
+  with `g`, read for filters, history, "search again first?" and the larger
+  limit). The next `C-c C-c` writes them. Fix: remember switched-off matches
+  by path, line, text and index and apply them again for the same template;
+  at least say how many are on again, and document it.
+- **Medium: with an empty template, touching matches count as one**
+  (`:1877`, `:537`, `:543`; run). `a` to nothing in `aaa`: `x` on one
+  switches off all three, while the counter drops by one, so the question
+  can say "2 matches on 0 lines". Fix: an own property value for each match;
+  test it with `aaa`.
+- **High: live grep shows no file headings with consult 3.10**
+  (`lisp/quarry-consult-grep.el:345-346`; run). consult renamed the property
+  `consult--prefix-group` to `consult--group`; the title is now nil and the
+  first character of each path is cut off. The tests only check the old
+  property. Fix: an own `:group` function and property, and a test of what
+  it returns.
+- **Medium: no memory bound for a file with one huge line**
+  (`src/grep/search.rs:305-312`; run). A 150 MB line took 426 MB inside
+  Emacs; a dump of some GB can get Emacs killed, with unsaved buffers. Fix:
+  `.heap_limit(Some(N))`, for example 64 to 256 MB; the error already counts
+  as `skipped`. Document it.
+- **Low: CRLF lines in a file with mixed line ends are rejected as "line
+  changed since the search"** (`lisp/quarry-grep.el:2388`; run), and `g`
+  does not help. Fix: compare the part before the `\r`, or name the reason.
+- **Low: a failed restore of an in-place write is hidden** (`:2503-2507`;
+  read). On a full disk the file can stay truncated while only the first
+  error shows. Fix: save the old bytes to a recovery file and name it.
+- **Low: malformed UTF-16 is sent as exact** (`src/grep/search.rs:747`;
+  run). A lone surrogate becomes U+FFFD without `:inexact`. No wrong write
+  expected. Fix: treat U+FFFD in a converted file as inexact, or document
+  it.
+- **Low: `docs/user/grep.md:364` is wrong:** a line whose text differs is
+  rejected, but the file's other lines are written.
+
+## Extensions weighed on 2026-12-26: grep
+
+Origin: comparison with deadgrep, rg.el, consult-ripgrep and VS Code during
+the review of 2026-12-26. Ranked by value for daily use. Pick when a need
+shows up.
+
+- **Results as xref:** `project-find-regexp` and the dired searches answered
+  by the module. Only file listing goes through quarry today. Open: the xref
+  extension point, Emacs against Rust regexp syntax, the synchronous wait,
+  file lists against `:dir`.
+- **Search a set of files:** dired marks, files changed in git, or the files
+  of the current result. The service has only `:dir`, types and globs. Open:
+  how the set shows in the buffer, searching again, replace over a set. Base
+  for "grep the differing files" from emrs-dirdiff, which also needs two
+  roots in one buffer.
+- **Act on the files of a result:** open them in Dired, copy the list, a
+  view with files and counts. Nearest: the export to a grep-mode buffer,
+  which is per line. Open: truncated results.
+- **A whole-word switch in the results buffer.** Extends the live grep's
+  "`-w` not supported". Most useful before a replace. Open: literal filters
+  and templates.
