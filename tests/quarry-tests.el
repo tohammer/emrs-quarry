@@ -224,7 +224,7 @@ Without FACE, any face of `quarry-match-faces'."
   (quarry-test--with-index dir
     (let ((table (quarry--table dir)))
       (should (equal (funcall table "" nil 'metadata)
-                     '(metadata (category . project-file)
+                     '(metadata (category . multi-category)
                                 (display-sort-function . identity)
                                 (cycle-sort-function . identity))))
       (should (equal (funcall table "main" nil t) '("src/main.rs")))
@@ -255,7 +255,7 @@ Without FACE, any face of `quarry-match-faces'."
   (quarry-test--with-index dir
     (let* ((completion-styles '(quarry))
            ;; The table's category has its own default styles.
-           (completion-category-overrides '((project-file (styles quarry))))
+           (completion-category-overrides '((multi-category (styles quarry))))
            (table (quarry--table dir))
            (expected (plist-get (quarry-query dir "foobar" 200) :paths))
            (all (completion-all-completions "foobar" table nil 6)))
@@ -393,7 +393,7 @@ Without FACE, any face of `quarry-match-faces'."
                 (let ((minibuffer-setup-hook
                        (cons (lambda ()
                                (push (list (minibuffer-prompt)
-                                           (cadr (assq 'styles (assq 'project-file
+                                           (cadr (assq 'styles (assq 'multi-category
                                                                      completion-category-overrides))))
                                      seen))
                              minibuffer-setup-hook)))
@@ -1158,6 +1158,111 @@ visited file name, or the error the command signalled."
           (should (equal visited (concat dir "o1.txt"))))
       (quarry-stop-all)
       (delete-directory dir t))))
+
+;;;; What embark and marginalia take a candidate for
+
+(defun quarry-test--acted-file (category candidate)
+  "Return the file embark acts on for CANDIDATE of CATEGORY.
+This does what the transformers of embark do in the minibuffer, for the
+categories a file prompt can have: a `multi-category' candidate names
+its file in a text property, a `project-file' is expanded against the
+root of the current project, any other one against `default-directory'."
+  (file-name-unquote
+   (pcase category
+     ('multi-category
+      (pcase (get-text-property 0 'multi-category candidate)
+        (`(file . ,file) (substitute-in-file-name file))
+        (_ (ert-fail (list "No file on the candidate" candidate)))))
+     ('project-file
+      (expand-file-name candidate (if-let* ((project (project-current)))
+                                      (project-root project)
+                                    default-directory)))
+     (_ (expand-file-name (substitute-in-file-name candidate))))))
+
+(defun quarry-test--acted-files (command dir)
+  "Run the plain file COMMAND in DIR and return what embark acts on.
+That is an alist from each candidate of the empty input to the pair of
+the file embark acts on and the file the command visits for it."
+  (let ((acted nil) (visited nil) (names nil))
+    (cl-letf (((symbol-function 'completing-read)
+               (lambda (_prompt table &rest _)
+                 (let ((category (completion-metadata-get
+                                  (completion-metadata "" table nil) 'category)))
+                   (unless names
+                     (setq names (all-completions "" table)
+                           acted (mapcar (lambda (c)
+                                           (quarry-test--acted-file category c))
+                                         names))))
+                 (substring-no-properties (nth (length visited) names))))
+              ((symbol-function 'find-file)
+               (lambda (file &rest _) (push file visited))))
+      (let ((default-directory dir))
+        (funcall command)
+        (while (< (length visited) (length names))
+          (funcall command))))
+    (cl-mapcar #'list (mapcar #'substring-no-properties names)
+               acted (reverse visited))))
+
+(defun quarry-test--check-acted-files (command dir expected)
+  "Check that embark acts on the file COMMAND visits, for each file of DIR.
+EXPECTED lists the candidates, sorted."
+  (let ((result (quarry-test--acted-files command dir)))
+    (should (equal (sort (mapcar #'car result) #'string<) expected))
+    (pcase-dolist (`(,name ,acted ,visited) result)
+      (should (equal (list name visited) (list name (concat dir name))))
+      (should (equal (list name acted) (list name visited))))))
+
+(defun quarry-test--same-names-tree ()
+  "Create a tree whose `sub/' repeats names of the root; return the root.
+Some names are special in a file name prompt: `~' starts over at the
+home directory, `$HOME' is a variable."
+  (let ((dir (quarry-test--make-tree '("README.md" "sub/README.md" "sub/b.txt"))))
+    (dolist (sub '("" "sub/"))
+      (make-directory (concat dir sub "~") t)
+      (write-region "" nil (concat dir sub "~/x") nil 'silent)
+      (write-region "" nil (concat dir sub "cost$HOME") nil 'silent))
+    dir))
+
+(ert-deftest quarry-test-embark-target-is-visited-file ()
+  "embark acts on the file RET visits, in both commands and any directory."
+  (let* ((dir (quarry-test--same-names-tree))
+         (in-sub '("README.md" "b.txt" "cost$HOME" "~/x"))
+         (project-find-functions (list (quarry-test--project-finder dir))))
+    (unwind-protect
+        (progn
+          (emrs-call-sync (quarry--rec-instance (quarry--ensure dir)) '(:rescan) 10)
+          ;; From the project's index.
+          (quarry-test--check-acted-files
+           #'quarry-find-file-in-directory (concat dir "sub/") in-sub)
+          ;; The whole project.
+          (quarry-test--check-acted-files
+           #'quarry-find-file dir
+           '("README.md" "cost$HOME" "sub/README.md" "sub/b.txt"
+             "sub/cost$HOME" "sub/~/x" "~/x"))
+          ;; From a one-shot walk, outside any project.
+          (let ((project-find-functions nil))
+            (quarry-test--check-acted-files
+             #'quarry-find-file-in-directory (concat dir "sub/") in-sub)))
+      (quarry-stop-all)
+      (quarry-test--wait (lambda () (zerop (hash-table-count quarry--instances))) 3)
+      (delete-directory dir t))))
+
+(ert-deftest quarry-test-prompt-directory ()
+  "The prompt's `default-directory' is the one the candidates are relative to.
+embark runs its default action, the command itself, from there."
+  (quarry-test--with-dir-project dir
+    (let ((seen nil))
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (&rest _) (push default-directory seen) "a.txt"))
+                ((symbol-function 'read-directory-name)
+                 (lambda (&rest _) (concat dir "sub/")))
+                ((symbol-function 'find-file) #'ignore))
+        (let ((default-directory temporary-file-directory)
+              (current-prefix-arg '(4)))
+          (call-interactively #'quarry-find-file-in-directory))
+        (let ((default-directory (concat dir "sub/deep/")))
+          (quarry-find-file)))
+      (should (equal seen (list dir (concat dir "sub/")))))))
 
 (ert-deftest quarry-test-core-loads-alone ()
   "quarry-core.el loads without quarry.el and defines `quarry--load-module'."
