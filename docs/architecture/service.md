@@ -112,9 +112,22 @@ directories watched. `notify-debouncer-full` drops a create and remove
 within its window, so raw remove and rename-away events also go straight
 to the translating thread. A changed ignore file in a non-ignored
 directory, a new `.git` that already has `info/exclude`, or lost events
-produce a full rescan instead; after lost events, full walks re-add every
-directory watch until a walk that began after the loss has become
-current. When the inotify limit is reached or the backend fails,
+produce a full rescan instead.
+
+A known directory can have lost its watch without the watcher knowing:
+the directory was replaced, and the events were lost, or dropped with
+the batch of an ignore-file change (a `git checkout` does both at once).
+After lost events, after a batch that reported a directory and was
+dropped, and for `(:rescan)`, full walks therefore re-add every directory
+watch, until a walk that began after that has become current. Other
+rescans do not, because it makes them two to three times slower (20,000
+directories: 3.1 s instead of 1.1 s on a busy laptop, 2026-12-26).
+inotify has one watch per directory, not per path, so the watcher also
+remembers each directory's device and inode number: when it drops the old
+path of a renamed directory that a walk has already watched under the new
+path, it watches the new one again.
+
+When the inotify limit is reached or the backend fails,
 the watcher is dropped and `WatchFailed` is sent once; the instance keeps
 answering from the index it has, and `quarry-find-file` sends `:rescan`
 before each prompt.

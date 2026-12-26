@@ -15,9 +15,19 @@
 //! a clock when it was last confirmed by a walk or added by the watcher. A full walk starts by advancing the
 //! clock ([`Watcher::begin_walk`]) and confirms every directory it visits; when it finishes and its index
 //! becomes current, directories with an older stamp are dropped together with their watches
-//! ([`Watcher::walk_done`]). After lost events full walks re-add the watch of every directory they visit,
-//! because a directory may have been replaced while events were lost, until a walk that began after the last
-//! loss of events has finished and its index became current (a walk that fails does not count).
+//! ([`Watcher::walk_done`]).
+//!
+//! **Watches that are gone.** A known directory may have lost its watch: it was replaced by another one, and the
+//! events that say so were lost, or were dropped for a full rescan. Full walks therefore re-add the watch of every
+//! directory they visit after lost events, after a rescan whose batch reported a directory, and when the user asks
+//! for a rescan ([`Watcher::distrust`]), until a walk that began after the last such incident has finished and its
+//! index became current (a walk that fails does not count). Other full walks re-add nothing, because that costs a
+//! round trip to the backend's thread per directory. The watcher's own walk of a reported directory always does.
+//!
+//! **Renamed directories.** inotify has one watch per directory, not per path. When a directory is watched under
+//! its new path before the old path is forgotten, which a walk running during the rename does, removing the watch
+//! of the old path ends that of the new one. The watcher therefore remembers each directory's identity and
+//! watches the new path again.
 //!
 //! **Threads.** `notify` runs its backend thread and the debouncer's thread. The backend is created first, so
 //! that a failure to create it (inotify instance limit, too many open files) leaves no debouncer thread behind.
@@ -43,7 +53,8 @@
 //! **Full rescans.** A change to `.gitignore`, `.ignore` or `.git/info/exclude` in a directory that is not
 //! ignored, or lost events (notify's rescan flag, which inotify sets on queue overflow and FSEvents on dropped
 //! events), produce [`Output::Rescan`] instead of incremental changes; the rest of that batch is dropped,
-//! since the walk starts after those events and sees their effect. Ignore rules are cached per directory
+//! since the walk starts after those events and sees their effect (it re-adds the watches if the batch reported a
+//! directory, see above). Ignore rules are cached per directory
 //! ([`IgnoreRules`]) and the cache is cleared at every full walk; the rules of a directory that is created or
 //! removed are dropped from the cache.
 //!
@@ -61,7 +72,7 @@ use notify::event::{EventKind, ModifyKind, RenameMode};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
 use notify_debouncer_full::{DebounceEventResult, DebouncedEvent, Debouncer, NoCache, new_debouncer_opt};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -209,11 +220,41 @@ fn fatal_errors(errors: &[notify::Error]) -> Option<String> {
         .map(|e| format!("file watcher error: {}", describe(e)))
 }
 
+/// Identifies a directory on disk whatever its path is: device and inode number.
+type DirId = (u64, u64);
+
+/// The identity of the directory at `path` (a symbolic link is followed); `None` if there is no directory.
+fn dir_id(path: &Path) -> Option<DirId> {
+    let meta = std::fs::metadata(path).ok().filter(|m| m.is_dir())?;
+    #[cfg(unix)]
+    let id = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    // The creation time stands in for the file index, which the standard library does not offer.
+    #[cfg(not(unix))]
+    let id = {
+        let created = meta.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        created.map_or((0, 0), |d| (d.as_secs(), u64::from(d.subsec_nanos())))
+    };
+    Some(id)
+}
+
+/// A known directory.
+struct Known {
+    /// The clock value when it was last confirmed.
+    stamp: u64,
+    /// Its identity when it was watched last; `None` in [`Mode::Recursive`].
+    id: Option<DirId>,
+}
+
 #[derive(Default)]
 struct DirState {
-    /// Known directories (root-relative; "" is the root) and the clock value when each was last confirmed.
-    /// In [`Mode::PerDir`] each has a watch; so does a `<dir>/.git/info` entry.
-    dirs: BTreeMap<String, u64>,
+    /// Known directories (root-relative; "" is the root). In [`Mode::PerDir`] each has a watch; so does a
+    /// `<dir>/.git/info` entry.
+    dirs: BTreeMap<String, Known>,
+    /// The path under which each directory was watched last (see "Renamed directories" in the module docs).
+    ids: HashMap<DirId, String>,
     clock: u64,
     failed: bool,
 }
@@ -231,7 +272,8 @@ struct Shared {
     active: AtomicBool,
     /// The service dropped the watcher.
     closed: AtomicBool,
-    /// How many times events were lost.
+    /// How many times directories may have lost their watch unnoticed: events were lost or dropped, or somebody
+    /// asked for a rescan.
     lost: AtomicU64,
     /// The value of `lost` when the last full walk that re-added its watches began; while `lost` is larger, full
     /// walks re-add the watches of the directories they visit (see [`Watcher::begin_walk`]).
@@ -290,92 +332,116 @@ impl Shared {
         }
     }
 
-    fn unwatch_all(&self, rels: &[String]) {
-        if self.mode != Mode::PerDir || rels.is_empty() {
-            return;
+    /// Watches the directory `rel` and records it as known with `stamp`, also when it is known already (adding a
+    /// watch that exists changes nothing). `Ok(false)` if it cannot be watched; it is not known then.
+    /// [`Mode::PerDir`] only.
+    fn watch_dir(&self, st: &mut DirState, rel: &str, stamp: u64) -> Result<bool, String> {
+        let abs = self.abs(rel);
+        let watched = self.watch(&abs)?;
+        let id = if watched { dir_id(&abs) } else { None };
+        let before = match watched {
+            true => st.dirs.insert(rel.to_string(), Known { stamp, id }),
+            false => st.dirs.remove(rel),
+        };
+        if let Some(old) = before.and_then(|k| k.id).filter(|old| id != Some(*old)) {
+            self.release(st, rel, old)?;
         }
-        let mut backend = lock(&self.backend);
-        if let Some(watcher) = backend.as_mut() {
+        if let Some(id) = id {
+            st.ids.insert(id, rel.to_string());
+        }
+        Ok(watched)
+    }
+
+    /// The watch that `rel` had on the directory `id` is gone. When that directory was watched under another path
+    /// since (it was renamed), the two shared one inotify watch, so it is watched again there.
+    fn release(&self, st: &mut DirState, rel: &str, id: DirId) -> Result<(), String> {
+        let Some(path) = st.ids.remove(&id).filter(|path| path != rel) else { return Ok(()) };
+        if let Some(stamp) = st.dirs.get(&path).map(|k| k.stamp) {
+            self.watch_dir(st, &path, stamp)?;
+        }
+        Ok(())
+    }
+
+    /// Forgets the known directories `rels`, dropping their watches.
+    fn drop_dirs(&self, st: &mut DirState, rels: &[String]) -> Result<(), String> {
+        let ids: Vec<Option<DirId>> = rels.iter().map(|rel| st.dirs.remove(rel).and_then(|k| k.id)).collect();
+        if self.mode != Mode::PerDir {
+            return Ok(());
+        }
+        if let Some(watcher) = lock(&self.backend).as_mut() {
             for rel in rels {
                 // Fails harmlessly when the backend already dropped the watch of a removed directory.
                 let _ = watcher.unwatch(&self.abs(rel));
             }
         }
+        for (rel, id) in rels.iter().zip(ids) {
+            if let Some(id) = id {
+                self.release(st, rel, id)?;
+            }
+        }
+        Ok(())
     }
 
-    /// Records the directory `rel` as known (and watches it in [`Mode::PerDir`]). With `force` the watch is
-    /// added again even if the directory is already known. In [`Mode::PerDir`] its `.git/info` is watched too
-    /// when that is a directory and not watched yet (again with `force`).
-    fn mark(&self, rel: &str, force: bool) {
+    /// Runs `f` on the directory state unless watching has ended; its error stops watching for good.
+    fn with_state(&self, f: impl FnOnce(&mut DirState) -> Result<(), String>) {
         if self.closed.load(Ordering::Relaxed) {
             return;
         }
-        let failure = {
+        let result = {
             let mut st = lock(&self.state);
             if st.failed {
                 return;
             }
-            let clock = st.clock;
-            let known = match st.dirs.get_mut(rel) {
-                Some(stamp) => {
-                    *stamp = clock;
-                    true
-                }
-                None => false,
-            };
-            match self.mode {
-                Mode::Recursive => {
-                    st.dirs.insert(rel.to_string(), clock);
-                    None
-                }
-                Mode::PerDir if known && !force => self.watch_git_info(&mut st, rel, clock, false).err(),
-                Mode::PerDir => match self.watch(&self.abs(rel)) {
-                    Ok(true) => {
-                        st.dirs.insert(rel.to_string(), clock);
-                        self.watch_git_info(&mut st, rel, clock, true).err()
-                    }
-                    Ok(false) => {
-                        st.dirs.remove(rel);
-                        None
-                    }
-                    Err(message) => Some(message),
-                },
-            }
+            f(&mut st)
         };
-        if let Some(message) = failure {
+        if let Err(message) = result {
             self.fail(message);
         }
     }
 
+    /// Records the directory `rel` as known; in [`Mode::PerDir`] it is watched, and its `.git/info` too when that
+    /// is a directory. Without `force` what is known already is only confirmed, not watched again.
+    fn mark(&self, rel: &str, force: bool) {
+        self.with_state(|st| {
+            let stamp = st.clock;
+            match self.mode {
+                Mode::Recursive => {
+                    st.dirs.insert(rel.to_string(), Known { stamp, id: None });
+                }
+                Mode::PerDir => {
+                    let confirmed = match st.dirs.get_mut(rel) {
+                        Some(known) if !force => {
+                            known.stamp = stamp;
+                            true
+                        }
+                        _ => false,
+                    };
+                    if confirmed || self.watch_dir(st, rel, stamp)? {
+                        self.watch_git_info(st, rel, !confirmed)?;
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+
     /// Watches `<rel>/.git/info` if it is a directory, unless it is watched already (`again` watches it anyway);
-    /// [`Mode::PerDir`] only. A cheap check when it is watched: no system call.
-    fn watch_git_info(&self, st: &mut DirState, rel: &str, clock: u64, again: bool) -> Result<(), String> {
+    /// [`Mode::PerDir`] only.
+    fn watch_git_info(&self, st: &mut DirState, rel: &str, again: bool) -> Result<(), String> {
         let info = git_info(rel);
-        if !again && st.dirs.contains_key(&info) {
-            return Ok(());
-        }
-        let abs = self.abs(&info);
-        if abs.is_dir() && self.watch(&abs)? {
-            st.dirs.insert(info, clock);
+        if (again || !st.dirs.contains_key(&info)) && self.abs(&info).is_dir() {
+            let stamp = st.clock;
+            self.watch_dir(st, &info, stamp)?;
         }
         Ok(())
     }
 
     /// A `.git` (or `.git/info`) directory appeared in the known directory `owner`: watches its `.git/info`.
     fn git_dir_created(&self, owner: &str) {
-        if self.mode != Mode::PerDir || self.closed.load(Ordering::Relaxed) {
+        if self.mode != Mode::PerDir {
             return;
         }
-        let failure = {
-            let mut st = lock(&self.state);
-            match st.dirs.get(owner) {
-                Some(&stamp) if !st.failed => self.watch_git_info(&mut st, owner, stamp, false).err(),
-                _ => None,
-            }
-        };
-        if let Some(message) = failure {
-            self.fail(message);
-        }
+        self.with_state(|st| if st.dirs.contains_key(owner) { self.watch_git_info(st, owner, true) } else { Ok(()) });
     }
 
     fn is_known(&self, rel: &str) -> bool {
@@ -384,43 +450,27 @@ impl Shared {
 
     /// Forgets the directory `rel` and every directory below it, dropping their watches.
     fn forget(&self, rel: &str) {
-        let removed: Vec<String> = {
-            let mut st = lock(&self.state);
-            let keys: Vec<String> = if rel.is_empty() {
-                st.dirs.keys().cloned().collect()
-            } else {
-                let mut keys: Vec<String> = st.dirs.get_key_value(rel).map(|(k, _)| k.clone()).into_iter().collect();
-                let prefix = format!("{rel}/");
-                keys.extend(
-                    st.dirs.range(prefix.clone()..).take_while(|(k, _)| k.starts_with(&prefix)).map(|(k, _)| k.clone()),
-                );
-                keys
-            };
-            for k in &keys {
-                st.dirs.remove(k);
-            }
-            keys
-        };
-        self.unwatch_all(&removed);
+        self.with_state(|st| {
+            let prefix = format!("{rel}/");
+            let below = st.dirs.range(prefix.clone()..).map(|(k, _)| k).take_while(|k| k.starts_with(&prefix));
+            let keys: Vec<String> =
+                st.dirs.get_key_value(rel).map(|(k, _)| k).into_iter().chain(below).cloned().collect();
+            self.drop_dirs(st, &keys)
+        });
     }
 
     /// Drops the directories not confirmed since the clock value `stamp` (the root and the `.git/info` entries
     /// of kept directories stay).
     fn prune(&self, stamp: u64) {
-        let removed: Vec<String> = {
-            let mut st = lock(&self.state);
+        self.with_state(|st| {
             // A `.git/info` entry lives and dies with the directory holding `.git`.
-            let stale = |st: &DirState, k: &str| {
+            let stale = |k: &str| {
                 let owner = if k == ".git/info" { Some("") } else { k.strip_suffix("/.git/info") };
-                !k.is_empty() && st.dirs.get(owner.unwrap_or(k)).is_none_or(|&s| s < stamp)
+                !k.is_empty() && st.dirs.get(owner.unwrap_or(k)).is_none_or(|k| k.stamp < stamp)
             };
-            let keys: Vec<String> = st.dirs.keys().filter(|k| stale(&st, k)).cloned().collect();
-            for k in &keys {
-                st.dirs.remove(k);
-            }
-            keys
-        };
-        self.unwatch_all(&removed);
+            let keys: Vec<String> = st.dirs.keys().filter(|k| stale(k)).cloned().collect();
+            self.drop_dirs(st, &keys)
+        });
     }
 
     /// Stops watching for good and reports `message` once.
@@ -432,6 +482,7 @@ impl Shared {
             }
             st.failed = true;
             st.dirs.clear();
+            st.ids.clear();
         }
         self.active.store(false, Ordering::Relaxed);
         drop(lock(&self.backend).take());
@@ -548,16 +599,11 @@ impl Watcher {
                     .expect("open")
                     .watch(&root, RecursiveMode::NonRecursive)
                     .map_err(fail)?;
-                lock(&shared.state).dirs.insert(String::new(), 0);
-                // `.git/info` of the root, if any.
-                let info = shared.abs(&git_info(""));
-                if info.is_dir() && matches!(shared.watch(&info), Ok(true)) {
-                    lock(&shared.state).dirs.insert(git_info(""), 0);
-                }
+                shared.mark("", true);
             }
             Mode::Recursive => {
                 lock(&shared.backend).as_mut().expect("open").watch(&root, RecursiveMode::Recursive).map_err(fail)?;
-                lock(&shared.state).dirs.insert(String::new(), 0);
+                shared.mark("", true);
             }
         }
         #[cfg(test)]
@@ -577,35 +623,34 @@ impl Watcher {
     }
 
     /// Called when a full walk starts; returns its directory tracker and the stamp to pass to
-    /// [`Watcher::walk_done`]. If events were lost since the last full walk that re-added its watches began and
-    /// that walk's index became current, this walk re-adds the watch of every directory it visits.
+    /// [`Watcher::walk_done`]. If watches became doubtful ([`Watcher::distrust`]) since the last full walk that
+    /// re-added its watches began and that walk's index became current, this walk re-adds the watch of every
+    /// directory it visits.
     pub fn begin_walk(&self) -> (DirTracker, WalkStamp) {
         let lost = self.shared.lost.load(Ordering::Relaxed);
         let force = lost > self.shared.rewatched.load(Ordering::Relaxed);
-        let (clock, failure) = {
+        let clock = {
             let mut st = lock(&self.shared.state);
             st.clock += 1;
-            let clock = st.clock;
-            let mut failure = None;
-            if let Some(root) = st.dirs.get_mut("") {
-                *root = clock;
-                // The walk does not report the root; its `.git/info` is checked here.
-                if self.shared.mode == Mode::PerDir && !st.failed && !self.shared.closed.load(Ordering::Relaxed) {
-                    failure = self.shared.watch_git_info(&mut st, "", clock, force).err();
-                }
-            }
-            (clock, failure)
+            st.clock
         };
-        if let Some(message) = failure {
-            self.shared.fail(message);
+        // The walk does not report the root.
+        if self.shared.is_known("") {
+            self.shared.mark("", force);
         }
         self.shared.walks.fetch_add(1, Ordering::Relaxed);
         (DirTracker { shared: self.shared.clone(), force }, WalkStamp { clock, lost })
     }
 
+    /// Has full walks re-add the watch of every directory they visit, until one that began after this call has
+    /// finished and its index became current.
+    pub fn distrust(&self) {
+        self.shared.lost.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Called when the full walk begun with `stamp` finished and its index became current: drops the
-    /// directories (and watches) it did not see, unless the watcher added them since. Lost events up to the
-    /// walk's beginning no longer force later walks to re-add watches.
+    /// directories (and watches) it did not see, unless the watcher added them since. What made watches doubtful
+    /// before the walk began no longer forces later walks to re-add them.
     pub fn walk_done(&self, stamp: WalkStamp) {
         self.shared.rewatched.fetch_max(stamp.lost, Ordering::Relaxed);
         let _ = self.tx.send(Msg::Prune(stamp.clock));
@@ -763,10 +808,10 @@ impl Fs for DiskFs<'_> {
 
     fn add_dir(&mut self, rel: &str) -> Vec<String> {
         self.rules.forget_below(&self.shared.abs(rel));
-        self.shared.mark(rel, false);
+        self.shared.mark(rel, true);
         let files = Mutex::new(Vec::new());
         let shared = self.shared.clone();
-        let on_dir: OnDir = Arc::new(move |d: &str| shared.mark(d, false));
+        let on_dir: OnDir = Arc::new(move |d: &str| shared.mark(d, true));
         let closed = || self.shared.closed.load(Ordering::Relaxed);
         let on_batch = |paths: Vec<String>| lock(&files).extend(paths);
         // An error here is an invalid extra ignore pattern, which `start` already rejected.
@@ -785,7 +830,8 @@ impl Fs for DiskFs<'_> {
 /// The result of translating one batch of debounced events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Outcome {
-    /// Start a full walk; `lost` when events were lost.
+    /// Start a full walk; `lost` when events were lost, or when events of this batch that report a directory are
+    /// dropped: the directory may be known but not watched, because it replaced another one.
     Rescan {
         lost: bool,
     },
@@ -815,6 +861,21 @@ fn git_dir_owner(rel: &str) -> Option<&str> {
     })
 }
 
+/// Does the event report that a path appeared, disappeared or changed its name?
+fn is_structural(event: &DebouncedEvent) -> bool {
+    matches!(
+        event.kind,
+        EventKind::Create(_) | EventKind::Remove(_) | EventKind::Any | EventKind::Modify(ModifyKind::Name(_))
+    )
+}
+
+/// The outcome for a batch that needs a full walk; its other events are dropped.
+fn rescan(events: &[DebouncedEvent], roots: &[PathBuf], fs: &impl Fs) -> Outcome {
+    let mut paths = events.iter().filter(|e| is_structural(e)).flat_map(|e| &e.paths);
+    let lost = paths.any(|p| relative(roots, p).is_some_and(|rel| !rel.is_empty() && fs.kind(&rel) == Kind::Dir));
+    Outcome::Rescan { lost }
+}
+
 /// Translates one batch of debounced events (see the module docs).
 pub(crate) fn translate(events: &[DebouncedEvent], roots: &[PathBuf], fs: &mut impl Fs) -> Outcome {
     if events.iter().any(|e| e.need_rescan()) {
@@ -823,8 +884,7 @@ pub(crate) fn translate(events: &[DebouncedEvent], roots: &[PathBuf], fs: &mut i
     // Paths to compare with the disk, in order of first appearance, with whether a removal was reported.
     let mut paths: Vec<(String, bool)> = Vec::new();
     for event in events {
-        let structural = matches!(event.kind, EventKind::Create(_) | EventKind::Remove(_) | EventKind::Any)
-            || matches!(event.kind, EventKind::Modify(ModifyKind::Name(_)));
+        let structural = is_structural(event);
         let content =
             matches!(event.kind, EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Any | ModifyKind::Other));
         if !structural && !content {
@@ -838,7 +898,7 @@ pub(crate) fn translate(events: &[DebouncedEvent], roots: &[PathBuf], fs: &mut i
             if let Some(owner) = ignore_file_owner(&rel)
                 && (owner.is_empty() || !fs.is_ignored(owner, true))
             {
-                return Outcome::Rescan { lost: false };
+                return rescan(events, roots, fs);
             }
             if !structural {
                 continue;
@@ -853,7 +913,7 @@ pub(crate) fn translate(events: &[DebouncedEvent], roots: &[PathBuf], fs: &mut i
                 && (owner.is_empty() || !fs.is_ignored(owner, true))
                 && fs.git_dir_created(owner)
             {
-                return Outcome::Rescan { lost: false };
+                return rescan(events, roots, fs);
             }
             match paths.iter_mut().find(|(p, _)| *p == rel) {
                 Some((_, r)) => *r |= removed,
@@ -1435,6 +1495,51 @@ mod tests {
         watcher.walk_done(new);
         watcher.walk_done(old);
         assert!(!begin().0);
+    }
+
+    /// A directory watched under its old and its new path has one inotify watch; forgetting the old path must
+    /// not end the watching of the new one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn forgetting_a_renamed_directory_keeps_the_watch_of_its_new_path() {
+        let t = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(t.path().join("p/old/sub")).unwrap();
+        let config = WalkConfig { root: t.path().to_path_buf(), include_hidden: true, ignores: Vec::new() };
+        let (tx, rx) = channel();
+        let tx = Mutex::new(tx);
+        let sink: Sink = Arc::new(move |output| drop(lock(&tx).send(output)));
+        let watcher = Watcher::start(Arc::new(config), sink).unwrap();
+        // "p" and "p/old" are not watched, so nothing reports the renaming of what is above "sub".
+        watcher.shared.mark("p/old/sub", false);
+        let (tracker, stamp) = watcher.begin_walk();
+        std::fs::rename(t.path().join("p/old"), t.path().join("p/new")).unwrap();
+        tracker.on_dir()("p/new/sub");
+        // The walk did not see the old path.
+        watcher.walk_done(stamp);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while watcher.shared.is_known("p/old/sub") {
+            assert!(Instant::now() < deadline, "the old path is still known");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::fs::write(t.path().join("p/new/sub/file"), "").unwrap();
+        let output = rx.recv_timeout(Duration::from_secs(10)).expect("the new path is watched");
+        assert_eq!(output, Output::Changes(vec![add("p/new/sub/file")]));
+    }
+
+    #[test]
+    fn dropped_directory_events_make_watches_doubtful() {
+        let mut fs = FakeFs::default().known("d").with("d", Kind::Dir).with("f", Kind::File);
+        let ignore = || ev(DATA, &[".gitignore"]);
+        // Wherever they are in the batch.
+        let doubtful = Outcome::Rescan { lost: true };
+        assert_eq!(run(&[ignore(), ev(REMOVE, &["d"]), ev(CREATE_DIR, &["d"])], &mut fs), doubtful);
+        assert_eq!(run(&[ev(RENAME_BOTH, &["x", "d"]), ignore()], &mut fs), doubtful);
+        // Events on files and directories that are gone need no new watch.
+        let sure = Outcome::Rescan { lost: false };
+        assert_eq!(run(&[ignore(), ev(CREATE_FILE, &["f"]), ev(REMOVE, &["gone"])], &mut fs), sure);
+        // Neither do other events on a directory.
+        let meta = EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any));
+        assert_eq!(run(&[ignore(), ev(meta, &["d"])], &mut fs), sure);
     }
 
     #[test]

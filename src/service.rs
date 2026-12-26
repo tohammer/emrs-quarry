@@ -249,6 +249,10 @@ impl IndexService {
     /// Starts a full walk, or, while one runs, has another one start when it ends; `reply` (of `(:rescan)`) is
     /// answered when the walk that starts after this request ends.
     fn rescan(&mut self, reply: Option<Reply>, ctx: &Context<Self>) {
+        if let (Some(_), Some(watch)) = (&reply, &self.watch) {
+            // Asked for by the user, who may miss files: make sure that every directory is watched.
+            watch.distrust();
+        }
         if self.walk.is_some() {
             self.walk_again = true;
             self.next_rescans.extend(reply);
@@ -1586,6 +1590,127 @@ mod tests {
         assert_eq!(view_paths(&mut host), set(&["a", "c", "d/b"]));
         assert_eq!(all_paths(&mut host), set(&["a", "c", "d/b"]));
         assert!(!host.logs().iter().any(|l| l.contains("not watching")));
+    }
+
+    /// What a fresh walk of `root` lists now.
+    fn fresh_walk(root: &Path) -> BTreeSet<String> {
+        let config = WalkConfig { root: root.to_path_buf(), include_hidden: true, ignores: Vec::new() };
+        let paths = Mutex::new(BTreeSet::new());
+        walk::walk(&config, None, &|| false, &|batch| paths.lock().unwrap().extend(batch)).unwrap();
+        paths.into_inner().unwrap()
+    }
+
+    /// Polls queries until they agree with a fresh walk.
+    fn wait_fresh(host: &mut Host<IndexService>, root: &Path, what: &str) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let (got, want) = (view_paths(host), fresh_walk(root));
+            if got == want {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}: got {got:?}, want {want:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The index agrees with a fresh walk, and still does after a file is created in and removed from each of
+    /// `dirs`, so they are watched.
+    fn assert_follows(host: &mut Host<IndexService>, root: &Path, dirs: &[&str], what: &str) {
+        wait_fresh(host, root, what);
+        for dir in dirs {
+            let probe = root.join(dir).join("probe.txt");
+            std::fs::write(&probe, "").unwrap();
+            wait_fresh(host, root, &format!("{what}: a file created in {dir:?}"));
+            std::fs::remove_file(&probe).unwrap();
+            wait_fresh(host, root, &format!("{what}: a file removed from {dir:?}"));
+        }
+    }
+
+    /// A directory replaced together with an ignore-file change: the rescan drops the events that report the new
+    /// directory, but its walk watches it.
+    #[test]
+    fn watch_directory_replaced_with_ignore_change() {
+        let t = tree(&["gen/a", "gen/sub/b", "keep"]);
+        let r = t.path();
+        let mut host = started(r);
+        for i in 0..10 {
+            std::fs::remove_dir_all(r.join("gen")).unwrap();
+            write(r, &format!("gen/new{i}"));
+            write(r, &format!("gen/sub/new{i}"));
+            std::fs::write(r.join(".gitignore"), format!("*.o{i}\n")).unwrap();
+            assert_follows(&mut host, r, &["", "gen", "gen/sub"], &format!("round {i}"));
+        }
+    }
+
+    fn git(root: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "init.defaultBranch=one"])
+            .args(args)
+            .current_dir(root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git runs");
+        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    /// Checkouts between two branches that replace directories, turn a file into a directory and back, and
+    /// change ignore rules.
+    #[test]
+    fn watch_git_checkouts() {
+        let t = tree(&["gen/a", "gen/sub/b", "thing", "src/main.rs", "src/mod/x.rs"]);
+        let r = t.path();
+        std::fs::write(r.join(".gitignore"), "*.o\n").unwrap();
+        git(r, &["init", "-q"]);
+        git(r, &["add", "-A"]);
+        git(r, &["commit", "-qm", "one"]);
+        git(r, &["checkout", "-qb", "two"]);
+        git(r, &["rm", "-rq", "gen", "thing", "src/mod"]);
+        for file in ["gen/other", "gen/sub/deep/c", "thing/inside", "src/mod"] {
+            write(r, file);
+        }
+        std::fs::write(r.join(".gitignore"), "*.obj\n").unwrap();
+        git(r, &["add", "-A"]);
+        git(r, &["commit", "-qm", "two"]);
+        let mut host = started(r);
+        for i in 0..12 {
+            let (branch, dirs) = if i % 2 == 0 {
+                ("one", ["", "gen", "gen/sub", "src", "src/mod"])
+            } else {
+                ("two", ["", "gen", "gen/sub", "gen/sub/deep", "thing"])
+            };
+            git(r, &["checkout", "-q", branch]);
+            assert_follows(&mut host, r, &dirs, &format!("checkout {i} of {branch}"));
+        }
+        assert!(status(&mut host).watching);
+    }
+
+    /// Directories renamed while a walk runs: the walk may watch the new path before the old one is forgotten.
+    #[test]
+    fn watch_directory_renamed_during_walk() {
+        let t = tree(&["a0/f", "a0/x/f", "a0/x/y/f", "keep"]);
+        let r = t.path();
+        let mut host = started(r);
+        for i in 0..10u64 {
+            // The walk starts when the debounced event of this change arrives, about 100 ms later.
+            std::fs::write(r.join(".gitignore"), format!("*.o{i}\n")).unwrap();
+            std::thread::sleep(Duration::from_millis(96 + 4 * i));
+            let (old, new) = (format!("a{i}"), format!("a{}", i + 1));
+            rename(r, &old, &new);
+            let dirs = [new.clone(), format!("{new}/x"), format!("{new}/x/y")];
+            assert_follows(&mut host, r, &dirs.each_ref().map(String::as_str), &format!("round {i}"));
+        }
+    }
+
+    /// `(:rescan)` watches every directory again.
+    #[test]
+    fn watch_rescan_request_repairs_watches() {
+        let t = tree(&["a", "d/x"]);
+        let r = t.path();
+        let mut host = started(r);
+        watch_hook::drop_watch(r, "d");
+        assert_eq!(host.call::<usize>(Request::Rescan).unwrap(), 2);
+        assert_follows(&mut host, r, &["d"], "after the rescan");
     }
 
     /// The recursive mode used on macOS and Windows, exercised with inotify.
