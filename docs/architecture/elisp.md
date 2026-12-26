@@ -116,10 +116,11 @@ below a symlinked directory keep that spelling. Input that is not a
 candidate has no such property, and embark offers no file actions on it.
 
 The `quarry` completion style hands the input to the table unchanged and
-returns its result as is. `quarry-find-file` binds
-`completion-category-overrides` for the category and sets
-`completion-styles` to `(quarry)` buffer-locally in its minibuffer, so
-only that style applies during its prompt (ADR 0005). Remote projects and a prefix
+returns its result as is. `quarry-find-file` sets
+`completion-category-overrides` for the category and
+`completion-styles` to `(quarry)`, both buffer-locally in its minibuffer,
+so only that style applies in its prompt (ADR 0005), and a prompt opened
+from it keeps the user's styles. Remote projects and a prefix
 argument defer to `project-find-file`, in `quarry-consult-find-file` too.
 
 The table's try-completion returns nil without results, the input for

@@ -304,9 +304,6 @@ Origin: full review of emrs, quarry and emrs-dirdiff, 2026-12-26. Its other
 findings are fixed on the branch `fix/review-2026-12-26`; these were found
 while fixing.
 
-- **A buffer visited as UTF-8 that holds stray bytes** makes `save-buffer`
-  ask for an encoding in the middle of a replace. In batch mode its lines
-  are rejected and the file stays as it was.
 - **A file with a line over 64 MiB gives no hits at all,** also not those
   before that line; it counts as skipped.
 
