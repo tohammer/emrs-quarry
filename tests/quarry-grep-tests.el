@@ -4412,6 +4412,41 @@ the message of the `user-error' the command ends with, or nil."
   (pcase-dolist (`(,path . ,content) quarry-test-grep--apply-files)
     (should (equal (list path (quarry-test-grep--bytes dir path)) (list path content)))))
 
+(ert-deftest quarry-test-grep-replace-apply-applied-during-question ()
+  "When the replacement was applied while its question was open, it is not again."
+  (quarry-test-grep--with-replace (dir quarry-test-grep--apply-files "foo_([0-9])" "bar_$1")
+    (let ((applied nil))
+      (should (equal (quarry-test-grep--apply-during
+                      (lambda ()
+                        (quarry-test-grep--apply t)
+                        (setq applied quarry-grep--replace-applied)
+                        ;; What a second run would overwrite.
+                        (quarry-test-grep--write-bytes dir "b.txt" "x foo_5\n")))
+                     "The replacement was applied; g searches again"))
+      (should applied)
+      (should (eq quarry-grep--replace-applied applied))
+      (should (equal (quarry-test-grep--bytes dir "b.txt") "x foo_5\n")))))
+
+(ert-deftest quarry-test-grep-replace-apply-buffer-killed-in-question ()
+  "Killing the result buffer from the minibuffer of a question is no other error."
+  (quarry-test-grep--with-replace (dir quarry-test-grep--apply-files "foo_([0-9])" "bar_$1")
+    (let* ((buffer (quarry-test-grep--buffer))
+           (minibuffer-setup-hook minibuffer-setup-hook)
+           (map (define-keymap "C-c k" (lambda () (interactive) (kill-buffer buffer)))))
+      (add-hook 'minibuffer-setup-hook
+                (lambda () (use-local-map (make-composed-keymap map (current-local-map)))))
+      (dolist (keys '("C-c C-c C-c k y RET" "C-c C-c C-c k n RET"))
+        (unless (buffer-live-p buffer)
+          (quarry-test-grep--search dir "foo_([0-9])")
+          (quarry-grep-replace "bar_$1")
+          (quarry-test-grep--wait)
+          (setq buffer (quarry-test-grep--buffer)))
+        (pop-to-buffer-same-window buffer)
+        (let ((err (should-error (execute-kbd-macro (kbd keys)))))
+          (should-not (buffer-live-p buffer))
+          (should (equal err '(user-error "The search of this buffer changed while the question was open; nothing was done"))))
+        (quarry-test-grep--apply-files-unchanged dir)))))
+
 (ert-deftest quarry-test-grep-replace-apply-changed-during-question ()
   "What was confirmed is written, or nothing: a change during the question stops."
   (quarry-test-grep--with-replace (dir quarry-test-grep--apply-files "foo_([0-9])" "bar_$1")

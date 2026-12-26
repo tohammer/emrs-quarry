@@ -625,9 +625,8 @@ searches until the user switches the match or applies the replacement.
 Our own writes move no line: `quarry-grep--own-writes` maps a file and
 its time before a write to the time after it, taken before the
 `after-save-hook` functions run, and `quarry-grep--unmoved-p` follows
-that chain. The
-lists and tables are replaced, never modified, since a clone shares
-them. `quarry-grep--insert-file` switches the matches in the table off
+that chain. The lists and tables of switched-off matches are replaced,
+never modified, since a clone shares them. `quarry-grep--insert-file` switches the matches in the table off
 and counts them (`quarry-grep--replace-restored`); the rest of the table
 is what a complete search did not find (`quarry-grep--missing-off`),
 which the status line and the question to replace name. A change to a
@@ -653,9 +652,10 @@ either way (a modified visiting buffer would be saved with its edits).
 the user can switch matches, search again or kill the buffer. Every
 question about the results, also that of `e`, therefore goes through
 `quarry-grep--ask`, which signals a `user-error` when the buffer is gone
+(also in place of the error with which the minibuffer returns to it)
 or shows another search afterwards (`quarry-grep--results-shown-p`:
-buffer, search number and search value). After the question to replace,
-the refusals are checked again and a new work list must equal the
+buffer, search number and search value), or when the results are being
+edited by then. After the question to replace, the refusals are checked again and a new work list must equal the
 confirmed one.
 `quarry-grep--replace-work` reads the buffer, widened, into a list of
 (PATH . LINES) per file block, each line (BOL N OLD NEW): OLD is the text

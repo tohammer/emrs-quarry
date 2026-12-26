@@ -2237,7 +2237,11 @@ Signal a `user-error', whatever the answer, when the buffer does not
 show these results any more or edits them; else it is current
 afterwards."
   (let* ((results (quarry-grep--results))
-         (answer (y-or-n-p prompt)))
+         (answer (condition-case err
+                     (y-or-n-p prompt)
+                   ;; The minibuffer cannot go back to a killed buffer.
+                   (error (when (quarry-grep--results-shown-p results)
+                            (signal (car err) (cdr err)))))))
     (unless (quarry-grep--results-shown-p results)
       (user-error "The search of this buffer changed while the question was open; nothing was done"))
     (set-buffer (car results))
