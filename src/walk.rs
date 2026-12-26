@@ -8,7 +8,8 @@
 //! - `.gitignore`, `.ignore`, `.git/info/exclude` and the global git excludes apply even outside a git
 //!   repository (`require_git(false)`), including such files in directories above the root (as the `ignore`
 //!   crate does for `parents(true)`).
-//! - Hidden files are included unless `include_hidden` is false.
+//! - Hidden files are included unless `include_hidden` is false; then an ignore file cannot bring one back
+//!   (`!.github`).
 //! - Directories named `.git`, `.hg`, `.svn`, `.jj` are never walked, at any depth. A plain *file* with such a
 //!   name (e.g. the `.git` pointer file of a worktree) is a normal file.
 //! - `ignores` are extra gitignore-syntax lines relative to the root. They are compiled into one
@@ -99,10 +100,6 @@ struct Rules {
     use_ignore_files: bool,
     extra: Gitignore,
     types: Option<ignore::types::Types>,
-    /// With `include_hidden` false: also reject every entry whose name starts with a dot in the entry check.
-    /// The `ignore` crate does not treat a file as hidden when a selected file type whitelists it, so with
-    /// `types` its own rule lets `.hidden.txt` through. False for the index, which has no types.
-    reject_dot_names: bool,
     /// Consulted for entries that passed every other rule (not for the walk's start directory).
     filter: Option<EntryFilter>,
     on_dir: Option<OnDir>,
@@ -111,8 +108,7 @@ struct Rules {
 /// The configured walk builder: the one implementation of the rules (the index's parallel walk, the test
 /// reference walk and [`walker`]).
 fn make_builder_from(rules: Rules, start: &Path) -> WalkBuilder {
-    let Rules { root, include_hidden, use_ignore_files, extra, types, reject_dot_names, filter, on_dir } = rules;
-    let reject_dot_names = reject_dot_names && !include_hidden;
+    let Rules { root, include_hidden, use_ignore_files, extra, types, filter, on_dir } = rules;
     let mut b = WalkBuilder::new(start);
     b.hidden(!include_hidden)
         .parents(use_ignore_files)
@@ -138,7 +134,9 @@ fn make_builder_from(rules: Rules, start: &Path) -> WalkBuilder {
         if is_dir && entry.file_name().to_str().is_some_and(|n| VCS_DIRS.contains(&n)) {
             return false;
         }
-        if reject_dot_names && entry.file_name().as_encoded_bytes().first() == Some(&b'.') {
+        // The `ignore` crate does not treat an entry as hidden when an ignore file or a selected file type
+        // whitelists it, so its own rule lets `.github` with `!.github`, or `.hidden.txt`, through.
+        if !include_hidden && entry.file_name().as_encoded_bytes().first() == Some(&b'.') {
             return false;
         }
         if extra.matched(entry.path(), is_dir).is_ignore() {
@@ -172,7 +170,6 @@ fn make_builder(config: &WalkConfig, start: &Path, extra: Gitignore, on_dir: Opt
         use_ignore_files: true,
         extra,
         types: None,
-        reject_dot_names: false,
         filter: None,
         on_dir,
     };
@@ -217,7 +214,6 @@ pub fn walker(options: &WalkOptions, filter: Option<EntryFilter>) -> Result<igno
         use_ignore_files: options.use_ignore_files,
         extra,
         types: options.types.clone(),
-        reject_dot_names: true,
         filter,
         on_dir: None,
     };
@@ -604,6 +600,31 @@ mod tests {
         write(r, "src/main.rs", "");
         assert_eq!(paths(&cfg(r, true, &[])), set(&[".env", ".config/app.toml", "src/.hidden", "src/main.rs"]));
         assert_eq!(paths(&cfg(r, false, &[])), set(&["src/main.rs"]));
+    }
+
+    /// Every file below the root (as `dirs` and `files` name them) is listed by the walk exactly if
+    /// [`IgnoreRules`] does not exclude it.
+    fn assert_rules_agree(config: &WalkConfig, files: &[&str]) {
+        let walked = paths(config);
+        let mut rules = IgnoreRules::new(config);
+        let allowed: BTreeSet<String> =
+            files.iter().filter(|f| !rules.is_ignored(f, false)).map(|f| f.to_string()).collect();
+        assert_eq!(allowed, walked);
+    }
+
+    /// With hidden files off, an ignore file does not bring one back.
+    #[test]
+    fn whitelisted_hidden_files_stay_hidden() {
+        let t = TempDir::new().unwrap();
+        let r = t.path();
+        let files = [".gitignore", ".env", ".github/ci.yml", ".other/x", "seen", "sub/.keep"];
+        for file in files {
+            write(r, file, "");
+        }
+        write(r, ".gitignore", "!.github\n!.env\n!.keep\n");
+        assert_eq!(paths(&cfg(r, false, &[])), set(&["seen"]));
+        assert_rules_agree(&cfg(r, false, &[]), &files);
+        assert_rules_agree(&cfg(r, true, &[]), &files);
     }
 
     #[test]

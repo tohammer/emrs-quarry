@@ -379,7 +379,8 @@ Compared with `project-files`:
   above the root.
 - `.git`, `.hg`, `.svn` and `.jj` are never walked.
 - Symbolic links to directories are not followed.
-- Hidden files are included unless `quarry-include-hidden` is nil.
+- Hidden files are included unless `quarry-include-hidden` is nil; then a
+  line such as `!.github` in an ignore file does not bring one back.
 - File names that are not valid UTF-8 and unreadable directories are
   skipped; `quarry-status` counts them.
 
