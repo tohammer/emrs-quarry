@@ -508,11 +508,15 @@ impl Service for IndexService {
         let from_client = matches!(request, Request::Query { .. } | Request::Files | Request::Rescan | Request::Status);
         let started_over = (from_client || matches!(request, Request::RootLost)) && self.check_root(ctx);
         match request {
+            // Emacs cancels the queries of input that has changed; those still queued must not delay the live one.
+            Request::Query { .. } if reply.token().is_cancelled() => {}
             Request::Query { text, limit, positions, substring, dir } => {
                 let dir = match normalize_dir(dir.as_deref().unwrap_or("")) {
                     Ok(dir) => dir,
                     Err(message) => return reply.err(Error::new(message)),
                 };
+                #[cfg(test)]
+                hook::query_scored(&self.config.root, &text);
                 let index = view(&self.current, self.has_index, &self.walk);
                 let style = if substring { Style::Substring } else { Style::Fuzzy };
                 let result = self.matcher.query_styled(index, &dir, &text, style, limit, positions);
@@ -601,6 +605,10 @@ pub(crate) mod hook {
         walks_again: usize,
         /// `(sent, total)` of each ended `(:files)` task.
         files_tasks: Vec<(usize, usize)>,
+        /// Queries wait before they are scored.
+        queries_held: bool,
+        /// The texts of the scored queries.
+        queries: Vec<String>,
     }
 
     #[derive(Default)]
@@ -637,6 +645,22 @@ pub(crate) mod hook {
         pub fn release_through(&self, n: usize) {
             self.state.lock().unwrap().released_through = n;
             self.changed.notify_all();
+        }
+
+        /// Queries wait before they are scored, until [`Probe::release_queries`].
+        pub fn hold_queries(&self) {
+            self.state.lock().unwrap().queries_held = true;
+        }
+
+        pub fn release_queries(&self) {
+            self.state.lock().unwrap().queries_held = false;
+            self.changed.notify_all();
+        }
+
+        /// Waits until `n` queries were about to be scored and returns their texts.
+        pub fn wait_queries(&self, n: usize) -> Vec<String> {
+            assert!(self.wait_until(|s| s.queries.len() >= n), "queries were not scored");
+            self.state.lock().unwrap().queries.clone()
         }
 
         fn wait_until(&self, done: impl Fn(&State) -> bool) -> bool {
@@ -684,6 +708,13 @@ pub(crate) mod hook {
         while state.held && number > state.released_through && Instant::now() < deadline {
             state = probe.changed.wait_timeout(state, deadline - Instant::now()).unwrap().0;
         }
+    }
+
+    pub(super) fn query_scored(root: &Path, text: &str) {
+        let Some(probe) = get(root) else { return };
+        probe.state.lock().unwrap().queries.push(text.to_string());
+        probe.changed.notify_all();
+        probe.wait_until(|s| !s.queries_held);
     }
 
     pub(super) fn walk_again(root: &Path) {
@@ -836,6 +867,24 @@ mod tests {
         assert_eq!(after.paths, vec!["src/main.rs".to_string()]);
         assert_eq!(after.total, 1);
         assert_eq!(after.positions, Some(vec![vec![4, 5, 6, 7, 9, 10]]));
+    }
+
+    /// Fast typing queues queries that are cancelled before their turn; they cost no scoring.
+    #[test]
+    fn cancelled_queries_are_not_scored() {
+        let t = tree(&["abc"]);
+        let probe = hook::install(t.path());
+        let mut host = started(t.path());
+        probe.hold_queries();
+        host.begin_stream(query("a", 10, false)).unwrap();
+        assert_eq!(probe.wait_queries(1), ["a"]);
+        // Both wait for the first one.
+        let dead = host.begin_stream(query("ab", 10, false)).unwrap();
+        host.begin_stream(query("abc", 10, false)).unwrap();
+        host.cancel(dead);
+        probe.release_queries();
+        status(&mut host);
+        assert_eq!(probe.wait_queries(2), ["a", "abc"]);
     }
 
     #[test]

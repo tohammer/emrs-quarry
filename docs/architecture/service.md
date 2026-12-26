@@ -48,6 +48,9 @@ it fail with the message. The exact rules are in the spec, section
 
 ## Queries, narrowing and scoring
 
+Emacs cancels the query of an earlier input; one that is cancelled while
+it waits for its turn is not scored.
+
 A query parses the text with nucleo's `Pattern` (smart case, smart
 normalization) and ranks by score descending, then path length, then path.
 In the substring style (`:substring t`, ADR 0004) `matcher::parse` builds
