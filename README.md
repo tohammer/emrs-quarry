@@ -376,7 +376,10 @@ Compared with `project-files`:
 - `project-vc-ignores` does not apply; use `quarry-ignores`.
 - `.gitignore`, `.ignore`, `.git/info/exclude` and your global git
   excludes apply, also outside git repositories and from directories
-  above the root.
+  above the root (above its target, if the root is a symbolic link).
+- In a linked worktree or a submodule the `info/exclude` of its git
+  directory applies. That file is not watched: after changing it, or an
+  ignore file above the root, run `quarry-rescan`.
 - `.git`, `.hg`, `.svn` and `.jj` are never walked.
 - Symbolic links to directories are not followed.
 - Hidden files are included unless `quarry-include-hidden` is nil; then a

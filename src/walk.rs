@@ -8,6 +8,9 @@
 //! - `.gitignore`, `.ignore`, `.git/info/exclude` and the global git excludes apply even outside a git
 //!   repository (`require_git(false)`), including such files in directories above the root (as the `ignore`
 //!   crate does for `parents(true)`).
+//! - In a linked worktree or a submodule `.git` is a file that names the git directory. The `ignore` crate does not
+//!   look into it without `require_git`, so [`LinkedExcludes`] adds the `info/exclude` found there. A `!negation` in
+//!   that file cannot bring back what other rules exclude.
 //! - Hidden files are included unless `include_hidden` is false; then an ignore file cannot bring one back
 //!   (`!.github`).
 //! - Directories named `.git`, `.hg`, `.svn`, `.jj` are never walked, at any depth. A plain *file* with such a
@@ -24,8 +27,8 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::{WalkBuilder, WalkState};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 /// Version control directories that are never walked.
@@ -93,6 +96,91 @@ pub(crate) fn rel_string(root: &Path, path: &Path) -> Option<String> {
     Some(out)
 }
 
+/// The `info/exclude` that applies in `dir` when `<dir>/.git` is a file naming the git directory: for a linked
+/// worktree that of the main repository, for a submodule its own. `None` if `.git` is no such file.
+fn linked_exclude_file(dir: &Path) -> Option<PathBuf> {
+    let link = dir.join(".git");
+    if !link.is_file() {
+        return None;
+    }
+    let first_line = |file: &Path| {
+        let text = std::fs::read_to_string(file).ok()?;
+        text.lines().next().map(str::to_string)
+    };
+    let line = first_line(&link)?;
+    // Both paths may be relative, each to the place it was read from.
+    let git_dir = dir.join(line.strip_prefix("gitdir:")?.trim_start());
+    let common = first_line(&git_dir.join("commondir")).map_or_else(|| git_dir.clone(), |line| git_dir.join(line));
+    Some(common.join("info").join("exclude"))
+}
+
+/// The rules of [`linked_exclude_file`] for a walk: collected as the walk enters directories, because they apply to
+/// what is below the directory.
+struct LinkedExcludes {
+    root: PathBuf,
+    canonical: PathBuf,
+    /// Directories with such rules, the deepest first; those above the root (with `true`) come last and are named
+    /// by their canonical path.
+    sets: RwLock<Vec<(PathBuf, bool, Gitignore)>>,
+    /// Whether `sets` has any; nearly always false, since git's own `info/exclude` has only comments.
+    any: AtomicBool,
+    /// Decides about a path these rules exclude, since `.ignore` and `.gitignore` files go first.
+    rules: Mutex<IgnoreRules>,
+}
+
+impl LinkedExcludes {
+    /// For a walk of `start`, which is `root` or below it.
+    fn new(rules: IgnoreRules, start: &Path) -> Self {
+        let root = rules.root.clone();
+        let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
+        let linked = LinkedExcludes {
+            sets: RwLock::default(),
+            any: AtomicBool::new(false),
+            rules: Mutex::new(rules),
+            root,
+            canonical,
+        };
+        for dir in linked.canonical.ancestors().skip(1) {
+            linked.enter(dir, true);
+        }
+        for dir in start.ancestors().take_while(|dir| dir.starts_with(&linked.root)) {
+            linked.enter(dir, false);
+        }
+        linked
+    }
+
+    /// The walk is about to list `dir`.
+    fn enter(&self, dir: &Path, above: bool) {
+        let Some(rules) = linked_exclude_file(dir).and_then(|file| load_file(dir, &file)) else { return };
+        if rules.is_empty() {
+            return;
+        }
+        let mut sets = self.sets.write().unwrap_or_else(|e| e.into_inner());
+        sets.push((dir.to_path_buf(), above, rules));
+        sets.sort_by_key(|(dir, above, _)| (*above, std::cmp::Reverse(dir.components().count())));
+        self.any.store(true, Ordering::Release);
+    }
+
+    fn is_ignored(&self, path: &Path, is_dir: bool) -> bool {
+        if !self.any.load(Ordering::Acquire) {
+            return false;
+        }
+        let Ok(rel) = path.strip_prefix(&self.root) else { return false };
+        let canonical = self.canonical.join(rel);
+        let excluded = {
+            let sets = self.sets.read().unwrap_or_else(|e| e.into_inner());
+            let mut matches = sets.iter().filter_map(|(dir, above, rules)| {
+                let path = if *above { &canonical } else { path };
+                (*above || path.starts_with(dir)).then(|| rules.matched(path, is_dir))
+            });
+            matches.find(|m| !m.is_none()).is_some_and(|m| m.is_ignore())
+        };
+        excluded
+            && rel_string(&self.root, path)
+                .is_none_or(|rel| self.rules.lock().unwrap_or_else(|e| e.into_inner()).is_ignored(&rel, is_dir))
+    }
+}
+
 /// The rules both kinds of walk share.
 struct Rules {
     root: PathBuf,
@@ -122,6 +210,8 @@ fn make_builder_from(rules: Rules, start: &Path) -> WalkBuilder {
     if let Some(types) = types {
         b.types(types);
     }
+    let linked = use_ignore_files
+        .then(|| LinkedExcludes::new(IgnoreRules::with_extra(root.clone(), include_hidden, extra.clone()), start));
     let extra = Arc::new(extra);
     // `filter_entry` runs after the `ignore` crate's own rules (hidden, ignore files, types) and before a
     // directory's contents are read, so `on_dir` sees exactly the directories the walk descends into, before it
@@ -142,20 +232,25 @@ fn make_builder_from(rules: Rules, start: &Path) -> WalkBuilder {
         if extra.matched(entry.path(), is_dir).is_ignore() {
             return false;
         }
+        if linked.as_ref().is_some_and(|linked| linked.is_ignored(entry.path(), is_dir)) {
+            return false;
+        }
         // The relative path is built only when somebody asks for it: the index's walk needs it for
         // directories alone.
         let on_dir = if is_dir { on_dir.as_ref() } else { None };
-        if filter.is_none() && on_dir.is_none() {
-            return true;
+        if filter.is_some() || on_dir.is_some() {
+            let rel = rel_string(&root, entry.path());
+            if let (Some(filter), Some(rel)) = (&filter, &rel)
+                && !filter(rel, is_dir)
+            {
+                return false;
+            }
+            if let (Some(on_dir), Some(rel)) = (on_dir, &rel) {
+                on_dir(rel);
+            }
         }
-        let Some(rel) = rel_string(&root, entry.path()) else { return true };
-        if let Some(filter) = &filter
-            && !filter(&rel, is_dir)
-        {
-            return false;
-        }
-        if let Some(on_dir) = on_dir {
-            on_dir(&rel);
+        if let Some(linked) = linked.as_ref().filter(|_| is_dir) {
+            linked.enter(entry.path(), false);
         }
         true
     });
@@ -343,6 +438,14 @@ struct DirRules {
     ignore: Option<Gitignore>,
     gitignore: Option<Gitignore>,
     exclude: Option<Gitignore>,
+    /// The rules of [`linked_exclude_file`], which the crate does not load.
+    linked: Option<Gitignore>,
+}
+
+impl DirRules {
+    fn any_exclude(&self) -> &Option<Gitignore> {
+        if self.exclude.is_some() { &self.exclude } else { &self.linked }
+    }
 }
 
 fn load_file(dir: &Path, file: &Path) -> Option<Gitignore> {
@@ -359,6 +462,7 @@ fn load_dir_rules(dir: &Path) -> DirRules {
         ignore: load_file(dir, &dir.join(".ignore")),
         gitignore: load_file(dir, &dir.join(".gitignore")),
         exclude: load_file(dir, &dir.join(".git").join("info").join("exclude")),
+        linked: linked_exclude_file(dir).and_then(|file| load_file(dir, &file)),
     }
 }
 
@@ -399,14 +503,12 @@ pub struct IgnoreRules {
 
 impl IgnoreRules {
     pub fn new(config: &WalkConfig) -> Self {
-        IgnoreRules {
-            root: config.root.clone(),
-            canonical: None,
-            include_hidden: config.include_hidden,
-            extra: build_extra(config).unwrap_or_else(|_| Gitignore::empty()),
-            global: None,
-            dirs: HashMap::new(),
-        }
+        let extra = build_extra(config).unwrap_or_else(|_| Gitignore::empty());
+        Self::with_extra(config.root.clone(), config.include_hidden, extra)
+    }
+
+    fn with_extra(root: PathBuf, include_hidden: bool, extra: Gitignore) -> Self {
+        IgnoreRules { root, canonical: None, include_hidden, extra, global: None, dirs: HashMap::new() }
     }
 
     /// Forgets every cached rule set.
@@ -470,10 +572,11 @@ impl IgnoreRules {
                     .find(|m| !m.is_none())
                     .unwrap_or(ignore::Match::None)
             };
-            let m = first(|r| &r.ignore)
-                .or(first(|r| &r.gitignore))
-                .or(first(|r| &r.exclude))
-                .or(global.matched(&current, dir));
+            let files = first(|r| &r.ignore).or(first(|r| &r.gitignore));
+            let global = global.matched(&current, dir);
+            let m = files.clone().or(first(|r| &r.exclude)).or(global.clone());
+            // With the linked excludes, which can only exclude more, as in the walk.
+            let m = if m.is_ignore() { m } else { files.or(first(|r| r.any_exclude())).or(global) };
             if m.is_ignore() {
                 return true;
             }
@@ -486,7 +589,6 @@ impl IgnoreRules {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
-    use std::sync::Mutex;
     use tempfile::TempDir;
 
     fn write(root: &Path, rel: &str, content: &str) {
@@ -591,6 +693,62 @@ mod tests {
         write(r, "plain", "");
         // No real repository: the exclude file is honoured because a `.git` entry exists.
         assert_eq!(paths(&cfg(r, true, &[])), set(&[".ignore", "plain"]));
+    }
+
+    /// `.git` is a file in a linked worktree and in a submodule; the `info/exclude` it leads to applies.
+    #[test]
+    fn info_exclude_of_linked_worktrees_and_submodules() {
+        let t = TempDir::new().unwrap();
+        // A main repository with a linked worktree beside it, which holds a submodule.
+        write(t.path(), "main/.git/info/exclude", "*.ex\n!kept.ex\n/anchored\ndir.ex2/\nlisted\n");
+        write(t.path(), "main/.git/worktrees/w/commondir", "../..\n");
+        write(t.path(), "main/.git/worktrees/w/modules/m/info/exclude", "*.subex\n");
+        let r = t.path().join("w");
+        let main = t.path().join("main/.git");
+        write(&r, ".git", &format!("gitdir: {}\n", main.join("worktrees/w").display()));
+        write(&r, "sub/m/.git", "gitdir: ../../../main/.git/worktrees/w/modules/m\n");
+        write(&r, ".gitignore", "!listed\n");
+        let files = [
+            ".git",
+            ".gitignore",
+            "a.ex",
+            "a.subex",
+            "kept.ex",
+            "anchored",
+            "listed",
+            "dir.ex2/f",
+            "sub/anchored",
+            "sub/b.ex",
+            "sub/m/.git",
+            "sub/m/c.ex",
+            "sub/m/c.subex",
+            "sub/m/deep/d.subex",
+            "sub/m/deep/seen",
+        ];
+        for file in files.iter().filter(|f| !f.ends_with(".git") && !f.ends_with(".gitignore")) {
+            write(&r, file, "");
+        }
+        let want =
+            [".git", ".gitignore", "a.subex", "kept.ex", "listed", "sub/anchored", "sub/m/.git", "sub/m/deep/seen"];
+        let c = cfg(&r, true, &[]);
+        assert_eq!(paths(&c), set(&want));
+        assert_rules_agree(&c, &files);
+        // A walk of a part, and a root below the directory with the `.git` file.
+        assert_eq!(run(&c, Some(Path::new("sub/m/deep"))).0, set(&["sub/m/deep/seen"]));
+        let below = cfg(&r.join("sub"), true, &[]);
+        assert_eq!(paths(&below), set(&["anchored", "m/.git", "m/deep/seen"]));
+        assert_rules_agree(
+            &below,
+            &["anchored", "b.ex", "m/.git", "m/c.ex", "m/c.subex", "m/deep/d.subex", "m/deep/seen"],
+        );
+        // The walk of other callers, with and without ignore files.
+        assert_eq!(walker_files(&opts(&r, true, true, &[]), None), set(&want));
+        assert_eq!(walker_files(&opts(&r, true, false, &[]), None), set(&files));
+        // `.git` files that lead nowhere change nothing.
+        for content in ["", "gitdir: ", "gitdir: /nowhere\n", "something else"] {
+            write(&r, ".git", content);
+            assert!(paths(&c).contains("a.ex"), "{content:?}");
+        }
     }
 
     #[test]

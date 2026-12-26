@@ -1732,6 +1732,32 @@ mod tests {
         assert!(status(&mut host).watching);
     }
 
+    /// The `info/exclude` of the main repository applies in a linked worktree, for the walk and for new files.
+    #[test]
+    fn watch_linked_worktree_exclude() {
+        let t = tree(&["main/a"]);
+        let main = t.path().join("main");
+        git(&main, &["init", "-q"]);
+        git(&main, &["add", "-A"]);
+        git(&main, &["commit", "-qm", "one"]);
+        std::fs::create_dir_all(main.join(".git/info")).unwrap();
+        std::fs::write(main.join(".git/info/exclude"), "*.ex\n").unwrap();
+        git(&main, &["worktree", "add", "-q", "--detach", "../linked"]);
+        let r = t.path().join("linked");
+        write(&r, "old.ex");
+        let mut host = started(&r);
+        assert_eq!(view_paths(&mut host), set(&[".git", "a"]));
+        write(&r, "new.ex");
+        write(&r, "d/new.ex");
+        // Events are handled in order.
+        write(&r, "d/marker");
+        wait_paths(&mut host, &[".git", "a", "d/marker"]);
+        // The file lies outside the root, so its change takes effect at the next walk.
+        std::fs::write(main.join(".git/info/exclude"), "a\n").unwrap();
+        assert_eq!(host.call::<usize>(Request::Rescan).unwrap(), 5);
+        assert_eq!(view_paths(&mut host), set(&[".git", "d/marker", "d/new.ex", "new.ex", "old.ex"]));
+    }
+
     /// A file replaced by a directory of the same name is no entry any more, also when the directory is there
     /// before the removal is handled.
     #[test]
