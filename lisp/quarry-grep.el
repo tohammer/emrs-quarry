@@ -2699,9 +2699,38 @@ passed to `write-region'."
         (inhibit-file-name-operation 'write-region))
     (write-region nil nil file nil 'silent lockname)))
 
+(defun quarry-grep--keep-old (file bytes)
+  "Keep BYTES, the old content of FILE, which could not be written back.
+They go into a new file next to FILE or, failing that, in the directory
+for temporary files, else into a buffer.  Return text that names it."
+  (let ((name (file-name-nondirectory file))
+        (kept nil))
+    (dolist (dir (list (file-name-directory file) temporary-file-directory))
+      (unless kept
+        (let ((new nil))
+          (condition-case nil
+              (progn
+                (setq new (make-temp-file (expand-file-name (concat name ".quarry-old-") dir)))
+                (with-temp-buffer
+                  (set-buffer-multibyte nil)
+                  (insert bytes)
+                  (quarry-grep--write-region new))
+                (setq kept new))
+            (error
+             (when new
+               (ignore-errors (delete-file new))))))))
+    (or kept
+        (with-current-buffer (generate-new-buffer (format "*quarry-old %s*" name))
+          (set-buffer-multibyte nil)
+          (setq buffer-file-coding-system 'no-conversion)
+          (insert bytes)
+          (format "the buffer %s" (buffer-name))))))
+
 (defun quarry-grep--write-in-place (file)
   "Write the current buffer over FILE in place, as `quarry-grep--write-region'.
 When that fails, write the bytes FILE had back and signal the error.
+When they cannot be written back either, keep them elsewhere
+\(`quarry-grep--keep-old'), and warn: FILE may be cut.
 The writes do not lock FILE or remove its lock: the caller holds it."
   (let ((old (quarry-grep--file-bytes file))
         ;; `write-region' unlocks its LOCKNAME afterwards, which would
@@ -2710,10 +2739,18 @@ The writes do not lock FILE or remove its lock: the caller holds it."
     (condition-case err
         (quarry-grep--write-region file lockname)
       (error
-       (with-temp-buffer
-         (set-buffer-multibyte nil)
-         (insert old)
-         (ignore-errors (quarry-grep--write-region file lockname)))
+       (condition-case nil
+           (with-temp-buffer
+             (set-buffer-multibyte nil)
+             (insert old)
+             (quarry-grep--write-region file lockname))
+         (error
+          (let ((message (format "%s; the file may be cut, its old content is in %s"
+                                 (error-message-string err)
+                                 (quarry-grep--keep-old file old))))
+            (display-warning 'quarry (format "Replacing in %s failed: %s" file message)
+                             :error)
+            (error "%s" message))))
        (signal (car err) (cdr err))))))
 
 (defun quarry-grep--write-file (file)
@@ -2726,7 +2763,8 @@ where no new file can be made is written in place instead; when that
 fails, its old bytes are written back.  The file is locked while it is
 written (`lock-file'); a question about another's lock can be answered
 or quit.  Signal an error when FILE cannot be written; it is then as it
-was.  \\`C-g' does not interrupt the writing."
+was, unless `quarry-grep--write-in-place' warns.  \\`C-g' does not
+interrupt the writing."
   (let* ((inhibit-quit t)
          ;; Only a link as the last part of the name matters for the
          ;; renaming; `file-truename' of every name costs.

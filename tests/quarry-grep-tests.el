@@ -5261,6 +5261,63 @@ the message of the `user-error' the command ends with, or nil."
                          '("hard.txt" "hard2.txt" "kept.txt" "link.txt" "modes.txt" "target.txt"))))
       (delete-directory dir t))))
 
+(ert-deftest quarry-test-grep-replace-apply-write-back-fails ()
+  "When a file is cut and cannot be written back, its old content is kept."
+  ;; WHERE the old content must be: back in the file, in a file next to it,
+  ;; or, when nothing can be written, in a buffer.
+  (dolist (where '(back file buffer))
+    (quarry-test-grep--with-tree (dir '(("h.txt" . "")))
+      (let* ((bytes "caf\xe9\nfoo\n")
+             (target (expand-file-name "h.txt" dir))
+             (write (symbol-function 'write-region))
+             (failures 0)
+             (warnings nil))
+        (quarry-test-grep--write-bytes dir "h.txt" bytes)
+        ;; Two names: written in place.
+        (add-name-to-file target (expand-file-name "h2.txt" dir))
+        (let ((result
+               (cl-letf (((symbol-function 'write-region)
+                          (lambda (start end file &rest args)
+                            (cond ((and (equal file target)
+                                        (or (not (eq where 'back)) (zerop failures)))
+                                   ;; As on a full disk: truncated, then nothing.
+                                   (cl-incf failures)
+                                   (apply write "" nil file args)
+                                   (signal 'file-error '("Write error" "No space left on device")))
+                                  ((eq where 'buffer)
+                                   (signal 'file-error '("Write error" "No space left on device")))
+                                  (t (apply write start end file args)))))
+                         ((symbol-function 'display-warning)
+                          (lambda (_type message &rest _) (push message warnings))))
+                 (car (quarry-grep--replace-in-file target '((nil 2 "foo" "bar"))))))
+              (new (cl-remove-if-not (lambda (buffer)
+                                         (string-search "quarry-old" (buffer-name buffer)))
+                                       (buffer-list)))
+              (old (directory-files dir t "quarry-old")))
+          (unwind-protect
+              (progn
+                (should (string-prefix-p "Write error: No space left on device" result))
+                (should (= failures (if (eq where 'back) 1 2)))
+                (pcase where
+                  ('back
+                   (should (equal (quarry-test-grep--bytes dir "h.txt") bytes))
+                   (should-not (or warnings old new)))
+                  ('file
+                   (should (equal (length old) 1))
+                   (should-not new)
+                   (should (equal (quarry-test-grep--bytes dir (car old)) bytes))
+                   (should (string-search (car old) result))
+                   (should (string-search (car old) (car warnings)))
+                   (should (string-search target (car warnings))))
+                  ('buffer
+                   (should-not old)
+                   (should (equal (length new) 1))
+                   (with-current-buffer (car new)
+                     (should (equal (buffer-string) bytes))
+                     (should (string-search (buffer-name) result))
+                     (should (string-search (buffer-name) (car warnings)))))))
+            (mapc #'kill-buffer new)))))))
+
 (ert-deftest quarry-test-grep-replace-apply-search-directory ()
   "The files are those of the search directory, wherever the buffer is."
   (quarry-test-grep--with-replace (dir quarry-test-grep--apply-files "foo_([0-9])" "bar_$1")

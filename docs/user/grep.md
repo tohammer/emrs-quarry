@@ -413,7 +413,10 @@ How a file is written:
   - A file with several hard links, another owner or group than a new
     file would get, or in a directory you cannot write is written in
     place, so links and owner stay. If that write fails, the old content
-    is written back.
+    is written back. If that fails too, as on a full disk, a warning
+    names the file that is cut and where its old content is: a file
+    `NAME.quarry-old-XXXXXX` next to it or in the directory for temporary
+    files, or a buffer.
   - The file is locked while it is written. When another Emacs holds the
     lock, you are asked; `C-g` there leaves the file as it was.
   - Like any Emacs save, the file is synced to disk only when

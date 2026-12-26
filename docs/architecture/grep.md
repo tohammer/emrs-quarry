@@ -738,7 +738,10 @@ the same helper.
     cannot be written), is written in place
     (`quarry-grep--write-in-place`), since a rename would split the links
     or change the owner; its old bytes are read first and written back
-    if the write fails.
+    if the write fails. When that fails too, `quarry-grep--keep-old`
+    puts them into a new file next to the target, or in
+    `temporary-file-directory`, or into a buffer; a warning and the
+    reason of the rejected lines name the place.
 - A read or write error rejects all the file's lines with the error
   message; the other files go on.
 
