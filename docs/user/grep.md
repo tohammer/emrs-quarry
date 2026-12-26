@@ -286,7 +286,8 @@ The other keys of wgrep work too, such as `C-c C-d` to delete a line.
 - Only line text can change. The filter block, headings, line numbers,
   the gap line and the status line are read-only.
 - A line shown cut (longer than `quarry-grep-max-columns`) or holding
-  bytes that are not valid UTF-8 is read-only, since writing it back
+  bytes that are not valid UTF-8 (in a UTF-16 file: malformed
+  characters, shown as `U+FFFD`) is read-only, since writing it back
   would damage the file. To edit a long line, raise
   `quarry-grep-max-columns` and search again.
 - If a file changed since the search, or a buffer visiting it has

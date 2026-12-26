@@ -79,8 +79,8 @@
 //!   character offsets into `:text` counted from 0, `END` exclusive, ascending and not overlapping; nil when
 //!   empty.
 //! - `:inexact` is t when `:text` is not exactly the file's line: it was cut after `:max-columns` characters, or
-//!   the line held bytes that are not valid UTF-8 (each shown as U+FFFD). The matches are found on the whole
-//!   line and listed as positions in `:text` as sent: a match that crosses the cut ends at the cut, a match
+//!   the line held bytes that are not valid UTF-8 (each shown as U+FFFD), or it is a line of a UTF-16 file with
+//!   U+FFFD in it, which malformed UTF-16 becomes. The matches are found on the whole line and listed as positions in `:text` as sent: a match that crosses the cut ends at the cut, a match
 //!   beyond it is not listed.
 //! - `:replacements` only with `:replace`, and only on a kept line whose `:inexact` is nil: a list of strings,
 //!   one per entry of `:spans` and in the same order, each the template interpolated for that match, on the

@@ -21,7 +21,8 @@
 //!
 //! **Lines.** For every line the primary filter matches, the terminator (`\n` and a `\r` before it) is removed
 //! and [`Filters::keep_line`] decides on the whole line. The text that is sent is the line as UTF-8, converted
-//! lossily when it is not valid, and cut after `max_columns` characters; either sets `inexact`. The matches are
+//! lossily when it is not valid, and cut after `max_columns` characters; either sets `inexact`, and so does
+//! U+FFFD in a line of a UTF-16 file, which the conversion puts in for malformed UTF-16. The matches are
 //! found on the whole line ([`Filters::line_spans`]) and reported as positions in the text that is sent: a
 //! match that crosses the cut ends at the cut, one beyond it is not reported. A line that passes both is a
 //! *kept line*. With a replacement template, a kept line that is not `inexact` also gets the new text of each
@@ -87,6 +88,7 @@ use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -147,7 +149,8 @@ pub struct Line {
     pub spans: Vec<(u32, u32)>,
     /// Matches of the other include line filters outside the primary matches, in the same form.
     pub secondary: Vec<(u32, u32)>,
-    /// `text` is not exactly the file's line: it was cut at `max_columns` characters or held invalid UTF-8.
+    /// `text` is not exactly the file's line: it was cut at `max_columns` characters or held invalid UTF-8 or
+    /// UTF-16.
     pub inexact: bool,
     /// The line is not kept: it is shown because a kept line is near (module docs, "Context"). Left out of the
     /// Lisp form when false, so a kept line has no `:context`.
@@ -547,6 +550,8 @@ impl Worker<'_> {
         let mtime = file.metadata().and_then(|meta| meta.modified()).ok().map(unix_millis);
         let mut sink = LineSink {
             shared,
+            path,
+            utf_16: None,
             filters: &self.filters,
             lines: Vec::new(),
             kept: 0,
@@ -595,6 +600,10 @@ impl Drop for Worker<'_> {
 /// Collects the kept lines of one file and the context lines around them.
 struct LineSink<'a> {
     shared: &'a Shared<'a>,
+    /// The file.
+    path: &'a Path,
+    /// Whether the file is UTF-16, once [`LineSink::lossy`] had to know.
+    utf_16: Option<bool>,
     filters: &'a Filters,
     /// Kept and context lines, in ascending line number. Without a kept line there is none.
     lines: Vec<Line>,
@@ -631,17 +640,34 @@ impl LineSink<'_> {
         !self.shared.bound_reached(self.counted)
     }
 
+    /// Whether `text`, a line that was valid UTF-8, may differ from the file's line: in a file converted from
+    /// UTF-16, U+FFFD stands for a surrogate without its other half. (Or for itself; the file is not decoded
+    /// again to tell.) The searcher does not say what it converted, so the byte order mark is read again.
+    fn lossy(&mut self, text: &str) -> bool {
+        text.contains('\u{fffd}') && *self.utf_16.get_or_insert_with(|| is_utf_16(self.path))
+    }
+
+    /// The context line `n` from its bytes without the terminator.
+    fn context_line(&mut self, n: u64, bytes: &[u8]) -> Line {
+        let (whole, shown, inexact) = line_text(bytes, self.shared.max_columns);
+        let inexact = inexact || self.lossy(&whole);
+        let text = whole[..shown].to_string();
+        Line { n, text, spans: Vec::new(), secondary: Vec::new(), inexact, context: true, replacements: None }
+    }
+
     /// Takes line `n`, which is not kept, without its terminator: a context line when a kept line is at most
     /// `after` lines back, otherwise held back for a kept line to come.
     fn candidate(&mut self, n: u64, bytes: &[u8]) {
         let shared = self.shared;
         if n <= self.after_end {
-            self.lines.push(context_line(n, bytes, shared.max_columns));
+            let line = self.context_line(n, bytes);
+            self.lines.push(line);
         } else if shared.before > 0 {
             if self.held.len() as u64 >= shared.before {
                 self.held.pop_front();
             }
-            self.held.push_back(context_line(n, bytes, shared.max_columns));
+            let line = self.context_line(n, bytes);
+            self.held.push_back(line);
         }
     }
 }
@@ -679,6 +705,7 @@ impl Sink for LineSink<'_> {
         self.lines.extend(self.held.drain(..).filter(|held| n.saturating_sub(held.n) <= shared.before));
         self.after_end = n.saturating_add(shared.after);
         let (whole, shown, inexact) = line_text(bytes, shared.max_columns);
+        let inexact = inexact || self.lossy(&whole);
         let (mut spans, mut secondary) = (Vec::new(), Vec::new());
         // On the whole line, so that a pattern sees what follows the cut; reported for the part that is sent.
         for Span { start, end, secondary: other } in self.filters.line_spans(&whole, shown) {
@@ -731,11 +758,13 @@ fn strip_terminator(line: &[u8]) -> &[u8] {
     }
 }
 
-/// The context line `n` from its bytes without the terminator.
-fn context_line(n: u64, bytes: &[u8], max_columns: usize) -> Line {
-    let (whole, shown, inexact) = line_text(bytes, max_columns);
-    let text = whole[..shown].to_string();
-    Line { n, text, spans: Vec::new(), secondary: Vec::new(), inexact, context: true, replacements: None }
+/// Whether the file starts with a UTF-16 byte order mark; true when that cannot be read any more.
+fn is_utf_16(path: &Path) -> bool {
+    let mut mark = [0; 2];
+    match File::open(path).and_then(|mut file| file.read_exact(&mut mark)) {
+        Ok(()) => matches!(mark, [0xff, 0xfe] | [0xfe, 0xff]),
+        Err(_) => true,
+    }
 }
 
 /// Cuts `lines` after its `count`th kept line, so that exactly `count` kept lines remain, each with its context
@@ -1970,6 +1999,35 @@ mod tests {
         let Some(Item::Summary { files_searched, skipped, lines, truncated, .. }) = out.summary() else { panic!() };
         assert_eq!((files_searched, skipped, truncated), (3 + 2 * threads(), 2 * threads(), false));
         assert_eq!(lines, 2 + 3 + 2 * threads());
+    }
+
+    #[test]
+    fn a_line_of_malformed_utf_16_is_inexact() {
+        let utf16 = |text: &[u16], unit: fn(u16) -> [u8; 2]| -> Vec<u8> {
+            std::iter::once(0xfeff).chain(text.iter().copied()).flat_map(unit).collect()
+        };
+        // A surrogate without its other half, in a kept line and in a context line.
+        let mut text: Vec<u16> = "needle \u{1f600}\nneedle ".encode_utf16().collect();
+        text.push(0xd800);
+        text.extend("\nplain ".encode_utf16());
+        text.push(0xdc00);
+        text.extend("\nplain\n".encode_utf16());
+        let t = tree(&[("utf8.txt", "needle \u{fffd}\n")]);
+        write(t.path(), "le.txt", utf16(&text, u16::to_le_bytes));
+        write(t.path(), "be.txt", utf16(&text, u16::to_be_bytes));
+        let mut q = Query::new(t.path(), vec![line("needle")]);
+        (q.after, q.replace) = (2, Some("pin".into()));
+        let found = run(q);
+        for path in ["le.txt", "be.txt"] {
+            let lines = found.lines(path);
+            assert_eq!(found.texts(path)[1..3], [(2, "needle \u{fffd}"), (3, "plain \u{fffd}")]);
+            assert_eq!(lines.iter().map(|l| l.inexact).collect::<Vec<_>>(), [false, true, true, false], "{path}");
+            assert_eq!(lines[0].replacements, Some(vec!["pin".to_string()]));
+            assert_eq!(lines[1].replacements, None);
+        }
+        // In UTF-8 the character is one like any other.
+        assert!(!found.lines("utf8.txt")[0].inexact);
+        assert!(found.lines("utf8.txt")[0].replacements.is_some());
     }
 
     #[test]
