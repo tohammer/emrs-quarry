@@ -2568,6 +2568,17 @@ markers in the rest of the line, point among them, stay with their text."
     (delete-region (point) (+ start (- old-length suffix)))
     (insert (substring new prefix (- new-length suffix)))))
 
+(defun quarry-grep--line-is-p (text)
+  "Return non-nil when the line at point, its start, is TEXT for the search.
+The search does not count a carriage return before the newline as part
+of the line.  Emacs leaves it in the buffer when other lines of the file
+end in a newline alone, or when the file is visited literally."
+  (let* ((eol (pos-eol))
+         (line (buffer-substring-no-properties (point) eol)))
+    (or (string= text line)
+        (and (eq (char-after eol) ?\n)
+             (string= (concat text "\r") line)))))
+
 (defun quarry-grep--replace-lines (lines)
   "Replace LINES in the current buffer, as far as they are what the search saw.
 LINES is a list of (BOL N OLD NEW) in ascending order of N.  Line N,
@@ -2585,7 +2596,7 @@ replaced, else the reason why not."
              ;; A template has no newline, so the numbers stay valid.
              (if (and (zerop (forward-line (- n at)))
                       (setq at n)
-                      (string= old (buffer-substring-no-properties (point) (pos-eol))))
+                      (quarry-grep--line-is-p old))
                  (progn (quarry-grep--replace-text (point) old new) nil)
                quarry-grep--line-changed)))
          lines)))))

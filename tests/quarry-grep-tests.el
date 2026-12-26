@@ -5100,6 +5100,30 @@ the message of the `user-error' the command ends with, or nil."
                 (should (equal (buffer-string) text)))))
           (kill-buffer buffer))))))
 
+(ert-deftest quarry-test-grep-replace-apply-mixed-line-ends ()
+  "In a file with mixed line ends every line is replaced and keeps its end."
+  (dolist (visit '(nil t))
+    (quarry-test-grep--with-tree (dir '(("m.txt" . "")))
+      (let ((make-backup-files nil))
+        (quarry-test-grep--write-bytes dir "m.txt" "foo_1 x\r\nfoo_2\nfoo_3\r\n\r\nfoo_4\r")
+        (when visit
+          (find-file-noselect (expand-file-name "m.txt" dir)))
+        (quarry-test-grep--search dir "foo_([0-9])")
+        (quarry-grep-replace "b\u00e4r_$1")
+        (quarry-test-grep--wait)
+        (quarry-test-grep--apply t)
+        (should (equal (mapcar (lambda (result) (nth 2 result))
+                               (quarry-test-grep--replace-results))
+                       '(applied applied applied applied)))
+        (should (equal (quarry-test-grep--bytes dir "m.txt")
+                       "b\xc3\xa4r_1 x\r\nb\xc3\xa4r_2\nb\xc3\xa4r_3\r\n\r\nb\xc3\xa4r_4\r")))))
+  ;; A carriage return that ends no line is text.
+  (with-temp-buffer
+    (insert "foo\rx\nfoo\r")
+    (should (equal (quarry-grep--replace-lines '((nil 1 "foo" "bar") (nil 2 "foo" "bar")))
+                   '("line changed since the search" "line changed since the search")))
+    (should (equal (buffer-string) "foo\rx\nfoo\r"))))
+
 (ert-deftest quarry-test-grep-replace-apply-utf-16 ()
   "A UTF-16 file is not taken for UTF-8 mixed with other bytes."
   (quarry-test-grep--with-tree (dir '(("u16.txt" . "")))

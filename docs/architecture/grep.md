@@ -648,7 +648,10 @@ the same helper.
   cost is one `encode-coding-string` per file, too small to show in the
   bench.
 - `quarry-grep--replace-lines` goes to each line N, counted from the
-  start of the widened buffer, and compares it with OLD. A mismatch is
+  start of the widened buffer, and compares it with OLD
+  (`quarry-grep--line-is-p`). In a file with mixed line ends Emacs leaves
+  the `\r` of a CRLF line in the buffer, while the service takes it off;
+  such a line counts as equal and keeps its `\r`. A mismatch is
   rejected with "line changed since the search". A template has no
   newline, so replacing a line never changes the line count. A line is
   changed by `quarry-grep--replace-text`, which replaces only what

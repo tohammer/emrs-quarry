@@ -222,7 +222,10 @@ For each file block with switched-on matches, in buffer order:
 3. For each line, in ascending order: go to line N (counted from the
    start of the widened buffer). The line must equal the old line
    exactly; otherwise the line is rejected with "line changed since
-   the search", and the file's other lines go on. Replacing a line
+   the search", and the file's other lines go on. (Changed on
+   2026-12-26: a `\r` before the newline, which Emacs keeps in the buffer
+   of a file with mixed line ends and the search leaves out, is no
+   difference and stays.) Replacing a line
    never changes the line count, since templates have no newline, so
    the numbers stay valid.
 4. If at least one line was changed: a visiting buffer is saved with
