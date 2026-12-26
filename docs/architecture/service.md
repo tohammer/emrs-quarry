@@ -11,14 +11,15 @@ The Rust side: threads, messages, rescans, queries and watching. Part of
 | walk task (`ctx.spawn`) | `walk::walk_dirs`, which uses the `ignore` crate's parallel walker with one thread per core | `WalkBatch`, `WalkDone` self-messages |
 | `:files` stream task (`ctx.spawn`) | Sends a snapshot of the index to the stream (capacity 4096), stops when the stream's token is cancelled | stream |
 | `notify` backend thread, debouncer thread (100 ms window) | Collect and debounce file-system events | channel to `quarry-watch` |
-| `quarry-watch` | Translates debounced events into changes, walking new directories itself | `FsChanges`, `FsRescan`, `WatchFailed` self-messages |
+| `quarry-watch` | Translates debounced events into changes, walking new directories itself | `FsChanges`, `FsRescan`, `RootLost`, `WatchFailed` self-messages |
 | scoring threads (`std::thread::scope`) | Score chunks of the index when more than 10,000 paths are to be scored | joined before the query returns |
 
 ## Message flow
 
 Requests from Emacs: `:query`, `:files` (stream), `:rescan`, `:status`.
 Internal requests, `#[serde(skip_deserializing)]` so Emacs cannot send
-them: `WalkBatch`, `WalkDone`, `FsChanges`, `FsRescan`, `WatchFailed`.
+them: `WalkBatch`, `WalkDone`, `FsChanges`, `FsRescan`, `RootLost`,
+`WatchFailed`.
 Events to Emacs: `:indexed`, `:changed`, `:watch-failed`. The exact shapes
 are in the module docs of `src/service.rs`.
 
@@ -38,7 +39,7 @@ lost.
 
 Rescans coalesce: a `:rescan` or watcher `FsRescan` while a walk runs only
 sets "walk again", and one follow-up walk starts when the running walk
-ends. Only `stop()` cancels a walk. `:rescan` replies are answered by the
+ends. Only `stop()` and a replaced root (see "Watching") cancel a walk. `:rescan` replies are answered by the
 first walk that started after the request; `:files` streams wait only for
 the running walk. A walk that fails keeps the old index (or makes the
 partial one current when there was none); the `:rescan` calls waiting for
@@ -126,6 +127,18 @@ inotify has one watch per directory, not per path, so the watcher also
 remembers each directory's device and inode number: when it drops the old
 path of a renamed directory that a walk has already watched under the new
 path, it watches the new one again.
+
+The root's path can lead to another directory than before: the project
+was deleted and cloned again, or renamed and created anew. The watcher
+reports the removal or renaming of the root itself (`RootLost`); of a
+directory renamed above it there is no event, so every request from Emacs
+also compares the directory at the path with the watched one, at the cost
+of one `stat`. When they differ the service starts over: a new `notify`
+backend watches the new root, the index is emptied, a running walk is
+abandoned, and a new walk answers the waiting replies. While there is no
+directory at the path, nothing is watched and `:watching` is nil. The
+backends are numbered, and events and changes that come from an earlier
+one are dropped (ADR 0028).
 
 When the inotify limit is reached or the backend fails,
 the watcher is dropped and `WatchFailed` is sent once; the instance keeps

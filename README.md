@@ -385,7 +385,8 @@ Compared with `project-files`:
 
 Created, deleted and renamed files show up in the next query, about
 100 ms after the change. A changed ignore file makes quarry walk the
-project again in the background.
+project again in the background, and so does a project directory that was
+deleted or renamed and then created anew.
 
 ### Speed
 
