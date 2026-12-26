@@ -1991,6 +1991,40 @@ Does not signal."
       (user-error "The search has no other filters"))
     (quarry-grep--set-filters (list primary))))
 
+;;;; Questions
+
+;; `y-or-n-p' reads in an ordinary minibuffer: while it waits, the user
+;; can go to the result buffer, search something else there or kill it.
+;; An answer is therefore good only for the results it was asked about.
+
+(defun quarry-grep--results ()
+  "Return a value that stands for the results the current buffer shows.
+See `quarry-grep--results-shown-p'."
+  (list (current-buffer) quarry-grep--serial quarry-grep--current))
+
+(defun quarry-grep--results-shown-p (results)
+  "Return non-nil when the buffer of RESULTS lives and still shows them.
+RESULTS is a value of `quarry-grep--results'.  They are gone when
+another search was started, also the same one again."
+  (pcase-let ((`(,buffer ,serial ,search) results))
+    (and (buffer-live-p buffer)
+         (with-current-buffer buffer
+           (and (eql serial quarry-grep--serial)
+                (eq search quarry-grep--current))))))
+
+(defun quarry-grep--ask (prompt)
+  "Ask PROMPT about the results with `y-or-n-p' and return the answer.
+Signal a `user-error', whatever the answer, when the buffer does not
+show these results any more or edits them; else it is current
+afterwards."
+  (let* ((results (quarry-grep--results))
+         (answer (y-or-n-p prompt)))
+    (unless (quarry-grep--results-shown-p results)
+      (user-error "The search of this buffer changed while the question was open; nothing was done"))
+    (set-buffer (car results))
+    (quarry-grep--check-not-editing)
+    answer))
+
 ;;;; Editing with wgrep
 
 ;; wgrep is optional (docs/decisions/0013): nothing here loads it except
@@ -2142,13 +2176,14 @@ changes were committed."
     (setq quarry-grep--edited t))
   (quarry-grep--update-status))
 
-(defun quarry-grep--result-file (path)
+(defun quarry-grep--result-file (path &optional dir)
   "Return the file name of the result file PATH.
-PATH is relative to the directory of the current search, which stays
-the base when `default-directory' of the result buffer changes."
+PATH is relative to DIR, by default the directory of the current search,
+which stays the base when `default-directory' of the result buffer
+changes."
   ;; Not `expand-file-name': a path like "~/x" must stay below the
   ;; search directory.
-  (concat (quarry-grep--search-dir quarry-grep--current) path))
+  (concat (or dir (quarry-grep--search-dir quarry-grep--current)) path))
 
 (defun quarry-grep--file-mtime (file)
   "Return the modification time of FILE in milliseconds, rounded down.
@@ -2226,10 +2261,11 @@ the package wgrep."
     (user-error "Editing the results needs the package wgrep; install it and try again"))
   (let ((stale (quarry-grep--stale-files)))
     (if (and stale
-             (y-or-n-p (format "%s changed since the search (%s%s); search again first? "
-                               (quarry-grep--plural (length stale) "result file")
-                               (car stale)
-                               (if (cdr stale) ", ..." ""))))
+             (quarry-grep--ask
+              (format "%s changed since the search (%s%s); search again first? "
+                      (quarry-grep--plural (length stale) "result file")
+                      (car stale)
+                      (if (cdr stale) ", ..." ""))))
         (progn
           (quarry-grep-rerun)
           (message "Searching again; press e when the search is done"))
@@ -2744,10 +2780,11 @@ for a search that sent no bound."
 The limit is one more than TOTAL: a search that reaches its limit
 exactly counts as stopped there.  The template stays.  Nothing is
 written."
-  (when (y-or-n-p (format "%d lines match, the limit is %d; search again with a limit that holds them all? "
-                          total
-                          (or (quarry-grep--search-max-lines quarry-grep--current)
-                              quarry-grep-max-lines)))
+  (when (quarry-grep--ask
+         (format "%d lines match, the limit is %d; search again with a limit that holds them all? "
+                 total
+                 (or (quarry-grep--search-max-lines quarry-grep--current)
+                     quarry-grep-max-lines)))
     (quarry-grep--change
      (lambda (search)
        (setf (quarry-grep--search-max-lines search) (1+ total))))
@@ -2765,6 +2802,8 @@ other files are read, changed and written back in their encoding, with
 no undo.  When a result file changed since the search, ask whether to
 search again instead.  Afterwards each result line shows whether it was
 applied, and \\<quarry-grep-mode-map>\\[quarry-grep-rerun] searches again.
+Only what the question named is written: when matches are switched or
+another search is started while it is open, nothing is.
 \\`C-g' stops: a file being read, changed or saved is left as it was,
 one being written is finished first."
   (interactive nil quarry-grep-mode)
@@ -2780,10 +2819,11 @@ one being written is finished first."
   (let ((stale (quarry-grep--stale-files)))
     (cond
      ((and stale
-           (y-or-n-p (format "%s changed since the search (%s%s); search again first? "
-                             (quarry-grep--plural (length stale) "result file")
-                             (car stale)
-                             (if (cdr stale) ", ..." ""))))
+           (quarry-grep--ask
+            (format "%s changed since the search (%s%s); search again first? "
+                    (quarry-grep--plural (length stale) "result file")
+                    (car stale)
+                    (if (cdr stale) ", ..." ""))))
       (quarry-grep-rerun)
       (message "Searching again; press C-c C-c when the search is done"))
      (stale
@@ -2792,16 +2832,28 @@ one being written is finished first."
      (t
       (let* ((work (quarry-grep--replace-work))
              (lines (apply #'+ (mapcar (lambda (file) (length (cdr file))) work))))
-        (when (y-or-n-p (format "Replace %s on %s in %s%s? "
-                                (quarry-grep--matches-text quarry-grep--replace-on)
-                                (quarry-grep--plural lines "line")
-                                (quarry-grep--plural (length work) "file")
-                                (quarry-grep--unseen-text work)))
+        (when (quarry-grep--ask
+               (format "Replace %s on %s in %s%s? "
+                       (quarry-grep--matches-text quarry-grep--replace-on)
+                       (quarry-grep--plural lines "line")
+                       (quarry-grep--plural (length work) "file")
+                       (quarry-grep--unseen-text work)))
+          ;; Still the same search, but matches can have been switched,
+          ;; or the replacement applied, while the question was open.
+          (when-let* ((refusal (quarry-grep--apply-refusal)))
+            (user-error "%s" refusal))
+          (unless (equal work (quarry-grep--replace-work))
+            (user-error "The matches changed while the question was open; nothing was replaced"))
           (quarry-grep--apply work)))))))
 
 (defun quarry-grep--apply (work)
-  "Write WORK, what `quarry-grep--replace-work' returned, and show the results."
-  (let ((total (length work))
+  "Write WORK, what `quarry-grep--replace-work' returned, and show the results.
+When the buffer is killed or searches again meanwhile, as a hook or a
+question of `save-buffer' makes possible, stop after the current file."
+  (let ((results (quarry-grep--results))
+        ;; Once for all files, whatever the buffer searches later.
+        (dir (quarry-grep--search-dir quarry-grep--current))
+        (total (length work))
         (done 0)
         (replaced 0)
         (files 0)
@@ -2816,17 +2868,20 @@ one being written is finished first."
       (let ((inhibit-quit t))
         (while (and work (not stopped))
           (pcase-let* ((`(,path . ,lines) (pop work))
-                       (results (condition-case nil
+                       (reasons (condition-case nil
                                     (quarry-grep--replace-in-file
-                                     (quarry-grep--result-file path) lines)
+                                     (quarry-grep--result-file path dir) lines)
                                   (quit
                                    (setq stopped t)
-                                   (make-list (length lines) "stopped")))))
+                                   (make-list (length lines) "stopped"))))
+                       (shown (quarry-grep--results-shown-p results)))
+            (unless shown
+              (setq stopped t))
             (cl-loop for line in lines
-                     for reason in results
-                     do (quarry-grep--mark-result (car line) reason)
+                     for reason in reasons
+                     when shown do (quarry-grep--mark-result (car line) reason)
                      if reason do (cl-incf rejected) else do (cl-incf replaced))
-            (when (memq nil results)
+            (when (memq nil reasons)
               (cl-incf files))
             (cl-incf done)
             (when (and (zerop (% done 100)) (< done total))
@@ -2834,11 +2889,13 @@ one being written is finished first."
             (when quit-flag
               (setq quit-flag nil
                     stopped t))))))
-    (setq quarry-grep--replace-applied
-          (list :lines replaced :files files :rejected rejected :skipped (- total done)))
-    (quarry-grep--update-status)
-    (force-mode-line-update)
-    (message "%s" (quarry-grep--applied-text quarry-grep--replace-applied))))
+    (let ((counts (list :lines replaced :files files :rejected rejected
+                        :skipped (- total done))))
+      (when (quarry-grep--results-shown-p results)
+        (setq quarry-grep--replace-applied counts)
+        (quarry-grep--update-status)
+        (force-mode-line-update))
+      (message "%s" (quarry-grep--applied-text counts)))))
 
 ;;;; History
 

@@ -166,7 +166,10 @@ it asks "Replace N matches
 on L lines in F files? " (`y-or-n-p`). (Changed on 2026-10-17, asked
 for by the author: the question adds "(N files folded, M files outside
 the narrowing)" with the parts that apply, since those files are
-written too.)
+written too. Changed on 2026-12-26: the question can be left like any
+minibuffer, so after the answer the buffer must still show the same
+search with the same matches switched on; otherwise nothing is written
+and a `user-error` says why.)
 
 For each file block with switched-on matches, in buffer order:
 

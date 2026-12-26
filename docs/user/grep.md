@@ -359,7 +359,10 @@ The template syntax is that of `rg -r`:
   `quarry-grep-max-lines` (see [Large replacements](#large-replacements)).
 
 The confirmation names the files that are folded or outside a
-narrowing: they are written too.
+narrowing: they are written too. While it waits you can leave the
+minibuffer and look around in the results. If you switch matches or
+start another search meanwhile, nothing is written, whatever you answer;
+press `C-c C-c` again.
 
 Each line is checked against the text the search found. A line is
 rejected, and its file left alone, when:

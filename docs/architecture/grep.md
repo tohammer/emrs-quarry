@@ -579,6 +579,14 @@ switched on) and nil otherwise; `quarry-grep--applicable-p` is its
 negation and the menu's predicate. Then the stale check of `e` runs;
 stale files lead to the question to search again, and nothing is written
 either way (a modified visiting buffer would be saved with its edits).
+`y-or-n-p` reads in an ordinary minibuffer, so while a question is open
+the user can switch matches, search again or kill the buffer. Every
+question about the results, also that of `e`, therefore goes through
+`quarry-grep--ask`, which signals a `user-error` when the buffer is gone
+or shows another search afterwards (`quarry-grep--results-shown-p`:
+buffer, search number and search value). After the question to replace,
+the refusals are checked again and a new work list must equal the
+confirmed one.
 `quarry-grep--replace-work` reads the buffer, widened, into a list of
 (PATH . LINES) per file block, each line (BOL N OLD NEW): OLD is the text
 after the prefix, NEW the same with each switched-on span replaced by its
@@ -706,7 +714,10 @@ the same helper.
 - A read or write error rejects all the file's lines with the error
   message; the other files go on.
 
-`quarry-grep--apply` loops over the files with `inhibit-quit` t, so a
+`quarry-grep--apply` takes the search directory once. A save hook or a
+question of `save-buffer` can start another search in the buffer or kill
+it while the loop runs; the loop then stops after that file and only
+reports in the echo area. It runs with `inhibit-quit` t, so a
 `C-g` in its own bookkeeping only sets `quit-flag`, which it looks at
 after each file. `quarry-grep--replace-in-file` binds `inhibit-quit` nil
 while it reads and changes a file and while `save-buffer` runs, so a
@@ -741,7 +752,8 @@ the expected content. Measured on 2026-10-14: release build, Emacs 31.1,
 Intel Core i5-8365U (8 threads), tree on tmpfs, two runs each, about 10%
 apart. *Preview* is from the start of the search to its end with
 everything rendered; *work* is collecting the switched-on lines
-(`quarry-grep--replace-work`); *apply* is the write loop
+(`quarry-grep--replace-work`), which since 2026-12-26 is done twice,
+before and after the question; *apply* is the write loop
 (`quarry-grep--apply`).
 
 | Tree | Files | Matches | Preview | Work | Apply |
