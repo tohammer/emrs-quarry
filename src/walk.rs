@@ -366,7 +366,8 @@ fn load_dir_rules(dir: &Path) -> DirRules {
 ///
 /// Mirrors the walker: the path is ignored if it or any ancestor directory is excluded by the hidden rule, the
 /// VCS directory rule, the extra `ignores`, or the ignore files. Ignore files are read from disk on every call,
-/// from each ancestor directory of the path including the directories above the root (like `parents(true)`).
+/// from each ancestor directory of the path including the directories above the root (like `parents(true)`: when
+/// the root is reached through a symbolic link, those above the directory it leads to).
 /// Per category the deepest directory with a matching rule wins; categories take precedence in the order
 /// `.ignore`, `.gitignore`, `.git/info/exclude`, global excludes, as in the `ignore` crate.
 ///
@@ -386,6 +387,9 @@ pub fn is_ignored(config: &WalkConfig, rel_path: &str, is_dir: bool) -> bool {
 /// file-system events does not read every ancestor's ignore files once per event.
 pub struct IgnoreRules {
     root: PathBuf,
+    /// The root without symbolic links; read from disk with the ignore files. The walker takes the directories
+    /// above the root from this form.
+    canonical: Option<PathBuf>,
     include_hidden: bool,
     extra: Gitignore,
     global: Option<Gitignore>,
@@ -397,6 +401,7 @@ impl IgnoreRules {
     pub fn new(config: &WalkConfig) -> Self {
         IgnoreRules {
             root: config.root.clone(),
+            canonical: None,
             include_hidden: config.include_hidden,
             extra: build_extra(config).unwrap_or_else(|_| Gitignore::empty()),
             global: None,
@@ -408,6 +413,7 @@ impl IgnoreRules {
     pub fn clear(&mut self) {
         self.dirs.clear();
         self.global = None;
+        self.canonical = None;
     }
 
     /// Forgets the cached rule sets of `dir` (absolute) and of the directories below it.
@@ -423,20 +429,27 @@ impl IgnoreRules {
         }
         let global = self.global.get_or_insert_with(|| Gitignore::global().0);
 
-        // Rule sets of all directories from the filesystem root down to the deepest directory of the path.
-        let deepest_dir = self.root.join(comps[..comps.len() - 1].join("/"));
-        let mut dirs: Vec<&Path> = deepest_dir.ancestors().collect();
-        dirs.reverse(); // shallow -> deep
-        for d in &dirs {
+        let root = &self.root;
+        let canonical = &*self.canonical.get_or_insert_with(|| root.canonicalize().unwrap_or_else(|_| root.clone()));
+
+        // Rule sets of the directories from the deepest one of the path up to the root, then of those above the
+        // root. The former match paths below the root as configured, the latter paths below its canonical form.
+        let deepest_dir = root.join(comps[..comps.len() - 1].join("/"));
+        let inside = deepest_dir.ancestors().take(comps.len()).map(|d| (d, false));
+        let above = canonical.ancestors().skip(1).map(|d| (d, true));
+        let dirs: Vec<(&Path, bool)> = inside.chain(above).collect();
+        for (d, _) in &dirs {
             if !self.dirs.contains_key(*d) {
                 self.dirs.insert(d.to_path_buf(), load_dir_rules(d));
             }
         }
-        let rules: Vec<(&Path, &DirRules)> = dirs.iter().map(|d| (*d, &self.dirs[*d])).collect();
+        let rules: Vec<(&Path, bool, &DirRules)> = dirs.iter().map(|&(d, above)| (d, above, &self.dirs[d])).collect();
 
-        let mut current = self.root.clone();
+        let mut current = root.clone();
+        let mut canonical_current = canonical.clone();
         for (i, comp) in comps.iter().enumerate() {
             current.push(comp);
+            canonical_current.push(comp);
             let last = i + 1 == comps.len();
             let dir = !last || is_dir;
             if (!self.include_hidden && comp.starts_with('.'))
@@ -445,11 +458,15 @@ impl IgnoreRules {
             {
                 return true;
             }
-            // Only directories that are ancestors of `current` apply to it.
-            let applicable = || rules.iter().rev().filter(|(d, _)| current.starts_with(d) && *d != current);
             let first = |pick: fn(&DirRules) -> &Option<Gitignore>| {
-                applicable()
-                    .map(|(_, r)| pick(r).as_ref().map_or(ignore::Match::None, |g| g.matched(&current, dir)))
+                rules
+                    .iter()
+                    .filter_map(|&(d, above, r)| {
+                        let path = if above { &canonical_current } else { &current };
+                        // Only directories that are ancestors of the path apply to it.
+                        let applies = above || (path.starts_with(d) && d != path.as_path());
+                        applies.then(|| pick(r).as_ref().map_or(ignore::Match::None, |g| g.matched(path, dir)))
+                    })
                     .find(|m| !m.is_none())
                     .unwrap_or(ignore::Match::None)
             };
@@ -625,6 +642,44 @@ mod tests {
         assert_eq!(paths(&cfg(r, false, &[])), set(&["seen"]));
         assert_rules_agree(&cfg(r, false, &[]), &files);
         assert_rules_agree(&cfg(r, true, &[]), &files);
+    }
+
+    /// Rules above the root apply, the deepest one wins, and lines with a slash are relative to their directory.
+    #[test]
+    fn ignore_files_above_the_root() {
+        let t = TempDir::new().unwrap();
+        write(t.path(), ".gitignore", "*.log\n*.tmp\n/up/p/anchored\n");
+        write(t.path(), "up/.gitignore", "!keep.log\n");
+        write(t.path(), "up/.ignore", "never\n");
+        let r = t.path().join("up/p");
+        let files = ["a.log", "keep.log", "x.tmp", "anchored", "never", "sub/anchored", "sub/b.log", "seen"];
+        for file in files {
+            write(&r, file, "");
+        }
+        assert_eq!(paths(&cfg(&r, true, &[])), set(&["keep.log", "sub/anchored", "seen"]));
+        assert_rules_agree(&cfg(&r, true, &[]), &files);
+    }
+
+    /// Above a root that is a symbolic link, the ignore files of the directories above its target apply, not
+    /// those next to the link.
+    #[cfg(unix)]
+    #[test]
+    fn ignore_files_above_a_symlinked_root() {
+        let t = TempDir::new().unwrap();
+        write(t.path(), "real/.gitignore", "*.real\n/p/anchored\n");
+        write(t.path(), "links/.gitignore", "*.link\n");
+        write(t.path(), "real/p/.gitignore", "*.own\n/sub/own-anchored\n");
+        let r = t.path().join("links/p");
+        std::os::unix::fs::symlink("../real/p", &r).unwrap();
+        let files =
+            [".gitignore", "a.real", "a.link", "a.own", "anchored", "sub/own-anchored", "sub/b.real", "sub/b.link"];
+        for file in files.iter().skip(1) {
+            write(&r, file, "");
+        }
+        let c = cfg(&r, true, &["*.extra"]);
+        assert_eq!(paths(&c), set(&[".gitignore", "a.link", "sub/b.link"]));
+        assert_rules_agree(&c, &files);
+        assert_eq!(run(&c, Some(Path::new("sub"))).0, set(&["sub/b.link"]));
     }
 
     #[test]
