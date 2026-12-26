@@ -373,10 +373,10 @@ minibuffer and look around in the results. If you switch matches or
 start another search meanwhile, nothing is written, whatever you answer;
 press `C-c C-c` again.
 
-Each line is checked against the text the search found. A line is
-rejected, and its file left alone, when:
+Each line is checked against the text the search found. A line whose
+text in the file differs is rejected; the file's other lines are
+written. A file is left alone, and all its lines are rejected, when:
 
-- its text in the file differs;
 - the buffer visiting the file is read-only, has unsaved changes or is
   not up to date with the file;
 - the file cannot be read or written;
