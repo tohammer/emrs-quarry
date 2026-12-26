@@ -135,6 +135,16 @@ error of its file, which is counted as `:skipped` like one that cannot be
 read, gives no lines, also not those before the long one, and the search
 goes on. A thread keeps its buffer until the search ends.
 
+The same buffer holds the context lines before the current one, or as
+many as `:after` when that is more, so a file of long lines can exceed
+it although each line fits (1,000 lines of 100 kB). `Worker::search`
+therefore reads a file whose search failed with an error of the searcher
+itself (not of the system) a second time without context, when the
+search has any, and sends it without context lines. Only a line that
+does not fit alone gets the file skipped. The searcher of the second
+read replaces the first one meanwhile, so a thread never has two
+buffers.
+
 Measured on 2026-12-26 in batch Emacs (release build, 8 threads), peak
 resident size of the Emacs process, of which about 70 MB are Emacs and
 the module:

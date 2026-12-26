@@ -514,6 +514,9 @@ Faces: `quarry-grep-match`, `quarry-grep-match-secondary`,
 - A file with a line of more than 64 MiB, such as a database dump on one
   line, is not searched, since Emacs would run out of memory. The status
   line counts it: `1 file skipped (could not be read)`.
+- A file whose lines are so long that the context lines asked for take
+  more than 64 MiB (1,000 lines of 100 kB) is shown without context
+  lines.
 - `~/.ripgreprc`, PCRE2 and compressed files are not supported.
 - The result buffer is not a `compilation-mode` buffer: commands such as
   `grep-edit-mode` do not work in it; use `e`.
