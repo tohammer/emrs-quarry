@@ -130,6 +130,15 @@ properties over its span:
 `x` changes only `quarry-grep-replace-off` and `display`, with
 `inhibit-read-only`, and updates the header counts.
 
+(Added on 2026-12-26: any search again switched all matches on, and the
+next `C-c C-c` wrote them.) A match that is off stays off when the
+search with the same directory, template and primary pattern runs again,
+whatever filters, files, context or limit it has, and when the history
+comes back to it. It is identified by path, line number, line text and
+place in the line. The status line and the question to replace say how
+many were not found again, since a changed line's match is on; another
+template or pattern starts with all matches on, and a message says so.
+
 A kept line without `:replacements` (an inexact line) has no
 `quarry-grep-replacement`. It is shown as without a template, and the
 status line counts these lines as "cannot be replaced (shortened or not

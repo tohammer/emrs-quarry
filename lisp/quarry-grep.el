@@ -396,6 +396,16 @@ See `quarry-grep--edit-sync'.")
   "Number of result lines the replacement cannot change.
 Those are the lines shown shortened or with bytes that are not UTF-8.")
 
+(defvar-local quarry-grep--replace-switched-off nil
+  "The matches switched off in the previews of this buffer, for searching again.
+An alist from what a preview is (`quarry-grep--preview') to a hash table
+whose keys are matches (`quarry-grep--match').  `quarry-grep--run' brings
+it up to date before it erases a preview.  A list or a table that is in
+use is never modified: a clone of the buffer shares it.")
+
+(defvar-local quarry-grep--replace-restored 0
+  "Number of matches this search switched off because they were before.")
+
 (defvar-local quarry-grep--replace-applied nil
   "Non-nil when the replacement shown was applied.  A new search resets it.
 The value is a plist of the counts: `:lines' and `:files' replaced,
@@ -560,6 +570,95 @@ the matches that are on."
         (remove-list-of-text-properties start end '(display))
         (cl-decf quarry-grep--replace-on)))))
 
+(defun quarry-grep--preview (search)
+  "Return what the switched-off matches of SEARCH belong to, or nil.
+That is nil without a template, else the directory, the template and the
+primary filter.  Other changes of a search (filters, files, context, the
+line limit) leave a match what it is."
+  (when-let* ((template (quarry-grep--search-replace search))
+              (primary (quarry-grep--primary search)))
+    (list (quarry-grep--search-dir search) template
+          (quarry-grep--filter-pattern primary)
+          (and (quarry-grep--filter-regexp primary) t))))
+
+(defun quarry-grep--match (path line text start end)
+  "Return what identifies a match of a preview when it is searched again.
+That is the PATH of its file, the number LINE and the TEXT of its line,
+and the character offsets START and END in it."
+  (list path line text start end))
+
+(defun quarry-grep--switched-off ()
+  "Return the table of the matches to switch off in the current preview, or nil."
+  (cdr (assoc (quarry-grep--preview quarry-grep--current)
+              quarry-grep--replace-switched-off)))
+
+(defun quarry-grep--missing-off ()
+  "Return how many matches switched off before the search did not find.
+That is 0 for a search that did not run to its end."
+  (let ((table (and (eq quarry-grep--state 'done)
+                    (not (plist-get quarry-grep--summary :truncated))
+                    (quarry-grep--switched-off))))
+    (if table
+        (- (hash-table-count table) quarry-grep--replace-restored)
+      0)))
+
+(defun quarry-grep--missing-off-text ()
+  "Return a note on `quarry-grep--missing-off', or nil when there are none."
+  (let ((missing (quarry-grep--missing-off)))
+    (and (> missing 0)
+         (concat (quarry-grep--matches-text missing)
+                 " switched off before not found again"))))
+
+(defun quarry-grep--remember-switched-off ()
+  "Bring `quarry-grep--replace-switched-off' up to date with the preview shown.
+The matches in the buffer count as they are switched now; those the
+preview does not show, because a filter hides them or the search did not
+get to them, stay as they were.  On a line whose replacement was written,
+the matches switched off are remembered where they are now."
+  (when-let* ((preview (quarry-grep--preview quarry-grep--current))
+              (known (or (quarry-grep--switched-off) t))
+              ((or (hash-table-p known)
+                   (< quarry-grep--replace-on quarry-grep--replace-total))))
+    (let ((table (if (hash-table-p known)
+                     (copy-hash-table known)
+                   (make-hash-table :test #'equal))))
+      (save-excursion
+        (save-restriction
+          (widen)
+          (let ((spans (quarry-grep--replacement-spans (point-min) (point-max))))
+            (while spans
+              (goto-char (car (car spans)))
+              (let* ((bol (pos-bol))
+                     (eol (pos-eol))
+                     (path (get-text-property bol 'quarry-grep-file))
+                     (line (get-text-property bol 'quarry-grep-line))
+                     (start (next-single-property-change bol 'quarry-grep-prefix nil eol))
+                     (text (buffer-substring-no-properties start eol))
+                     (here (cl-loop while (and spans (< (car (car spans)) eol))
+                                    collect (pop spans)))
+                     (on (quarry-grep--switched-on here))
+                     (written (and on (quarry-grep--written-p bol)))
+                     (new (and written (quarry-grep--new-text start eol on)))
+                     ;; How far the text before a match has moved it.
+                     (shift 0))
+                (pcase-dolist (`(,beg . ,end) here)
+                  (let ((from (- beg start))
+                        (to (- end start)))
+                    (remhash (quarry-grep--match path line text from to) table)
+                    (cond ((get-text-property beg 'quarry-grep-replace-off)
+                           (puthash (quarry-grep--match path line (or new text)
+                                                        (+ from shift) (+ to shift))
+                                    t table))
+                          (written
+                           (cl-incf shift (- (length (get-text-property
+                                                      beg 'quarry-grep-replacement))
+                                             (- end beg))))))))))))
+      (setq quarry-grep--replace-switched-off
+            (append (and (> (hash-table-count table) 0)
+                         (list (cons preview table)))
+                    (cl-remove preview quarry-grep--replace-switched-off
+                               :key #'car :test #'equal))))))
+
 (defun quarry-grep--insert-file (item)
   "Insert the file block of ITEM at point.
 ITEM is the plist of a file item of the service.  In the preview of a
@@ -572,6 +671,7 @@ replacement, the matches of a line with new texts get them."
          (gaps (or (> (quarry-grep--search-before quarry-grep--current) 0)
                    (> (quarry-grep--search-after quarry-grep--current) 0)))
          (replace (quarry-grep--search-replace quarry-grep--current))
+         (switched-off (quarry-grep--switched-off))
          (previous nil)
          (start (point)))
     (insert "File: " path (format " (%d)" hits))
@@ -629,8 +729,17 @@ replacement, the matches of a line with new texts get them."
                      (= (length replacements) (length spans)))
                 (cl-loop for span in spans
                          for new in replacements
-                         do (quarry-grep--put-replacement
-                             (+ text-start (car span)) (+ text-start (cadr span)) new))
+                         for beg = (+ text-start (car span))
+                         for end = (+ text-start (cadr span))
+                         do (quarry-grep--put-replacement beg end new)
+                         when (and switched-off
+                                   (gethash (quarry-grep--match
+                                             path (plist-get line :n) (plist-get line :text)
+                                             (car span) (cadr span))
+                                            switched-off))
+                         do
+                         (quarry-grep--switch-replacement beg end nil)
+                         (cl-incf quarry-grep--replace-restored))
               ;; Without its new text: shortened or not UTF-8.
               (cl-incf quarry-grep--replace-inexact))))))
     (put-text-property start (point) 'quarry-grep-file path)
@@ -651,6 +760,14 @@ replacement, the matches of a line with new texts get them."
                    (> quarry-grep--replace-inexact 0))
               (format ", %s cannot be replaced (shortened or not UTF-8)"
                       (quarry-grep--plural quarry-grep--replace-inexact "line"))
+            "")
+          (if (and (memq quarry-grep--state '(done cancelled))
+                   (> quarry-grep--replace-restored 0))
+              (format ", %s switched off as before"
+                      (quarry-grep--matches-text quarry-grep--replace-restored))
+            "")
+          (if-let* ((missing (quarry-grep--missing-off-text)))
+              (concat ", " missing)
             "")
           (if quarry-grep--edited
               "\nThe results were edited; g searches again"
@@ -927,7 +1044,17 @@ stop the search from starting any more."
   ;; First, so that a missing module leaves the buffer as it is.
   (let ((instance (quarry-grep--ensure-instance))
         (buffer (current-buffer))
-        (serial (cl-incf quarry-grep--serial-counter)))
+        (serial (cl-incf quarry-grep--serial-counter))
+        (off (- quarry-grep--replace-total quarry-grep--replace-on))
+        (new-preview (quarry-grep--preview search)))
+    (when quarry-grep--current
+      (quarry-grep--remember-switched-off)
+      ;; Nothing to tell when this very preview is searched again, or one
+      ;; whose switched-off matches are known.
+      (when (or (null new-preview)
+                (equal new-preview (quarry-grep--preview quarry-grep--current))
+                (assoc new-preview quarry-grep--replace-switched-off))
+        (setq off 0)))
     (quarry-grep--abandon)
     (pcase history
       ('back
@@ -958,6 +1085,7 @@ stop the search from starting any more."
           quarry-grep--replace-total 0
           quarry-grep--replace-on 0
           quarry-grep--replace-inexact 0
+          quarry-grep--replace-restored 0
           quarry-grep--replace-applied nil)
     (unless quarry-grep--status-marker
       (setq quarry-grep--status-marker (make-marker)))
@@ -981,7 +1109,10 @@ stop the search from starting any more."
       ;; The instance stopped between the check and the call.
       (emrs-error
        (quarry-grep--finish 'failed (list :kind (nth 1 err) :message (nth 2 err))
-                            instance)))))
+                            instance)))
+    (when (> off 0)
+      (message "All matches are on; the %s switched off belong to the preview before"
+               (quarry-grep--matches-text off)))))
 
 (defun quarry-grep--current ()
   "Return the search of the current buffer or signal a `user-error'.
@@ -1958,7 +2089,9 @@ While the results preview a replacement (see `quarry-grep-replace'),
 on a result line switch the match at point off or on, or all matches
 of the line when point is not on a match; on a file heading switch all
 matches of the file off when any is on, else on.  Then move to the next
-line with a match to replace.  A match that is off is not replaced."
+line with a match to replace.  A match that is off is not replaced, and
+stays off when the preview is searched again; another replacement or
+primary filter starts with all matches on."
   (interactive nil quarry-grep-mode)
   (quarry-grep--current)
   (if (and (quarry-grep--replace-p) (not (quarry-grep--filter-at-point-p)))
@@ -2330,7 +2463,7 @@ Does not signal."
                  ((> total (quarry-grep--count-bound))
                   (format "More than %d lines match; narrow the search (docs/user/grep.md, \"Large replacements\")"
                           (quarry-grep--count-bound)))
-                 ;; The search again would switch them all on.
+                 ;; Nothing that is shown is wanted.
                  ((zerop quarry-grep--replace-on)
                   "No match is switched on"))))
         ((zerop quarry-grep--replace-on)
@@ -2342,6 +2475,24 @@ That is during a complete preview with matches switched on that was
 not applied yet, or one that stopped at its line limit and counted all
 lines, so that the command can offer a larger limit.  Does not signal."
   (not (quarry-grep--apply-refusal)))
+
+(defun quarry-grep--switched-on (spans)
+  "Return those of SPANS, matches with a new text, that are switched on."
+  (cl-remove-if (lambda (span)
+                  (get-text-property (car span) 'quarry-grep-replace-off))
+                spans))
+
+(defun quarry-grep--new-text (start eol on)
+  "Return the text from START to EOL with the matches ON replaced.
+ON is a list of (BEG . END) in buffer order."
+  (let ((pos start)
+        (parts nil))
+    (pcase-dolist (`(,beg . ,end) on)
+      (push (buffer-substring-no-properties pos beg) parts)
+      (push (get-text-property beg 'quarry-grep-replacement) parts)
+      (setq pos end))
+    (push (buffer-substring-no-properties pos eol) parts)
+    (apply #'concat (nreverse parts))))
 
 (defun quarry-grep--replace-work ()
   "Return the lines that the switched-on matches change, by file.
@@ -2362,22 +2513,13 @@ number, its text and its text with each switched-on match replaced."
                                  (next-single-property-change
                                   bol 'quarry-grep-prefix nil eol)))
                      (on (and start
-                              (cl-remove-if
-                               (lambda (span)
-                                 (get-text-property (car span) 'quarry-grep-replace-off))
+                              (quarry-grep--switched-on
                                (quarry-grep--replacement-spans start eol)))))
                 (when on
-                  (let ((pos start)
-                        (parts nil))
-                    (pcase-dolist (`(,beg . ,end) on)
-                      (push (buffer-substring-no-properties pos beg) parts)
-                      (push (get-text-property beg 'quarry-grep-replacement) parts)
-                      (setq pos end))
-                    (push (buffer-substring-no-properties pos eol) parts)
-                    (push (list bol (get-text-property bol 'quarry-grep-line)
-                                (buffer-substring-no-properties start eol)
-                                (apply #'concat (nreverse parts)))
-                          lines))))
+                  (push (list bol (get-text-property bol 'quarry-grep-line)
+                              (buffer-substring-no-properties start eol)
+                              (quarry-grep--new-text start eol on))
+                        lines)))
               (forward-line 1)))
           (when lines
             (push (cons (get-text-property (car block) 'quarry-grep-file)
@@ -2386,10 +2528,10 @@ number, its text and its text with each switched-on match replaced."
     (nreverse work)))
 
 (defun quarry-grep--unseen-text (work)
-  "Return a note on the files of WORK whose changes are not in view.
-That is \" (N files folded, M outside the narrowing)\" with the parts
-that apply, or \"\".  A file counts as outside the narrowing when one of
-its changed lines is."
+  "Return a note on what the user may have missed before writing WORK.
+That is \" (N files folded, M outside the narrowing, L matches switched
+off before not found again)\" with the parts that apply, or \"\".  A file
+counts as outside the narrowing when one of its changed lines is."
   (let ((folded 0)
         (outside 0))
     (pcase-dolist (`(,_path . ,lines) work)
@@ -2405,7 +2547,8 @@ its changed lines is."
                                       (concat (quarry-grep--plural folded "file") " folded"))
                                  (and (> outside 0)
                                       (concat (quarry-grep--plural outside "file")
-                                              " outside the narrowing"))))))
+                                              " outside the narrowing"))
+                                 (quarry-grep--missing-off-text)))))
       (if parts (format " (%s)" (string-join parts ", ")) ""))))
 
 (defun quarry-grep--replace-text (start old new)
@@ -2778,6 +2921,12 @@ written; it waits while FILE is written."
                                    'quarry-grep-replace-rejected
                                  'quarry-grep-replace-applied))
     (overlay-put overlay 'help-echo (or reason "replaced"))))
+
+(defun quarry-grep--written-p (bol)
+  "Return non-nil when the replacement on the result line at BOL was written."
+  (cl-some (lambda (overlay)
+             (eq (overlay-get overlay 'quarry-grep-replace-result) 'applied))
+           (overlays-at bol)))
 
 (defun quarry-grep--applied-text (counts)
   "Return what COUNTS, a value of `quarry-grep--replace-applied', say."

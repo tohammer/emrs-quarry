@@ -565,6 +565,25 @@ is on a heading. On a match it switches that one, otherwise all of them
 `display` change, with `inhibit-read-only`, and the counters. Then point
 moves to the next visible line with a match.
 
+**Searching again.** `quarry-grep--run` calls
+`quarry-grep--remember-switched-off` before it erases a preview. It
+keeps the switched-off matches in the buffer-local alist
+`quarry-grep--replace-switched-off`, from what the preview is
+(`quarry-grep--preview`: directory, template, primary pattern and
+whether it is a regexp) to a hash table of matches
+(`quarry-grep--match`: path, line number, line text, start and end in
+the line). Matches in the buffer are entered or removed as they are
+switched; those not in the buffer stay, so a filter can hide one and the
+history can go back to another preview. On a line that was written, a
+match that was off is entered with the new text and its new place. The
+lists and tables are replaced, never modified, since a clone shares
+them. `quarry-grep--insert-file` switches the matches in the table off
+and counts them (`quarry-grep--replace-restored`); the rest of the table
+is what a complete search did not find (`quarry-grep--missing-off`),
+which the status line and the question to replace name. A change to a
+preview with no table of its own is told in the echo area when matches
+were off.
+
 **Old module.** `quarry-grep--on-batch` checks the first items of a
 search that has a template (`quarry-grep--replace-unknown-p`): a kept
 line without `:inexact` that has no `:replacements` key (checked with

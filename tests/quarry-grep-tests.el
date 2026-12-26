@@ -3801,6 +3801,133 @@ DISPLAY is the text of the `display' property, or nil."
           (should (equal (quarry-test-grep--bytes dir "a.txt")
                          (concat "a" new new "\n"))))))))
 
+(defun quarry-test-grep--off-matches ()
+  "Return the switched-off matches of the preview as a list (PATH LINE OLD)."
+  (with-current-buffer (quarry-test-grep--buffer)
+    (cl-loop for (start . end) in (quarry-grep--replacement-spans (point-min) (point-max))
+             when (get-text-property start 'quarry-grep-replace-off)
+             collect (list (get-text-property start 'quarry-grep-file)
+                           (get-text-property start 'quarry-grep-line)
+                           (buffer-substring-no-properties start end)))))
+
+(defun quarry-test-grep--switch (path line text)
+  "Press x on the first match TEXT of the result line LINE of PATH."
+  (pop-to-buffer-same-window (quarry-test-grep--buffer))
+  (goto-char (quarry-test-grep--line-pos path line))
+  (search-forward text (pos-eol))
+  (goto-char (match-beginning 0))
+  (quarry-test-grep--keys "x"))
+
+(ert-deftest quarry-test-grep-replace-off-survives-search ()
+  "A match that was switched off stays off when the preview is searched again."
+  (quarry-test-grep--with-replace (dir quarry-test-grep--apply-files "foo_([0-9])" "bar_$1")
+    (let ((off '(("a.txt" 1 "foo_2") ("b.txt" 1 "foo_5") ("d/e.txt" 1 "foo_9"))))
+      (quarry-test-grep--switch "a.txt" 1 "foo_2")
+      (quarry-test-grep--switch "b.txt" 1 "foo_5")
+      (quarry-test-grep--switch "d/e.txt" 1 "foo_9")
+      (should (equal (quarry-test-grep--off-matches) off))
+      (should-not (string-search "switched off" (quarry-test-grep--status)))
+      ;; g, a switch of the search, and context lines.
+      (dolist (keys '("g" "c" "2 C"))
+        (quarry-test-grep--keys keys)
+        (should (equal (cons keys (quarry-test-grep--off-matches)) (cons keys off)))
+        (should (equal (quarry-test-grep--replace-counts) "6 of 9"))
+        (should (string-match-p ", 3 matches switched off as before\\'"
+                                (quarry-test-grep--status))))
+      ;; One on again stays on.
+      (quarry-test-grep--switch "d/e.txt" 1 "foo_9")
+      (quarry-test-grep--keys "g")
+      (should (equal (quarry-test-grep--off-matches) (take 2 off)))
+      ;; Leaving the preview and coming back through the history.
+      (quarry-test-grep--keys "C-c C-k")
+      (quarry-test-grep--keys "C-c <")
+      (should (quarry-grep--replace-p))
+      (should (equal (quarry-test-grep--off-matches) (take 2 off)))
+      ;; A filter hides one; without the filter it is off again.
+      (quarry-test-grep--keys "- p b.txt RET")
+      (should (equal (quarry-test-grep--off-matches) (take 1 off)))
+      (should (string-match-p
+               ", 1 match switched off as before, 1 match switched off before not found again\\'"
+               (quarry-test-grep--status)))
+      (should (equal (quarry-test-grep--apply nil)
+                     '("Replace 7 matches on 5 lines in 3 files (1 match switched off before not found again)? ")))
+      (quarry-test-grep--keys "C-c <")
+      (should (equal (quarry-test-grep--off-matches) (take 2 off)))
+      ;; What is off is not written.
+      (quarry-test-grep--apply t)
+      (should (equal (quarry-test-grep--bytes dir "a.txt")
+                     "bar_1 and foo_2\nnothing\nbar_3 bar_4\n"))
+      (should (equal (quarry-test-grep--bytes dir "b.txt") "x foo_5\n"))
+      ;; Nor after that: the line of a.txt has a new text.
+      (quarry-test-grep--keys "g")
+      (should (equal (quarry-test-grep--off-matches) (take 2 off)))
+      (should-not (string-search "not found again" (quarry-test-grep--status)))
+      (quarry-test-grep--refused "No match is switched on" (quarry-grep-replace-apply)))))
+
+(ert-deftest quarry-test-grep-replace-off-not-found ()
+  "A switched-off match whose line changed or moved is counted as not found."
+  (quarry-test-grep--with-replace (dir '(("a.txt" . "foo_1\nfoo_2\nfoo_3\n")
+                                         ("b.txt" . "foo_4\nfoo_5\n"))
+                                       "foo_([0-9])" "bar_$1")
+    (quarry-test-grep--switch "a.txt" 2 "foo_2")
+    (quarry-test-grep--switch "b.txt" 1 "foo_4")
+    (quarry-test-grep--switch "b.txt" 2 "foo_5")
+    (quarry-test-grep--write-bytes dir "a.txt" "foo_1\nfoo_2 x\nfoo_3\n")
+    (quarry-test-grep--write-bytes dir "b.txt" "new\nfoo_4\nfoo_5\n")
+    (set-file-times (expand-file-name "a.txt" dir) 1000)
+    ;; "Search again first?"
+    (should (equal (length (quarry-test-grep--apply t)) 1))
+    (quarry-test-grep--wait)
+    (should (equal (quarry-test-grep--replace-counts) "5 of 5"))
+    (should (string-match-p ", 3 matches switched off before not found again\\'"
+                            (quarry-test-grep--status)))
+    (should (equal (quarry-test-grep--apply nil)
+                   '("Replace 5 matches on 5 lines in 2 files (3 matches switched off before not found again)? ")))))
+
+(ert-deftest quarry-test-grep-replace-off-larger-limit ()
+  "The search with a larger limit keeps the matches that were switched off."
+  (quarry-test-grep--with-tree (dir '(("a.txt" . "foo_1\nfoo_2\nfoo_3\n")))
+    (let ((quarry-grep-max-lines 2)
+          (quarry-grep-replace-max-lines 100))
+      (quarry-test-grep--search dir "foo_([0-9])")
+      (quarry-grep-replace "bar_$1")
+      (quarry-test-grep--wait)
+      (quarry-test-grep--switch "a.txt" 2 "foo_2")
+      (quarry-test-grep--apply t)
+      (quarry-test-grep--wait)
+      (should (equal (quarry-test-grep--replace-counts) "2 of 3"))
+      (should (equal (quarry-test-grep--off-matches) '(("a.txt" 2 "foo_2")))))))
+
+(ert-deftest quarry-test-grep-replace-off-belongs-to-preview ()
+  "Another template or pattern starts with all matches on, and says so."
+  (quarry-test-grep--with-replace (dir quarry-test-grep--apply-files "foo_([0-9])" "bar_$1")
+    (quarry-test-grep--switch "a.txt" 1 "foo_2")
+    (quarry-test-grep--switch "b.txt" 1 "foo_5")
+    (should (equal (quarry-test-grep--messages (lambda () (quarry-grep-replace "new_$1")))
+                   '("All matches are on; the 2 matches switched off belong to the preview before")))
+    (quarry-test-grep--wait)
+    (should (equal (quarry-test-grep--replace-counts) "9 of 9"))
+    (should-not (string-search "switched off" (quarry-test-grep--status)))
+    ;; Each preview has its own.
+    (quarry-test-grep--switch "c.txt" 2 "foo_6")
+    (should (equal (quarry-test-grep--messages (lambda () (quarry-test-grep--keys "C-c <")))
+                   nil))
+    (should (equal (quarry-test-grep--off-matches) '(("a.txt" 1 "foo_2") ("b.txt" 1 "foo_5"))))
+    (quarry-test-grep--keys "C-c >")
+    (should (equal (quarry-test-grep--off-matches) '(("c.txt" 2 "foo_6"))))
+    ;; A clone has its own from then on.
+    (let ((clone (clone-buffer "*quarry-grep-test-clone*")))
+      (unwind-protect
+          (progn
+            (let ((quarry-grep-buffer-name (buffer-name clone)))
+              (quarry-test-grep--switch "c.txt" 2 "foo_6")
+              (quarry-test-grep--switch "c.txt" 3 "foo_7")
+              (quarry-test-grep--keys "g")
+              (should (equal (quarry-test-grep--off-matches) '(("c.txt" 3 "foo_7")))))
+            (quarry-test-grep--keys "g")
+            (should (equal (quarry-test-grep--off-matches) '(("c.txt" 2 "foo_6")))))
+        (kill-buffer clone)))))
+
 (ert-deftest quarry-test-grep-replace-search-changes ()
   "A change keeps the template; C-c < and C-c C-k go back to the search."
   (quarry-test-grep--with-preview (dir)
@@ -4095,7 +4222,9 @@ and have the face of its result."
       (should-not (string-search "Replaced" (quarry-test-grep--status)))
       (should (equal (quarry-test-grep--results)
                      '(("a.txt" 1 "new_1x and foo_2") ("b.txt" 1 "x foo_5"))))
-      (should (quarry-grep--applicable-p)))))
+      ;; What was switched off stays off, also on the line that was written.
+      (should (equal (quarry-test-grep--replace-counts) "0 of 2"))
+      (should-not (quarry-grep--applicable-p)))))
 
 (ert-deftest quarry-test-grep-replace-apply-after-narrowing ()
   "Files and lines that a change after R leaves out are not written."
@@ -4148,6 +4277,10 @@ and have the face of its result."
       (quarry-test-grep--keys "x"))
     (should-not (quarry-grep--applicable-p))
     (quarry-test-grep--refused "No match is switched on" (quarry-grep-replace-apply))
+    ;; On again, since a match that is off stays off.
+    (dolist (path '("a.txt" "b.txt" "c.txt" "d/e.txt"))
+      (goto-char (quarry-test-grep--heading-pos path))
+      (quarry-test-grep--keys "x"))
     ;; Running, cancelled and failed.
     (quarry-test-grep--with-fake-stream
       (quarry-grep-rerun)

@@ -341,6 +341,14 @@ The template syntax is that of `rg -r`:
   the line; on a file heading, all matches of the file (off when any is
   on). Point then moves to the next line with a match.
 - Filter commands keep the template and update the preview.
+- A match you switched off stays off when the preview is searched again:
+  by `g`, a filter, the history, a larger limit, or after `C-c C-c`. It
+  is recognized by its file, line number, line text and place in the
+  line. When the line changed or moved in the file, its match is on
+  again; the status line and the confirmation then say `N matches
+  switched off before not found again` (also when a filter hides them).
+- Another template, directory or primary filter pattern starts with all
+  matches on; the echo area says so when some were off.
 - The preview is an entry in the history: `C-c <` goes back to the
   search without the template.
 - `C-c C-k` leaves the preview. `e` is refused in a preview.
