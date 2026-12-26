@@ -573,23 +573,113 @@ In a query `$', `^', `!' and \=' are syntax: `cost$' finds `xcost'."
       ;; Other prompts keep the user's styles.
       (should (equal completion-styles '(quarry-test-greedy))))))
 
+(defvar icomplete-overlay)
+
+(defun quarry-test--fido-shows (dir keys)
+  "Run `quarry-find-file' in DIR typing KEYS with fido-mode.
+Return (FILE STYLES SHOWN ERRORS): the visited file, the styles of the
+prompt, an alist from each input to the text icomplete showed for it, a
+later one for the same input first, and the errors logged for hooks."
+  (let ((styles nil) (shown nil) (file nil)
+        (fido fido-mode)
+        (minibuffer-setup-hook minibuffer-setup-hook)
+        (start (with-current-buffer (messages-buffer) (point-max-marker))))
+    (unwind-protect
+        (progn
+          (fido-mode 1)
+          ;; fido skips its setup while a keyboard macro runs.
+          (cl-letf (((symbol-function 'icomplete-simple-completing-p) (lambda () t)))
+            (add-hook 'minibuffer-setup-hook
+                      (lambda ()
+                        (setq styles completion-styles)
+                        (add-hook 'post-command-hook
+                                  (lambda ()
+                                    (push (cons (minibuffer-contents-no-properties)
+                                                (substring-no-properties
+                                                 (or (overlay-get icomplete-overlay
+                                                                  'after-string)
+                                                     "")))
+                                          shown))
+                                  95 t))
+                      95)
+            (setq file (quarry-test--find-file-with-keys dir keys))))
+      (fido-mode (if fido 1 -1)))
+    (list file styles shown
+          (with-current-buffer (messages-buffer)
+            (save-excursion
+              (goto-char start)
+              (let ((errors nil))
+                (while (re-search-forward "^Error in .*-hook.*" nil t)
+                  (push (match-string 0) errors))
+                errors))))))
+
 (ert-deftest quarry-test-ui-fido-keeps-quarry-style ()
   "fido-mode's setup does not replace the quarry style."
   (quarry-test--with-index dir
-    (let ((seen nil)
-          (fido fido-mode)
-          (minibuffer-setup-hook minibuffer-setup-hook))
+    (pcase-let ((`(,_ ,styles ,_ ,errors)
+                 (quarry-test--fido-shows dir "src/main.rs RET")))
+      (should (equal styles '(quarry)))
+      (should-not errors))))
+
+(ert-deftest quarry-test-ui-fido-single-match ()
+  "fido shows the only match, and goes on showing matches after it.
+For it, icomplete completes the input against the list of matches."
+  (quarry-test--with-index dir
+    (pcase-let ((`(,file ,_ ,shown ,errors)
+                 (quarry-test--fido-shows dir "main DEL DEL DEL DEL rs$ DEL DEL DEL main RET")))
+      (should-not errors)
+      (should (equal (cdr (assoc "main" shown)) "[src/main.rs] [Matched]"))
+      (should (string-match-p "src/lib\\.rs.*src/main\\.rs" (cdr (assoc "rs$" shown))))
+      (should (equal file (concat dir "src/main.rs"))))))
+
+(ert-deftest quarry-test-style-other-tables ()
+  "The style completes with tables that are no functions, or not quarry's."
+  (let* ((completion-styles '(quarry))
+         (words '("bar" "foobar" "foobaz"))
+         (symbols (obarray-make))
+         (hash (make-hash-table :test #'equal)))
+    (dolist (word words)
+      (intern word symbols)
+      (puthash word t hash))
+    (dolist (table (list words (mapcar #'list words) symbols hash
+                         (completion-table-dynamic (lambda (_) words))))
+      (should (equal (completion-try-completion "f" table nil 1) '("fooba" . 5)))
+      (should (equal (completion-try-completion "b" table nil 1) '("bar" . 3)))
+      (should (eq (completion-try-completion "bar" table nil 3) t))
+      (should-not (completion-try-completion "x" table nil 1))
+      (let ((all (completion-all-completions "f" table nil 1)))
+        (should (= (cdr (last all)) 0))
+        (setcdr (last all) nil)
+        (should (equal (sort all #'string<) '("foobar" "foobaz"))))
+      (should-not (completion-all-completions "x" table nil 1)))
+    ;; The table itself is left alone.
+    (should (equal words '("bar" "foobar" "foobaz")))
+    ;; A table with boundaries returns the last part only.
+    (let* ((dir (quarry-test--make-tree '("sub/one.txt" "sub/other.txt")))
+           (input (concat dir "sub/o")))
       (unwind-protect
-          (progn
-            (fido-mode 1)
-            ;; fido skips its setup while a keyboard macro runs.
-            (cl-letf (((symbol-function 'icomplete-simple-completing-p) (lambda () t)))
-              (add-hook 'minibuffer-setup-hook
-                        (lambda () (push completion-styles seen))
-                        95)
-              (quarry-test--find-file-with-keys dir "src/main.rs RET")))
-        (fido-mode (if fido 1 -1)))
-      (should (equal (car seen) '(quarry))))))
+          (let ((all (completion-all-completions
+                      input #'completion-file-name-table nil (length input))))
+            (should (= (cdr (last all)) (length (concat dir "sub/"))))
+            (setcdr (last all) nil)
+            (should (equal (sort all #'string<) '("one.txt" "other.txt"))))
+        (delete-directory dir t)))))
+
+(ert-deftest quarry-test-style-completes-its-own-matches ()
+  "A list of matches for the input gives what the table gives."
+  (quarry-test--with-index dir
+    (let ((completion-styles '(quarry))
+          (completion-category-overrides '((multi-category (styles quarry))))
+          (table (quarry--table dir)))
+      (dolist (input '("main" "rs$" "src/main.rs"))
+        (let ((matches (completion-all-completions input table nil (length input))))
+          (setcdr (last matches) nil)
+          (should (equal (completion-try-completion input matches nil (length input))
+                         (completion-try-completion input table nil (length input))))
+          (should (equal (completion-all-completions input matches nil (length input))
+                         (append matches 0)))
+          ;; They are matches for that input only.
+          (should-not (completion-try-completion "zzz" matches nil 3)))))))
 
 (defun quarry-test--nested-prompt-overrides (dir)
   "Return the category overrides in our prompt and in one opened from it.

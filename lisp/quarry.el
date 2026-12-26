@@ -418,21 +418,47 @@ candidates from then on."
                      ;; Exactly one match: complete to it.
                      (t (car paths)))))))))))
 
+(defun quarry--own-matches (string table pred)
+  "Return the elements of TABLE when they are the style's matches for STRING.
+TABLE is a completion table; return nil unless it is a list that
+`quarry-completion-all' made for STRING.  Leave out what PRED rejects.
+icomplete passes such a list back to the style to complete STRING
+against.  A list compares by prefix, but a query need not be one."
+  (and (consp table)
+       (seq-every-p (lambda (cand)
+                      (and (stringp cand) (not (equal cand ""))
+                           (equal (get-text-property 0 'quarry--input cand) string)))
+                    table)
+       (if pred (seq-filter pred table) table)))
+
 (defun quarry-completion-try (string table pred point)
   "Try-completion function of the `quarry' style.
-Pass STRING to TABLE with PRED.  A string TABLE completes STRING to is
-returned with point at its end; otherwise STRING and POINT are kept."
-  (let ((result (funcall table string pred nil)))
+Pass STRING to TABLE, any completion table, with PRED.  A string TABLE
+completes STRING to is returned with point at its end; otherwise STRING
+and POINT are kept."
+  (let* ((matches (quarry--own-matches string table pred))
+         (result (cond ((null matches) (try-completion string table pred))
+                       ((cdr matches) string)
+                       ((equal (car matches) string) t)
+                       (t (substring-no-properties (car matches))))))
     (cond ((not (stringp result)) result)
           ((equal result string) (cons string point))
           (t (cons result (length result))))))
 
 (defun quarry-completion-all (string table pred _point)
   "All-completions function of the `quarry' style.
-Return the candidates of TABLE for STRING and PRED as they are, with
-base size 0."
-  (let ((all (funcall table string pred t)))
-    (and all (nconc all 0))))
+Return the candidates of TABLE, any completion table, for STRING and
+PRED in their order.  The base size is 0 for quarry's tables, else
+where TABLE says that the completed part of STRING starts.  The
+candidates are copies that name STRING (see `quarry--own-matches')."
+  (let ((all (mapcar (lambda (cand)
+                       (let ((copy (copy-sequence cand)))
+                         (unless (equal copy "")
+                           (put-text-property 0 1 'quarry--input string copy))
+                         copy))
+                     (or (quarry--own-matches string table pred)
+                         (all-completions string table pred)))))
+    (and all (nconc all (car (completion-boundaries string table pred ""))))))
 
 (add-to-list 'completion-styles-alist
              '(quarry quarry-completion-try quarry-completion-all
