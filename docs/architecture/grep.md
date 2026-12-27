@@ -754,9 +754,15 @@ the same helper.
 
   Save hooks can still change the text after the checks, and the bound
   coding system would write a character that it cannot encode as a space
-  or `?`. So a buffer-local `write-file-functions` entry at depth 100,
-  added for the call, checks the text again as the last function before
-  the writing and signals an error. Whether the file was written is
+  or `?`. They can also kill the buffer or leave another one current, and
+  `save-buffer` then goes on in that one: it would write it, or set its
+  coding system. So for the call, `quarry-grep--guard-hook` puts one
+  function in the place of those of `write-contents-functions`,
+  `local-write-file-hooks` and `write-file-functions`. It gives the hook
+  its functions back, so that one can remove itself, runs them, makes the
+  saved buffer current again (`quarry-grep--staying`; an error when it
+  was killed), and, when none of them wrote the file, checks the text
+  again and signals an error. Whether the file was written is
   decided from its bytes, not from `buffer-modified-p`, which a hook can
   set again: `quarry-grep--saved-p` wants a text that the coding system
   can encode and a file that holds it. A buffer-local `after-save-hook`
@@ -765,19 +771,24 @@ the same helper.
   function of `write-contents-functions` or `write-file-functions`
   signalled after it wrote the file, it is asked after the save; the
   buffer is then marked unmodified with the file's modification time.
+  Everything after the save happens only in the saved buffer, while it is
+  live. For a killed buffer the file is compared with the old text with
+  the lines replaced, made in a temporary buffer.
 
   When the changes or `save-buffer` signal an error or `quit`, or
   returned without the file holding the buffer, the file decides:
-  - It has its old bytes: `quarry-grep--roll-back` cancels the change
-    group, which undoes the changes, also those of the hooks, resets the
-    text when a hook changed it without undo, and marks the buffer
-    unmodified. The visited modification time is set again, since a save
+  - It has its old bytes: `quarry-grep--roll-back` replaces the lines
+    back, resets the text if it still differs, as after changes of the
+    hooks, and restores the undo list and the unmodified flag. It does
+    not cancel the change group: the undo list can miss what a hook
+    changed, and undoing goes on in another buffer when a change hook
+    leaves one current. The visited modification time is set again, since a save
     that failed on a full disk has noted another.
   - Otherwise it was written in part, or with other text by a hook,
     `write-region-annotate-functions` or another program; the
     modification time does not tell which. It is left alone, since its
     content may exist nowhere else, the buffer keeps the changes and is
-    modified, and a warning says so.
+    modified, and a warning says so (also that a hook killed the buffer).
 
   Then the signal goes on: an error rejects the file's lines with its
   message, `quit` stops the apply (below). Once the file was written the
