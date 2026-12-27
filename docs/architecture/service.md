@@ -11,6 +11,7 @@ The Rust side: threads, messages, rescans, queries and watching. Part of
 | walk task (`ctx.spawn`) | `walk::walk_dirs`, which uses the `ignore` crate's parallel walker with one thread per core | `WalkBatch`, `WalkDone` self-messages |
 | `:files` stream task (`ctx.spawn`) | Sends a snapshot of the index to the stream (capacity 4096), stops when the stream's token is cancelled | stream |
 | `notify` backend thread, debouncer thread (100 ms window) | Collect and debounce file-system events | channel to `quarry-watch` |
+| `quarry-root` | Looks at the root's path (one `stat`) when a request asks for it | channels |
 | `quarry-watch` | Translates debounced events into changes, walking new directories itself | `FsChanges`, `FsRescan`, `RootLost`, `WatchFailed` self-messages |
 | scoring threads (`std::thread::scope`) | Score chunks of the index when more than 10,000 paths are to be scored | joined before the query returns |
 
@@ -145,7 +146,14 @@ also compares the directory at the path with the watched one, at the cost
 of one `stat`. When they differ the service starts over: a new `notify`
 backend watches the new root, the index is emptied, a running walk is
 abandoned, and a new walk answers the waiting replies. While there is no
-directory at the path, nothing is watched and `:watching` is nil. The
+directory at the path, nothing is watched and `:watching` is nil. The `stat` is
+made by a thread of its own, one at a time, because it hangs when the
+file system does not answer (a network one whose server is gone). A
+request waits for it for 200 ms at most, and not at all after one was
+slower than that, until one was fast again; a late answer is used by the
+next request. Only "no such directory" or another identity counts: other
+errors, such as those of a lost server or of a directory above that
+cannot be searched, leave the index as it is. The
 backends are numbered, and events and changes that come from an earlier
 one are dropped (ADR 0028).
 

@@ -37,6 +37,9 @@
 //! is one; until then [`Watcher::is_watching`] is false. What is still under way for the old root (events in the old
 //! backend, translations in the watcher thread) carries the number of its backend and is dropped.
 //!
+//! That look at the path is made on a thread of its own ([`Looks`]), since it can hang on a network file system. A
+//! look that is late or fails for another reason than "not there" changes nothing.
+//!
 //! **Threads.** `notify` runs its backend thread and the debouncer's thread. The backend is created first, so
 //! that a failure to create it (inotify instance limit, too many open files) leaves no debouncer thread behind.
 //! The debouncer hands each batch of debounced events to a channel; the watcher's own thread (`quarry-watch`)
@@ -99,6 +102,9 @@ const DEBOUNCE: Duration = Duration::from_millis(100);
 
 /// How long after a change the symbolic links are looked at, together for all changes in between.
 const LINK_DELAY: Duration = Duration::from_millis(100);
+
+/// How long a request waits for the look at the root's path (see [`Looks`]).
+const LOOK_WAIT: Duration = Duration::from_millis(200);
 
 /// How often and how far apart [`Watcher::renew`] tries to create a new backend.
 const RENEW_TRIES: u32 = 20;
@@ -275,9 +281,24 @@ fn fatal_errors(errors: &[notify::Error]) -> Option<String> {
 /// Identifies a directory on disk whatever its path is: device and inode number.
 type DirId = (u64, u64);
 
-/// The identity of the directory at `path` (a symbolic link is followed); `None` if there is no directory.
-fn dir_id(path: &Path) -> Option<DirId> {
-    let meta = std::fs::metadata(path).ok().filter(|m| m.is_dir())?;
+/// What a path leads to (a symbolic link is followed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Found {
+    Dir(DirId),
+    /// Nothing, or no directory.
+    NoDir,
+    /// An error that says neither, such as a file server that is gone or a directory above that cannot be searched.
+    Unknown,
+}
+
+fn look_at(path: &Path) -> Found {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => meta,
+        Ok(_) => return Found::NoDir,
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => return Found::NoDir,
+        Err(_) => return Found::Unknown,
+    };
     #[cfg(unix)]
     let id = {
         use std::os::unix::fs::MetadataExt;
@@ -291,7 +312,86 @@ fn dir_id(path: &Path) -> Option<DirId> {
         let created = meta.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
         created.map_or((0, 0), |d| (d.as_secs(), u64::from(d.subsec_nanos())))
     };
-    Some(id)
+    Found::Dir(id)
+}
+
+/// The identity of the directory at `path`; `None` if there is none, or none that can be looked at.
+fn dir_id(path: &Path) -> Option<DirId> {
+    match look_at(path) {
+        Found::Dir(id) => Some(id),
+        Found::NoDir | Found::Unknown => None,
+    }
+}
+
+/// The answer to a look at the root's path.
+struct Look {
+    /// The number of the backend when it was asked for.
+    backend: u64,
+    found: Found,
+    took: Duration,
+}
+
+/// Looks at the root's path on a thread of its own, because a look at a file system that does not answer (a network
+/// one whose server is gone) hangs, and the service must go on answering from its index. There is one look at a
+/// time; one that takes longer than [`LOOK_WAIT`] is used by the first request after its end, and requests do not
+/// wait for looks until one was fast again.
+struct Looks {
+    /// Asks for a look; the thread ends when this is dropped, after the look it is at.
+    ask: Sender<u64>,
+    answers: Receiver<Look>,
+    under_way: bool,
+    slow: bool,
+}
+
+impl Looks {
+    fn start(root: PathBuf) -> std::io::Result<Looks> {
+        let (ask, asked) = channel();
+        let (answer, answers) = channel();
+        std::thread::Builder::new().name("quarry-root".to_string()).spawn(move || {
+            for backend in asked {
+                let begin = Instant::now();
+                #[cfg(test)]
+                hook::root_look(&root);
+                let found = look_at(&root);
+                if answer.send(Look { backend, found, took: begin.elapsed() }).is_err() {
+                    break;
+                }
+            }
+        })?;
+        Ok(Looks { ask, answers, under_way: false, slow: false })
+    }
+
+    /// Whether what is at the root's path `differs` from what the backend with this number watches; false while
+    /// that is not known.
+    fn any(&mut self, backend: u64, differs: impl Fn(Found) -> bool) -> bool {
+        if self.under_way {
+            let Ok(look) = self.answers.try_recv() else { return false };
+            self.finished(&look);
+            if look.backend == backend && differs(look.found) {
+                return true;
+            }
+        }
+        if self.ask.send(backend).is_err() {
+            return false;
+        }
+        self.under_way = true;
+        let wait = if self.slow { Duration::ZERO } else { LOOK_WAIT };
+        match self.answers.recv_timeout(wait) {
+            Ok(look) => {
+                self.finished(&look);
+                differs(look.found)
+            }
+            Err(_) => {
+                self.slow = true;
+                false
+            }
+        }
+    }
+
+    fn finished(&mut self, look: &Look) {
+        self.under_way = false;
+        self.slow = look.took > LOOK_WAIT;
+    }
 }
 
 /// A known directory.
@@ -732,6 +832,7 @@ pub struct Watcher {
     /// Where each backend passes its events on to.
     slot: Slot,
     shared: Arc<Shared>,
+    looks: Mutex<Looks>,
 }
 
 /// Returned by [`Watcher::begin_walk`], passed back to [`Watcher::walk_done`].
@@ -807,6 +908,7 @@ impl Watcher {
             sink,
         });
         shared.watch_root(&mut lock(&shared.state))?;
+        let looks = Looks::start(config.root.clone()).map_err(|e| format!("cannot start the root's thread: {e}"))?;
         #[cfg(test)]
         hook::register(&config.root, &shared);
 
@@ -815,7 +917,7 @@ impl Watcher {
             .name("quarry-watch".to_string())
             .spawn(move || run(thread_shared, config, rx))
             .map_err(|e| format!("cannot start the watcher thread: {e}"))?;
-        Ok(Watcher { debouncer: Some(debouncer), tx, slot, shared })
+        Ok(Watcher { debouncer: Some(debouncer), tx, slot, shared, looks: Mutex::new(looks) })
     }
 
     /// Watching the root: not failed, and the root was neither missing nor lost when last looked at.
@@ -829,17 +931,22 @@ impl Watcher {
     }
 
     /// Whether the root's path leads to another directory than the watched one: the root was removed or renamed,
-    /// alone or with a directory above it (of which there is no event), or it appeared. Costs one `stat`.
+    /// alone or with a directory above it (of which there is no event), or it appeared. Costs one `stat`; false
+    /// while its answer is overdue or an error (see [`Looks`]).
     pub fn root_changed(&self) -> bool {
         if !self.shared.is_active() {
             return false;
         }
-        let state = lock(&self.shared.root_watch).state;
-        match state {
-            RootState::Watched(id) => dir_id(&self.shared.root) != Some(id),
-            RootState::Lost => true,
-            RootState::Missing => dir_id(&self.shared.root).is_some(),
-        }
+        let (backend, state) = {
+            let root = lock(&self.shared.root_watch);
+            (root.backend, root.state)
+        };
+        let differs = |found| match (state, found) {
+            (_, Found::Unknown) => false,
+            (RootState::Watched(id), found) => found != Found::Dir(id),
+            (_, found) => found != Found::NoDir,
+        };
+        state == RootState::Lost || lock(&self.looks).any(backend, differs)
     }
 
     /// Drops every watch and starts over with the directory that is at the root's path now; without one nothing
@@ -1322,6 +1429,7 @@ pub(crate) mod hook {
     static RECURSIVE: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
     static SAME_IDENTITY: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
     static ROOT_WATCH_STEPS: LazyLock<Mutex<HashMap<PathBuf, VecDeque<Step>>>> = LazyLock::new(Default::default);
+    static HELD_LOOKS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
     static WATCHERS: LazyLock<Mutex<HashMap<PathBuf, Weak<Shared>>>> = LazyLock::new(Default::default);
 
     /// Watcher set-up for `root` fails from now on.
@@ -1356,6 +1464,26 @@ pub(crate) mod hook {
 
     pub(super) fn has_same_identity(path: &Path) -> bool {
         SAME_IDENTITY.lock().unwrap().contains(path)
+    }
+
+    /// Looks at what is at the path `root` hang from now on, for 5 seconds each at most, as on a file system whose
+    /// server does not answer; or no longer.
+    pub fn hold_looks(root: &Path, hold: bool) {
+        let mut held = HELD_LOOKS.lock().unwrap();
+        if hold {
+            held.insert(root.to_path_buf())
+        } else {
+            held.remove(root)
+        };
+    }
+
+    pub(super) fn root_look(root: &Path) {
+        for _ in 0..1000 {
+            if !HELD_LOOKS.lock().unwrap().contains(root) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     /// The next time the watch of `root` is added, `before` runs just before and `after` just after that.

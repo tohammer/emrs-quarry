@@ -52,8 +52,8 @@
 //!
 //! **The root.** The directory at the root's path can be replaced: a project is deleted and cloned again, or renamed
 //! and created anew, alone or with a directory above it. On [`Request::RootLost`] and at every request from Lisp the
-//! service asks the watcher ([`Watcher::root_changed`]: one `stat`) and, if so, starts over: the watcher watches the
-//! new root, the index is emptied (`(:changed ...)`), a running walk is abandoned and a new one starts, which counts
+//! service asks the watcher ([`Watcher::root_changed`]: one `stat`, for which it waits briefly) and, if so, starts
+//! over: the watcher watches the new root, the index is emptied (`(:changed ...)`), a running walk is abandoned and a new one starts, which counts
 //! as the first one and answers all waiting replies. `:watching` is false while there is no directory. If the new
 //! root cannot be watched, that is a watcher failure as above. Without a watcher nothing is checked; walks go by the
 //! root's path.
@@ -2125,6 +2125,45 @@ mod tests {
         eventually("the root is watched", || status(&mut host).watching);
         write(&r, "x");
         assert_new_root(&mut host, &r, &[""], "replaced twice");
+    }
+
+    /// The file system of the root does not answer: requests are answered from the index, and what happened to the
+    /// root is noticed when it answers again.
+    #[test]
+    fn watch_root_look_hangs() {
+        let (t, r) = project(&["a", "d/b"]);
+        let mut host = started(&r);
+        watch_hook::hold_looks(&r, true);
+        let begin = Instant::now();
+        for _ in 0..20 {
+            assert_eq!(view_paths(&mut host), set(&["a", "d/b"]));
+        }
+        assert!(status(&mut host).watching);
+        assert!(begin.elapsed() < Duration::from_secs(4), "{:?}", begin.elapsed());
+        std::fs::rename(t.path().join("up"), t.path().join("away")).unwrap();
+        write(&r, "x");
+        assert_eq!(view_paths(&mut host), set(&["a", "d/b"]));
+        watch_hook::hold_looks(&r, false);
+        wait_paths(&mut host, &["x"]);
+        assert_new_root(&mut host, &r, &[""], "answers again");
+    }
+
+    /// An error that does not say that the root is gone changes nothing.
+    #[cfg(unix)]
+    #[test]
+    fn watch_root_look_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let (t, r) = project(&["a", "d/b"]);
+        let up = t.path().join("up");
+        let mode = |mode| std::fs::set_permissions(&up, std::fs::Permissions::from_mode(mode)).unwrap();
+        let mut host = started(&r);
+        mode(0o000);
+        let (paths, watching) = (view_paths(&mut host), status(&mut host).watching);
+        mode(0o755);
+        assert_eq!(paths, set(&["a", "d/b"]));
+        assert!(watching);
+        assert_follows(&mut host, &r, &["", "d"], "readable again");
+        assert_eq!(status(&mut host).walks, 1);
     }
 
     /// Changes the watcher found in the old tree arrive after the new root's walk has started.
