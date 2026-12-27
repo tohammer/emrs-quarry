@@ -619,19 +619,24 @@ history can go back to another preview. On a line that was written, a
 match that was off is entered with the new text and its new place. The
 value of an entry is (MTIME . EQUAL): the modification time of the file
 it was seen in, and whether other result lines of that file had the same
-text. When the file has another time now and the text was or is on more
+text, or can have had it because the search stopped at its limit or was
+cancelled. When the file has another time now and the text was or is on more
 than one line, the line number does not tell which of them was meant.
 The match is still switched off by it, but marked
 `quarry-grep-replace-uncertain` and counted
 (`quarry-grep--replace-uncertain`); the status line and the question to
-replace name the count. It stays uncertain (MTIME nil) through further
-searches until the user switches the match or applies the replacement.
+replace name the count. It stays uncertain, as (nil . t), through
+further searches until the user switches the match or applies the
+replacement. While the search runs, a match in a changed file without an
+equal line in sight is marked `maybe`; at the end
+`quarry-grep--settle-uncertain` makes it uncertain unless the search is
+complete.
 Our own writes move no line: `quarry-grep--own-writes` maps a file and
 its time before a write to the time after it, taken before the
 `after-save-hook` functions run, and `quarry-grep--unmoved-p` follows
 that chain. The lists and tables of switched-off matches are replaced,
-never modified, since a clone shares them. `quarry-grep--insert-file` switches the matches in the table off
-and counts them (`quarry-grep--replace-restored`); the rest of the table
+never modified, since a clone shares them. `quarry-grep--insert-file`
+switches the matches in the table off and counts them (`quarry-grep--replace-restored`); the rest of the table
 is what a complete search did not find (`quarry-grep--missing-off`),
 which the status line and the question to replace name. A change to a
 preview with no table of its own is told in the echo area when matches
@@ -744,21 +749,36 @@ the same helper.
   hooks write. The buffer keeps the coding system;
   `after-save-hook`, `write-file-functions`, backups and the rest of
   `save-buffer` stay. On success the group is accepted and amalgamated:
-  one undo step. Whether the file was written is decided from the save,
-  not from `buffer-modified-p`, which a hook can set again: a
-  buffer-local `after-save-hook` entry at depth -100, added for the
-  call, sets a flag, since `save-buffer` runs that hook only after the
-  file was written and the buffer marked unmodified. A
-  `write-contents-functions` or `write-file-functions` function that
-  writes the file and then signals never gets there; for that, when the
-  flag is not set, the file's bytes are compared with the buffer encoded
-  with that coding system (`quarry-grep--holds-buffer-p`), and
-  when they are equal the file counts as written and the buffer is
-  marked unmodified with the file's modification time. The modification
-  time alone would not say what was written. When the changes or
-  `save-buffer` signal an error or `quit` before the file was written,
-  `cancel-change-group` undoes them, the buffer is unmodified again, and
-  the signal goes on: an error rejects the file's lines with its
+  one undo step.
+
+  Save hooks can still change the text after the checks, and the bound
+  coding system would write a character that it cannot encode as a space
+  or `?`. So a buffer-local `write-file-functions` entry at depth 100,
+  added for the call, checks the text again as the last function before
+  the writing and signals an error. Whether the file was written is
+  decided from its bytes, not from `buffer-modified-p`, which a hook can
+  set again: `quarry-grep--saved-p` wants a text that the coding system
+  can encode and a file that holds it. A buffer-local `after-save-hook`
+  entry at depth -100 asks that before other functions change the
+  buffer, and signals an error if not. When it did not run, because a
+  function of `write-contents-functions` or `write-file-functions`
+  signalled after it wrote the file, it is asked after the save; the
+  buffer is then marked unmodified with the file's modification time.
+
+  When the changes or `save-buffer` signal an error or `quit`, or
+  returned without the file holding the buffer, the file decides:
+  - It has its old bytes: `cancel-change-group` undoes the changes, also
+    those of the hooks, and the buffer is unmodified again.
+  - It is as the visited modification time says, so `save-buffer` wrote
+    it, for example with text of `write-region-annotate-functions`:
+    `quarry-grep--restore-file` writes the old bytes back, and the buffer
+    goes back too. If that fails, the buffer has the old text, is
+    modified, and a warning says so.
+  - Otherwise a hook or another program wrote it, or it was written in
+    part. It is left alone, the buffer keeps the changes and is
+    modified, and a warning says so.
+
+  Then the signal goes on: an error rejects the file's lines with its
   message, `quit` stops the apply (below). Once the file was written the
   group is accepted and the lines count as applied, whatever a hook did
   to the buffer after that; an error is only shown as a message, a
