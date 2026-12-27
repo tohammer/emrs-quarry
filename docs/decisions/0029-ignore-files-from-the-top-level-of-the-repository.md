@@ -57,7 +57,8 @@ in the walk of grep and in the watcher.
   repository that of the `ignore` crate; two Rust tests compare them
   (`QUARRY_RANDOM_TREES=3000` for more trees).
 - `git init`, or removing `.git`, changes which files apply, so the watcher
-  answers a `.git` that appears or goes with a full rescan.
+  answers a `.git` that appears or goes with a full rescan, and looks again
+  at one that is not complete yet.
 - Three more `stat` calls per directory. Measured on 2026-12-27, warm
   cache, CPU time of a walk: 15 % more on a generated tree of 300,000
   files in 32,000 directories, 25 % more on 24,000 files in 4,600

@@ -50,7 +50,13 @@ pub struct Visitor {
     pub on_dir: OnPath,
     /// Every symbolic link that is not excluded, before its target is looked at.
     pub on_link: OnPath,
+    /// See [`OnUnfinished`].
+    pub on_unfinished: OnUnfinished,
 }
+
+/// Called with the root-relative path of a directory whose `.git` lacks something the rules depend on, and with what
+/// was found: a repository that is being created, copied or unpacked can get it later.
+pub type OnUnfinished = Arc<dyn Fn(&str, GitState) + Send + Sync>;
 
 #[derive(Debug, Clone)]
 pub struct WalkConfig {
@@ -116,11 +122,25 @@ fn first_line(file: &Path) -> Option<String> {
     text.lines().next().map(str::to_string)
 }
 
+/// How far a `.git` is complete, as far as the ignore rules depend on it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GitState {
+    /// It is a repository (it has a `HEAD`), so its directory is a top level.
+    repository: bool,
+    /// The directory `info` for the `info/exclude` is there.
+    info: bool,
+}
+
+/// The state of `<dir>/.git`; `None` without one.
+pub fn git_state(dir: &Path) -> Option<GitState> {
+    git_entry(dir).state
+}
+
 /// What `<dir>/.git` tells about `dir`.
 #[derive(Default)]
 struct GitEntry {
-    /// `dir` is the top level of a repository, a linked worktree or a submodule.
-    top_level: bool,
+    /// `None` without a `.git`.
+    state: Option<GitState>,
     /// The `info/exclude` that applies in `dir` (it need not exist).
     exclude: Option<PathBuf>,
 }
@@ -128,21 +148,28 @@ struct GitEntry {
 fn git_entry(dir: &Path) -> GitEntry {
     let entry = dir.join(".git");
     let Ok(meta) = std::fs::metadata(&entry) else { return GitEntry::default() };
+    let unknown = GitEntry { state: Some(GitState::default()), exclude: None };
     let git_dir = if meta.is_dir() {
         entry
     } else {
         // Of a linked worktree or a submodule. The path may be relative.
         let line = first_line(&entry);
         let Some(target) = line.as_deref().and_then(|line| line.strip_prefix("gitdir:")) else {
-            return GitEntry::default();
+            return unknown;
         };
         dir.join(target.trim_start())
     };
     // A linked worktree shares the `info/exclude` of the main repository.
     let common = first_line(&git_dir.join("commondir")).map_or_else(|| git_dir.clone(), |line| git_dir.join(line));
-    GitEntry {
-        top_level: git_dir.join("HEAD").symlink_metadata().is_ok(),
-        exclude: Some(common.join("info").join("exclude")),
+    let info = common.join("info");
+    let state = GitState { repository: git_dir.join("HEAD").symlink_metadata().is_ok(), info: info.is_dir() };
+    GitEntry { state: Some(state), exclude: Some(info.join("exclude")) }
+}
+
+impl GitEntry {
+    /// The directory is the top level of a repository, a linked worktree or a submodule.
+    fn top_level(&self) -> bool {
+        self.state.is_some_and(|state| state.repository)
     }
 }
 
@@ -156,12 +183,13 @@ struct Rules {
     /// Consulted for entries that passed every other rule (not for the walk's start directory).
     filter: Option<EntryFilter>,
     on_dir: Option<OnPath>,
+    on_unfinished: Option<OnUnfinished>,
 }
 
 /// The configured walk builder: the one implementation of the rules (the index's parallel walk, the test
 /// reference walk and [`walker`]).
 fn make_builder_from(rules: Rules, start: &Path) -> WalkBuilder {
-    let Rules { root, include_hidden, use_ignore_files, extra, types, filter, on_dir } = rules;
+    let Rules { root, include_hidden, use_ignore_files, extra, types, filter, on_dir, on_unfinished } = rules;
     let mut b = WalkBuilder::new(start);
     b.hidden(!include_hidden)
         // The `ignore` crate reads ignore files above a repository too; see [`IgnoreRules`].
@@ -175,7 +203,8 @@ fn make_builder_from(rules: Rules, start: &Path) -> WalkBuilder {
     if let Some(types) = types {
         b.types(types);
     }
-    let ignore_rules = IgnoreRules::with_extra(root.clone(), include_hidden, extra, use_ignore_files);
+    let ignore_rules =
+        IgnoreRules::with_extra(root.clone(), include_hidden, extra, use_ignore_files).telling(on_unfinished);
     // `filter_entry` runs after the `ignore` crate's own rules (hidden, types) and before a
     // directory's contents are read, so `on_dir` sees exactly the directories the walk descends into, before it
     // lists them.
@@ -209,7 +238,13 @@ fn make_builder_from(rules: Rules, start: &Path) -> WalkBuilder {
 }
 
 /// The index's walk builder (shared by the parallel walk and the test reference walk).
-fn make_builder(config: &WalkConfig, start: &Path, extra: Gitignore, on_dir: Option<OnPath>) -> WalkBuilder {
+fn make_builder(
+    config: &WalkConfig,
+    start: &Path,
+    extra: Gitignore,
+    on_dir: Option<OnPath>,
+    on_unfinished: Option<OnUnfinished>,
+) -> WalkBuilder {
     let rules = Rules {
         root: config.root.clone(),
         include_hidden: config.include_hidden,
@@ -218,6 +253,7 @@ fn make_builder(config: &WalkConfig, start: &Path, extra: Gitignore, on_dir: Opt
         types: None,
         filter: None,
         on_dir,
+        on_unfinished,
     };
     make_builder_from(rules, start)
 }
@@ -262,6 +298,7 @@ pub fn walker(options: &WalkOptions, filter: Option<EntryFilter>) -> Result<igno
         types: options.types.clone(),
         filter,
         on_dir: None,
+        on_unfinished: None,
     };
     Ok(make_builder_from(rules, &options.root).build_parallel())
 }
@@ -345,9 +382,10 @@ pub fn walk_dirs(
     let skipped = AtomicUsize::new(0);
     let cancelled = AtomicBool::new(false);
     let root = config.root.as_path();
-    let (on_dir, on_link) = visitor.map_or((None, None), |v| (Some(v.on_dir), Some(v.on_link)));
+    let (on_dir, on_link, on_unfinished) =
+        visitor.map_or((None, None, None), |v| (Some(v.on_dir), Some(v.on_link), Some(v.on_unfinished)));
 
-    make_builder(config, &start, extra, on_dir).build_parallel().run(|| {
+    make_builder(config, &start, extra, on_dir, on_unfinished).build_parallel().run(|| {
         let mut batcher = Batcher { buf: Vec::new(), on_batch, cancelled: &cancelled };
         let (files, skipped, cancelled, on_link) = (&files, &skipped, &cancelled, &on_link);
         Box::new(move |res| {
@@ -427,9 +465,8 @@ fn load_file(dir: &Path, file: &Path) -> Gitignore {
 
 impl Level {
     /// The levels that apply to the entries of `dir`; `up` gives those of the directory above it.
-    fn load(dir: &Path, above: bool, up: impl FnOnce() -> Levels) -> Levels {
-        let git = git_entry(dir);
-        let up = if git.top_level { None } else { up() };
+    fn load(dir: &Path, git: GitEntry, above: bool, up: impl FnOnce() -> Levels) -> Levels {
+        let up = if git.top_level() { None } else { up() };
         let ignore = load_file(dir, &dir.join(".ignore"));
         let gitignore = load_file(dir, &dir.join(".gitignore"));
         let exclude = git.exclude.map_or_else(Gitignore::empty, |file| load_file(dir, &file));
@@ -478,6 +515,7 @@ pub struct IgnoreRules {
     global: OnceLock<Gitignore>,
     /// What applies to the entries of each directory (absolute path, at or below the root).
     dirs: RwLock<HashMap<PathBuf, Levels>>,
+    on_unfinished: Option<OnUnfinished>,
 }
 
 impl IgnoreRules {
@@ -496,7 +534,14 @@ impl IgnoreRules {
             canonical: OnceLock::new(),
             global: OnceLock::new(),
             dirs: RwLock::default(),
+            on_unfinished: None,
         }
+    }
+
+    /// Tells `on_unfinished` of directories when their rules are read.
+    pub fn telling(mut self, on_unfinished: Option<OnUnfinished>) -> Self {
+        self.on_unfinished = on_unfinished;
+        self
     }
 
     /// Forgets every cached rule set.
@@ -582,7 +627,14 @@ impl IgnoreRules {
         if let Some(levels) = self.dirs.read().unwrap_or_else(|e| e.into_inner()).get(dir) {
             return levels.clone();
         }
-        let levels = Level::load(dir, false, || match dir.parent() {
+        let git = git_entry(dir);
+        if let (Some(tell), Some(state)) = (&self.on_unfinished, git.state)
+            && !(state.repository && state.info)
+            && let Some(rel) = rel_string(&self.root, dir)
+        {
+            tell(&rel, state);
+        }
+        let levels = Level::load(dir, git, false, || match dir.parent() {
             Some(parent) if dir != self.root && dir.starts_with(&self.root) => self.levels(parent),
             _ => levels_above(self.canonical()),
         });
@@ -593,7 +645,7 @@ impl IgnoreRules {
 
 /// What the directories above `dir` contribute.
 fn levels_above(dir: &Path) -> Levels {
-    dir.parent().and_then(|parent| Level::load(parent, true, || levels_above(parent)))
+    dir.parent().and_then(|parent| Level::load(parent, git_entry(parent), true, || levels_above(parent)))
 }
 
 /// Whether the ignore files (in a repository also the global excludes) leave nothing of the directory `dir`: they exclude it or a
@@ -602,7 +654,7 @@ fn levels_above(dir: &Path) -> Levels {
 /// everything with an exception for something that is there (`!.gitkeep`).
 pub fn is_left_out(dir: &Path) -> bool {
     let Ok(dir) = dir.canonicalize() else { return false };
-    let repository = dir.ancestors().find(|d| git_entry(d).top_level);
+    let repository = dir.ancestors().find(|d| git_entry(d).top_level());
     let Some(top) = repository.or(dir.ancestors().last()) else { return false };
     let rules = IgnoreRules::with_extra(top.to_path_buf(), true, Gitignore::empty(), true);
     if repository.is_none() {
@@ -668,7 +720,7 @@ mod tests {
     /// Single-threaded reference walk with the same builder.
     fn reference(config: &WalkConfig) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
-        for res in make_builder(config, &config.root, build_extra(config).unwrap(), None).build() {
+        for res in make_builder(config, &config.root, build_extra(config).unwrap(), None, None).build() {
             let e = res.unwrap();
             if e.depth() > 0 && is_file_entry(&e) {
                 out.insert(rel_string(&config.root, e.path()).unwrap());
@@ -1136,7 +1188,7 @@ mod tests {
             let on_dir: OnPath = Arc::new(move |d: &str| {
                 sink.lock().unwrap().insert(d.to_string());
             });
-            let visitor = Visitor { on_dir, on_link: Arc::new(|_: &str| {}) };
+            let visitor = Visitor { on_dir, on_link: Arc::new(|_: &str| {}), on_unfinished: Arc::new(|_, _| {}) };
             walk_dirs(c, dir, &|| false, &|_| {}, Some(visitor)).unwrap();
             dirs.lock().unwrap().clone()
         };

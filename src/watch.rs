@@ -76,6 +76,12 @@
 //! ([`IgnoreRules`]) and the cache is cleared at every full walk; the rules of a directory that is created or
 //! removed are dropped from the cache.
 //!
+//! **Incomplete repositories.** What the rules depend on in a `.git` can come after the walk that its appearance starts:
+//! the `HEAD` that makes it a repository, its `info`, or the git directory that a `.git` file names, which can be
+//! anywhere. Whoever reads the rules of a directory with such a `.git` reports it, and the watcher thread looks at it
+//! again until it is complete, at first every 100 ms and then after a quarter of the time that has passed, at least
+//! every 30 seconds; a change starts a full rescan.
+//!
 //! **Failures.** Reaching the inotify watch limit, or an error from the backend, stops watching: every watch
 //! is dropped and [`Output::Failed`] is sent once. Errors about a single path that vanished or cannot be
 //! watched (for example an unreadable directory) only leave that directory unwatched.
@@ -85,7 +91,7 @@
 //! debouncer is therefore only used for debouncing: it is built over [`SharedWatcher`], whose backend watcher
 //! is shared with this module, and every watch is added and removed on the backend directly.
 
-use crate::walk::{self, IgnoreRules, Visitor, WalkConfig};
+use crate::walk::{self, GitState, IgnoreRules, OnUnfinished, Visitor, WalkConfig};
 use notify::event::{EventKind, ModifyKind, RenameMode};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
 use notify_debouncer_full::{DebounceEventResult, DebouncedEvent, Debouncer, NoCache, new_debouncer_opt};
@@ -106,6 +112,10 @@ const LINK_DELAY: Duration = Duration::from_millis(100);
 /// The watcher rests this many times as long as the last look at the links took before the next one, so that many
 /// links and continuing changes do not keep a core busy.
 const LINK_REST: u32 = 20;
+
+/// How soon and how seldom the watcher looks at a `.git` that is not complete (see [`Unfinished`]).
+const UNFINISHED_MIN: Duration = Duration::from_millis(100);
+const UNFINISHED_MAX: Duration = Duration::from_secs(30);
 
 /// How long a request waits for the look at the root's path (see [`Looks`]).
 const LOOK_WAIT: Duration = Duration::from_millis(200);
@@ -417,6 +427,20 @@ struct Link {
     listed: Option<bool>,
 }
 
+/// A directory whose `.git` is not complete (see "Incomplete repositories" in the module docs).
+struct Unfinished {
+    state: GitState,
+    /// When it was first found in this state, and when it was looked at last.
+    since: Instant,
+    looked: Instant,
+}
+
+impl Unfinished {
+    fn due(&self) -> Instant {
+        self.looked + ((self.looked - self.since) / 4).clamp(UNFINISHED_MIN, UNFINISHED_MAX)
+    }
+}
+
 #[derive(Default)]
 struct DirState {
     /// Known directories (root-relative; "" is the root). In [`Mode::PerDir`] each has a watch; so does a
@@ -461,6 +485,8 @@ struct Shared {
     /// Has a lock of its own, held only briefly, because every request reads it.
     root_watch: Mutex<RootWatch>,
     state: Mutex<DirState>,
+    /// By root-relative directory.
+    unfinished: Mutex<BTreeMap<String, Unfinished>>,
     /// Watching and not failed.
     active: AtomicBool,
     /// The service dropped the watcher.
@@ -708,7 +734,38 @@ impl Shared {
         Visitor {
             on_dir: Arc::new(move |rel: &str| dirs.mark(rel, force)),
             on_link: Arc::new(move |rel: &str| links.meet_link(rel)),
+            on_unfinished: self.on_unfinished(),
         }
+    }
+
+    /// Remembers the directories with an incomplete `.git`. The watcher thread looks at them from its next message
+    /// on; one follows every walk.
+    fn on_unfinished(self: &Arc<Self>) -> OnUnfinished {
+        let shared = self.clone();
+        Arc::new(move |rel: &str, state: GitState| {
+            let mut unfinished = lock(&shared.unfinished);
+            if unfinished.get(rel).is_none_or(|u| u.state != state) {
+                let now = Instant::now();
+                unfinished.insert(rel.to_string(), Unfinished { state, since: now, looked: now });
+            }
+        })
+    }
+
+    /// Looks at the incomplete `.git`s whose time has come, and returns whether one has changed.
+    fn check_unfinished(&self, now: Instant) -> bool {
+        let mut unfinished = lock(&self.unfinished);
+        let mut changed = false;
+        unfinished.retain(|rel, u| {
+            if u.due() > now {
+                return true;
+            }
+            u.looked = now;
+            let state = walk::git_state(&self.abs(rel));
+            // One that is gone tells by itself.
+            changed |= state.is_some_and(|state| state != u.state);
+            state == Some(u.state)
+        });
+        changed
     }
 
     fn is_known(&self, rel: &str) -> bool {
@@ -904,6 +961,7 @@ impl Watcher {
             backend,
             root_watch: Mutex::new(RootWatch { backend: 0, state: RootState::Missing }),
             state: Mutex::new(DirState::default()),
+            unfinished: Mutex::default(),
             active: AtomicBool::new(true),
             closed: AtomicBool::new(false),
             lost: AtomicU64::new(0),
@@ -964,6 +1022,7 @@ impl Watcher {
         st.dirs.clear();
         st.ids.clear();
         st.links.clear();
+        lock(&shared.unfinished).clear();
         // A new backend instead of removing each watch: nothing of the old tree can be left over in it.
         drop(lock(&shared.backend).take());
         // Before the number changes: whoever sees the new number must not use rules cached for the old tree.
@@ -1066,7 +1125,7 @@ impl LinkTimer {
 
 /// The watcher thread.
 fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
-    let mut rules = IgnoreRules::new(&config);
+    let mut rules = IgnoreRules::new(&config).telling(Some(shared.on_unfinished()));
     let mut walks = shared.walks.load(Ordering::Relaxed);
     // The rule cache is cleared at every full walk.
     let mut refresh_rules = |rules: &mut IgnoreRules| {
@@ -1090,7 +1149,14 @@ fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
                 (shared.sink)(Output::Changes { backend, changes });
             }
         }
-        let received = match (next.take(), links.due) {
+        if shared.is_active() && shared.check_unfinished(begin) {
+            rules.clear();
+            (shared.sink)(Output::Rescan);
+        }
+        let unfinished =
+            if shared.is_active() { lock(&shared.unfinished).values().map(Unfinished::due).min() } else { None };
+        let due = unfinished.into_iter().chain(links.due).min();
+        let received = match (next.take(), due) {
             (Some(msg), _) => Ok(msg),
             (None, None) => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
             (None, Some(due)) => rx.recv_timeout(due.saturating_duration_since(Instant::now())),

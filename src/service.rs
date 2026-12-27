@@ -1830,6 +1830,54 @@ mod tests {
         wait_paths(&mut host, &[".ignore", "b"]);
     }
 
+    /// A `.git` that is not complete when it appears, as while a repository is copied or git is slow: what makes it a
+    /// repository, and its `info/exclude`, may come much later than the walk that its appearance starts.
+    #[test]
+    fn watch_repository_completed_late() {
+        let late = || std::thread::sleep(Duration::from_millis(700));
+        for nested in [false, true] {
+            let t = tree(&["p/a.zz", "p/b", "p/sub/c.zz", "p/sub/d.ex"]);
+            std::fs::write(t.path().join(".gitignore"), "*.zz\n").unwrap();
+            let r = t.path().join("p");
+            let mut host = started(&r);
+            assert_eq!(view_paths(&mut host), set(&["b", "sub/d.ex"]));
+            let git = if nested { r.join("sub/.git") } else { r.join(".git") };
+            std::fs::create_dir(&git).unwrap();
+            late();
+            assert_eq!(view_paths(&mut host), set(&["b", "sub/d.ex"]));
+            write(&git, "HEAD");
+            let all: &[&str] =
+                if nested { &["b", "sub/c.zz", "sub/d.ex"] } else { &["a.zz", "b", "sub/c.zz", "sub/d.ex"] };
+            wait_paths(&mut host, all);
+            late();
+            std::fs::create_dir(git.join("info")).unwrap();
+            std::fs::write(git.join("info/exclude"), "*.ex\n").unwrap();
+            let without: Vec<&str> = all.iter().copied().filter(|f| *f != "sub/d.ex").collect();
+            wait_paths(&mut host, &without);
+            // It is watched from now on.
+            std::fs::write(git.join("info/exclude"), "\n").unwrap();
+            wait_paths(&mut host, all);
+        }
+    }
+
+    /// The same for a `.git` file: empty at first, and naming a git directory that comes later.
+    #[test]
+    fn watch_linked_worktree_completed_late() {
+        let late = || std::thread::sleep(Duration::from_millis(700));
+        let t = tree(&["p/a.zz", "p/b"]);
+        std::fs::write(t.path().join(".gitignore"), "*.zz\n").unwrap();
+        let r = t.path().join("p");
+        let mut host = started(&r);
+        write(&r, ".git");
+        wait_paths(&mut host, &[".git", "b"]);
+        late();
+        std::fs::write(r.join(".git"), "gitdir: ../main/.git/worktrees/p\n").unwrap();
+        late();
+        assert_eq!(view_paths(&mut host), set(&[".git", "b"]));
+        write(t.path(), "main/.git/worktrees/p/HEAD");
+        wait_paths(&mut host, &[".git", "a.zz", "b"]);
+    }
+
     /// The `info/exclude` of the main repository applies in a linked worktree, for the walk and for new files.
     #[test]
     fn watch_linked_worktree_exclude() {

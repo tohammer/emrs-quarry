@@ -122,6 +122,16 @@ directory, a `.git` that appears or goes (ignore files apply from the top
 level of a repository downwards, ADR 0029), or lost events produce a full
 rescan instead.
 
+What makes a `.git` a repository can come after the rescan: `git init` on
+a busy disk, a copy, an archive being unpacked, or the git directory that
+the `.git` file of a worktree or submodule names. A directory whose
+`.git` has no `HEAD` or no `info` directory is therefore looked at again,
+at first every 100 ms, then after a quarter of the time that has passed,
+at least every 30 seconds, and a change starts a rescan. This is a timer
+and not a watch, because the git directory can be anywhere and need not
+exist yet. A repository that never gets an `info` directory costs a few
+`stat` calls every 30 seconds.
+
 A symbolic link to a file is an entry, but a change of its target makes no
 event at the link. The watcher keeps the set of links and looks at all of
 them 100 ms after any change. After a look it rests 20 times as long as
