@@ -55,7 +55,11 @@ The project index where it can answer, a one-shot instance elsewhere.
   first page as `quarry-find-file` does.
 - A one-shot walk applies the walker rules, ignore files above the
   directory included (`parents(true)`), as grep does. From inside an
-  ignored directory it lists what `rg --files` there would.
+  ignored directory it lists what `rg --files` there would. (Changed
+  2026-12-27, decided by the author: that was nothing with `dist/*` in the
+  `.gitignore`. A one-shot walk, and a grep, of a directory that the
+  ignore files hide completely now uses none. Which files above count is
+  in ADR 0029.)
 - The index service gets a start argument, `:watch`, and `(:query)` an
   argument, `:dir`; neither changes the meaning of existing requests.
 - An empty directory inside a project, and a directory a running walk

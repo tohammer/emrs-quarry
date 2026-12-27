@@ -184,6 +184,9 @@ A new search, or killing the buffer, cancels the running one.
 With `smart` case, a pattern ignores case unless it has an upper-case
 letter. Ignore files are those of the file commands: in a git repository
 they are read from its top level downwards ([README](../../README.md#what-is-indexed)).
+In a directory whose files are all ignored, such as `dist/` with `dist/`
+or `dist/*` in `.gitignore`, they do not apply, so a search there finds
+something; `quarry-ignores` still applies.
 With ignore files off (`ign: off`), everything except version
 control directories is searched, and `quarry-ignores` does not apply.
 

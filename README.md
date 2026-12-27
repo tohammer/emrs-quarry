@@ -333,6 +333,10 @@ Candidates are relative to the directory; the query syntax is the same.
   project, is walked once for the prompt, following the rules of
   [What is indexed](#what-is-indexed). Large directories such as `~` take
   seconds. `C-g` ends the walk.
+- A directory whose files are all ignored, such as `dist/` with `dist/` or
+  `dist/*` in `.gitignore`, is walked without ignore files, so every file
+  in it is offered. `quarry-ignores` still applies. The rules stay when
+  something in the directory is not ignored (`!dist/.gitkeep`).
 
 The plain prompt waits up to a second for the first files and then shows
 what was found by then. The consult prompt fills as the walk goes on.

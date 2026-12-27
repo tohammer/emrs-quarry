@@ -1193,6 +1193,25 @@ It is the current project of the directories below it, and of no others."
                 (should (string-match-p "the walk of .* has ended" (cadr err))))))
         (delete-directory outside t)))))
 
+(ert-deftest quarry-test-dir-target-ignored-directory ()
+  "All files of a directory the project's ignore files hide are offered."
+  (quarry-test--with-dir-project dir
+    (dolist (rule '("dist/*" "dist/"))
+      (make-directory (concat dir "dist/js") t)
+      (write-region (concat rule "\n*.zz\n") nil (concat dir ".gitignore") nil 'silent)
+      (write-region "" nil (concat dir "dist/a.txt") nil 'silent)
+      (write-region "" nil (concat dir "dist/js/b.zz") nil 'silent)
+      (emrs-call-sync (quarry--rec-instance (quarry--ensure dir)) '(:rescan) 10)
+      (let ((rec (car (quarry--dir-target (concat dir "dist/")))))
+        (unwind-protect
+            (progn
+              (should (quarry--rec-one-shot rec))
+              (emrs-call-sync (quarry--rec-instance rec) '(:rescan) 10)
+              (should (equal (sort (all-completions "" (quarry--table rec)) #'string<)
+                             '("a.txt" "js/b.zz"))))
+          (when (quarry--rec-p rec)
+            (emrs-stop (quarry--rec-instance rec))))))))
+
 (ert-deftest quarry-test-dir-target-indexing-without-files ()
   "A probe with :indexing t but no files below the directory gets a one-shot record."
   (quarry-test--with-dir-project dir

@@ -92,7 +92,9 @@ Rust test checks it.
 
 With the start argument `:watch nil` no `Watcher` is created: `(:status)`
 reports `:watching nil`, no `(:watch-failed)` event is emitted, and the
-walks report their directories to nobody. Everything else is as with a
+walks report their directories to nobody. Such a root is a directory that
+somebody named, so when the ignore files would hide all of it
+(`walk::is_left_out`), its walks use none. Everything else is as with a
 watcher: walks, generations, `(:rescan)`, queries. The index then changes
 only by walks. The Elisp side starts a one-shot instance this way
 ([elisp.md](elisp.md), "Targets and one-shot records").

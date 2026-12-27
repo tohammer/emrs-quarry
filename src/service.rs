@@ -101,7 +101,9 @@ pub struct Args {
     /// Extra gitignore-syntax lines relative to the root.
     #[serde(default)]
     pub ignores: Vec<String>,
-    /// Whether to watch the file system. With false no [`Watcher`] is created: the index changes only by walks.
+    /// Whether to watch the file system. With false no [`Watcher`] is created: the index changes only by walks. That
+    /// is for a directory somebody named, so no ignore files apply if they would hide all of it
+    /// ([`walk::is_left_out`]).
     #[serde(default = "default_true")]
     pub watch: bool,
 }
@@ -458,8 +460,8 @@ impl Service for IndexService {
             }
             Ok(_) => {}
         }
-        let config =
-            WalkConfig { root, include_hidden: args.include_hidden, ignores: args.ignores, use_ignore_files: true };
+        let use_ignore_files = args.watch || !walk::is_left_out(&root);
+        let config = WalkConfig { root, include_hidden: args.include_hidden, ignores: args.ignores, use_ignore_files };
         walk::check_ignores(&config).map_err(Error::new)?;
         let config = Arc::new(config);
         // `Address` is `Send` but not necessarily `Sync`; the watcher sends from several threads.
@@ -1687,6 +1689,26 @@ mod tests {
         assert_eq!(view_paths(&mut host), set(&["a", "c", "d/b"]));
         assert_eq!(all_paths(&mut host), set(&["a", "c", "d/b"]));
         assert!(!host.logs().iter().any(|l| l.contains("not watching")));
+    }
+
+    /// A directory walked for one prompt that the ignore files hide is listed without them.
+    #[test]
+    fn one_shot_of_an_ignored_directory() {
+        for rules in ["dist/*\n*.zz\n", "dist/\n*.zz\n"] {
+            let t = tree(&["dist/a", "dist/js/b", "dist/js/c.zz", "src/d", "src/e.zz"]);
+            std::fs::write(t.path().join(".gitignore"), rules).unwrap();
+            std::fs::write(t.path().join("dist/js/.gitignore"), "b\n").unwrap();
+            let one_shot = |dir: &str| {
+                let mut a = args(&t.path().join(dir));
+                a.watch = false;
+                a.ignores = vec!["a".to_string()];
+                let mut host = Host::<IndexService>::start(a);
+                indexed_files(&mut host);
+                view_paths(&mut host)
+            };
+            assert_eq!(one_shot("dist"), set(&["js/.gitignore", "js/b", "js/c.zz"]), "{rules:?}");
+            assert_eq!(one_shot("src"), set(&["d"]), "{rules:?}");
+        }
     }
 
     /// What a fresh walk of `root` lists now.

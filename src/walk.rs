@@ -596,6 +596,33 @@ fn levels_above(dir: &Path) -> Levels {
     dir.parent().and_then(|parent| Level::load(parent, true, || levels_above(parent)))
 }
 
+/// Whether the ignore files (in a repository also the global excludes) leave nothing of the directory `dir`: they exclude it or a
+/// directory above it, or whatever is in it, as `dist/*` does. A directory that somebody names is shown without
+/// ignore files then, since they would hide all of it. Rules for some names (`*.o`) do not count, nor does a rule for
+/// everything with an exception for something that is there (`!.gitkeep`).
+pub fn is_left_out(dir: &Path) -> bool {
+    let Ok(dir) = dir.canonicalize() else { return false };
+    let repository = dir.ancestors().find(|d| git_entry(d).top_level);
+    let Some(top) = repository.or(dir.ancestors().last()) else { return false };
+    let rules = IgnoreRules::with_extra(top.to_path_buf(), true, Gitignore::empty(), true);
+    if repository.is_none() {
+        // The global excludes are about what is in repositories; `build/` there says nothing about `~/build`.
+        let _ = rules.global.set(Gitignore::empty());
+    }
+    let to_top: Vec<&Path> = dir.ancestors().take_while(|d| *d != top).collect();
+    if to_top.iter().rev().any(|d| rules.excludes(d, true)) {
+        return true;
+    }
+    // A name that only a rule for every name matches.
+    let any = dir.join("\u{1}quarry\u{1}");
+    let kept = |entry: std::io::Result<std::fs::DirEntry>| {
+        entry.is_ok_and(|e| !rules.excludes(&e.path(), e.file_type().is_ok_and(|t| t.is_dir())))
+    };
+    rules.excludes(&any, false)
+        && rules.excludes(&any, true)
+        && std::fs::read_dir(&dir).is_ok_and(|mut entries| !entries.any(kept))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1360,6 +1387,50 @@ mod tests {
         assert_eq!(paths(&c), &set(&["a", ".gitignore", "sub/.gitignore", "sub/b", "sub/deep/c"]) | &set(&nested));
         write(&top, ".gitignore", "repo/\n");
         assert!(!paths(&c).iter().any(|p| p.starts_with("sub/repo")));
+    }
+
+    #[test]
+    fn directories_the_ignore_files_leave_nothing_of() {
+        let left_out = |rules: &str, own_rules: &str, repository: bool| {
+            let t = TempDir::new().unwrap();
+            let top = t.path().join("p");
+            for file in ["dist/a.zz", "dist/js/b.yy", "src/c"] {
+                write(&top, file, "");
+            }
+            write(t.path(), ".gitignore", if repository { "*\n" } else { "" });
+            write(&top, ".gitignore", rules);
+            if !own_rules.is_empty() {
+                write(&top, "dist/.gitignore", own_rules);
+            }
+            if repository {
+                git(&top, &["init", "-q"]);
+            }
+            assert!(!is_left_out(&top) && !is_left_out(&top.join("src")), "{rules:?} {own_rules:?}");
+            assert_eq!(is_left_out(&top.join("dist")), is_left_out(&top.join("dist/js")), "{rules:?} {own_rules:?}");
+            is_left_out(&top.join("dist"))
+        };
+        for repository in [true, false] {
+            for rules in ["dist/\n", "dist\n", "/dist/*\n", "dist/**\n", "dist/*\n!dist/not-there\n"] {
+                assert!(left_out(rules, "", repository), "{rules:?}");
+            }
+            assert!(left_out("", "*\n", repository));
+            for rules in ["", "*.zz\n*.yy\n", "/js/\n", "*\n!dist/\n!src/\n!js/\n!*.yy\n!c\n!.gitignore\n"] {
+                assert!(!left_out(rules, "", repository), "{rules:?}");
+            }
+        }
+        // Something is kept.
+        let t = TempDir::new().unwrap();
+        write(t.path(), "dist/.gitkeep", "");
+        write(t.path(), "dist/a", "");
+        write(t.path(), ".gitignore", "dist/*\n!dist/.gitkeep\n");
+        assert!(!is_left_out(&t.path().join("dist")));
+        // A repository in an ignored directory has rules of its own.
+        write(t.path(), "vendor/r/a", "");
+        write(t.path(), ".gitignore", "vendor/\n");
+        assert!(is_left_out(&t.path().join("vendor/r")));
+        git(&t.path().join("vendor/r"), &["init", "-q"]);
+        assert!(!is_left_out(&t.path().join("vendor/r")));
+        assert!(!is_left_out(&t.path().join("missing")));
     }
 
     /// Repeatable random choices.
