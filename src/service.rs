@@ -1902,8 +1902,20 @@ mod tests {
     /// A `.git` that takes the place of another one: its `info/exclude` is watched like that of the first.
     #[test]
     fn watch_repository_replaced() {
+        repository_replaced(false);
+    }
+
+    #[test]
+    fn watch_repository_replaced_recursive_mode() {
+        repository_replaced(true);
+    }
+
+    fn repository_replaced(recursive: bool) {
         let t = tree(&["p/a.ex", "p/b", "p/sub/c.ex"]);
         let r = t.path().join("p");
+        if recursive {
+            watch_hook::recursive(&r);
+        }
         let mut host = started(&r);
         for (i, dir) in ["", "sub", "", "sub", "", ""].into_iter().enumerate() {
             let dot_git = r.join(dir).join(".git");
@@ -1935,10 +1947,13 @@ mod tests {
     #[test]
     fn watch_repository_completed_late() {
         let late = || std::thread::sleep(Duration::from_millis(700));
-        for nested in [false, true] {
+        for (nested, recursive) in [(false, false), (true, false), (false, true), (true, true)] {
             let t = tree(&["p/a.zz", "p/b", "p/sub/c.zz", "p/sub/d.ex"]);
             std::fs::write(t.path().join(".gitignore"), "*.zz\n").unwrap();
             let r = t.path().join("p");
+            if recursive {
+                watch_hook::recursive(&r);
+            }
             let mut host = started(&r);
             assert_eq!(view_paths(&mut host), set(&["b", "sub/d.ex"]));
             let git = if nested { r.join("sub/.git") } else { r.join(".git") };
