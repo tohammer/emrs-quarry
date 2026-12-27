@@ -2025,6 +2025,30 @@ mod tests {
         root_renamed_and_recreated(true);
     }
 
+    /// The watcher reports a renamed root by itself: the index is emptied although nobody asks for anything, and a
+    /// new root is noticed although it has the identity of the old one.
+    #[test]
+    fn watch_root_renamed_while_nobody_asks() {
+        for (recursive, at_once) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (t, r) = project(&["a", "d/b"]);
+            watch_hook::same_identity(&r);
+            if recursive {
+                watch_hook::recursive(&r);
+            }
+            write(t.path(), "next/x");
+            let mut host = started(&r);
+            std::fs::rename(&r, t.path().join("old")).unwrap();
+            if !at_once {
+                wait_changed(&mut host, 0, 2);
+            }
+            std::fs::rename(t.path().join("next"), &r).unwrap();
+            if at_once {
+                wait_changed(&mut host, 0, 2);
+            }
+            assert_new_root(&mut host, &r, &[""], &format!("recursive {recursive}, at once {at_once}"));
+        }
+    }
+
     /// Renaming a directory above the root produces no event; the next request notices it.
     #[test]
     fn watch_directory_above_root_renamed() {
