@@ -1830,6 +1830,37 @@ mod tests {
         wait_paths(&mut host, &[".ignore", "b"]);
     }
 
+    /// A `.git` that takes the place of another one: its `info/exclude` is watched like that of the first.
+    #[test]
+    fn watch_repository_replaced() {
+        let t = tree(&["p/a.ex", "p/b", "p/sub/c.ex"]);
+        let r = t.path().join("p");
+        let mut host = started(&r);
+        for (i, dir) in ["", "sub", "", "sub", "", ""].into_iter().enumerate() {
+            let dot_git = r.join(dir).join(".git");
+            let other = t.path().join(format!("other{i}"));
+            write(&other, "HEAD");
+            write(&other, "info/exclude");
+            if dot_git.exists() {
+                std::fs::rename(&dot_git, t.path().join(format!("away{i}"))).unwrap();
+            }
+            // Another change in the same batch must not get in the way.
+            std::fs::write(r.join(".gitignore"), format!("*.o{i}\n")).unwrap();
+            std::fs::rename(&other, &dot_git).unwrap();
+            eventually("the walk is done", || {
+                let st = status(&mut host);
+                st.walks > i as u64 + 1 && !st.indexing
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            let hidden = if dir.is_empty() { "a.ex" } else { "sub/c.ex" };
+            assert!(view_paths(&mut host).contains(hidden), "round {i}");
+            std::fs::write(dot_git.join("info/exclude"), "*.ex\n").unwrap();
+            eventually(&format!("the rule applies, round {i}"), || !view_paths(&mut host).contains(hidden));
+            std::fs::write(dot_git.join("info/exclude"), "\n").unwrap();
+            eventually(&format!("the rule is gone, round {i}"), || view_paths(&mut host).contains(hidden));
+        }
+    }
+
     /// A `.git` that is not complete when it appears, as while a repository is copied or git is slow: what makes it a
     /// repository, and its `info/exclude`, may come much later than the walk that its appearance starts.
     #[test]

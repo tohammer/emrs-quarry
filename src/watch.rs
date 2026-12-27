@@ -720,12 +720,22 @@ impl Shared {
         Ok(())
     }
 
-    /// A `.git` (or `.git/info`) directory appeared in the known directory `owner`: watches its `.git/info`.
-    fn git_dir_created(&self, owner: &str) {
+    /// A `.git` (or `.git/info`) appeared in the known directory `owner`, or went: watches the `.git/info` that is
+    /// there now, instead of the one of an earlier `.git`.
+    fn git_dir_changed(&self, owner: &str) {
         if self.mode != Mode::PerDir {
             return;
         }
-        self.with_state(|st| if st.dirs.contains_key(owner) { self.watch_git_info(st, owner, true) } else { Ok(()) });
+        self.with_state(|st| {
+            if !st.dirs.contains_key(owner) {
+                return Ok(());
+            }
+            let info = git_info(owner);
+            if st.dirs.contains_key(&info) {
+                self.drop_dirs(st, &[info])?;
+            }
+            self.watch_git_info(st, owner, true)
+        });
     }
 
     /// Records what a walk meets; see [`Shared::mark`] for `force`.
@@ -1266,9 +1276,9 @@ pub(crate) trait Fs {
     fn forget_dir(&mut self, rel: &str);
     /// Watches the directory `rel` and the directories below it, and returns the files below it.
     fn add_dir(&mut self, rel: &str) -> Vec<String>;
-    /// A `.git` (or `.git/info`) directory appeared in `owner`: watches `<owner>/.git/info` if `owner` is a known
-    /// directory. Returns whether `<owner>/.git/info/exclude` is a file (whose rules now apply).
-    fn git_dir_created(&mut self, owner: &str) -> bool;
+    /// A `.git` (or `.git/info`) appeared in `owner` or went: watches the present `<owner>/.git/info` if `owner` is a
+    /// known directory. Returns whether `<owner>/.git/info/exclude` is a file (whose rules now apply).
+    fn git_dir_changed(&mut self, owner: &str) -> bool;
 }
 
 struct DiskFs<'a> {
@@ -1331,8 +1341,8 @@ impl Fs for DiskFs<'_> {
         files.into_inner().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn git_dir_created(&mut self, owner: &str) -> bool {
-        self.shared.git_dir_created(owner);
+    fn git_dir_changed(&mut self, owner: &str) -> bool {
+        self.shared.git_dir_changed(owner);
         let exclude =
             if owner.is_empty() { ".git/info/exclude".to_string() } else { format!("{owner}/.git/info/exclude") };
         self.kind(&exclude) == Kind::File
@@ -1381,13 +1391,19 @@ fn is_structural(event: &DebouncedEvent) -> bool {
     )
 }
 
-/// The outcome for a batch that needs a full walk; its other events are dropped.
-fn rescan(events: &[DebouncedEvent], roots: &[PathBuf], fs: &impl Fs) -> Outcome {
-    let mut paths = events.iter().filter(|e| is_structural(e)).flat_map(|e| &e.paths);
-    let lost = paths.any(|p| {
-        relative(roots, p)
-            .is_some_and(|rel| !rel.is_empty() && git_dir_owner(&rel).is_none() && fs.kind(&rel) == Kind::Dir)
-    });
+/// The outcome for a batch that needs a full walk; its other events are dropped, except that every `.git/info` is
+/// watched again that a `.git` in the batch may have replaced. The walk does not do that for one it finds watched.
+fn rescan(events: &[DebouncedEvent], roots: &[PathBuf], fs: &mut impl Fs) -> Outcome {
+    let mut lost = false;
+    for path in events.iter().filter(|e| is_structural(e)).flat_map(|e| &e.paths) {
+        let Some(rel) = relative(roots, path).filter(|rel| !rel.is_empty()) else { continue };
+        match git_dir_owner(&rel) {
+            Some(owner) => {
+                fs.git_dir_changed(owner);
+            }
+            None => lost |= fs.kind(&rel) == Kind::Dir,
+        }
+    }
     Outcome::Rescan { lost }
 }
 
@@ -1426,9 +1442,8 @@ pub(crate) fn translate(events: &[DebouncedEvent], roots: &[PathBuf], fs: &mut i
             if let Some(owner) = git_dir_owner(&rel)
                 && (owner.is_empty() || !fs.is_ignored(owner, true))
             {
-                let exclude = !removed && fs.git_dir_created(owner);
                 let boundary = !rel.ends_with("/info") && fs.is_known_dir(owner);
-                if exclude || boundary {
+                if boundary || (!removed && fs.git_dir_changed(owner)) {
                     return rescan(events, roots, fs);
                 }
             }
@@ -1744,7 +1759,7 @@ mod tests {
             }
             files
         }
-        fn git_dir_created(&mut self, owner: &str) -> bool {
+        fn git_dir_changed(&mut self, owner: &str) -> bool {
             if self.known.contains(owner) {
                 self.log.push(format!("git {owner}"));
             }
@@ -2063,7 +2078,13 @@ mod tests {
         let mut fs =
             FakeFs::default().known("").with(".git/info/exclude", Kind::File).ignore(".git").ignore(".git/info");
         assert_eq!(run(&[ev(CREATE_DIR, &[".git/info"])], &mut fs), Outcome::Rescan { lost: false });
+        fs.log.dedup(); // watching it twice does no harm
         assert_eq!(fs.log, vec!["git "]);
+        // Whatever starts the walk, every `.git` in the batch counts.
+        let mut fs = FakeFs::default().known("").known("a").known("b").ignore("a/.git").ignore("b/.git");
+        let batch = [ev(DATA, &[".gitignore"]), ev(REMOVE, &["a/.git"]), ev(RENAME_TO, &["b/.git"])];
+        assert_eq!(run(&batch, &mut fs), Outcome::Rescan { lost: false });
+        assert_eq!(fs.log, vec!["git a", "git b"]);
         // `.git/info` itself (seen in recursive mode), and not for removals or `.git` in an ignored directory.
         let mut fs = FakeFs::default().known("a").known("build").ignore("build").ignore("a/.git/info");
         changes(
