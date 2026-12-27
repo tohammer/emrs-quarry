@@ -250,9 +250,9 @@ For each file block with switched-on matches, in buffer order:
    `before-save-hook` and `require-final-newline` bound to nil, the
    user's decision, so a formatter or whitespace cleanup on save does not
    change other lines; `after-save-hook` and the rest of `save-buffer`
-   stay. Its changes run in a change group: when they or the saving fail
-   or are stopped before the file is written, the change group is
-   cancelled and the buffer is unmodified again, and the file's lines
+   stay. When its changes or the saving fail
+   or are stopped before the file is written, the old text is put back
+   and the buffer is unmodified again, and the file's lines
    are rejected with the error message, or "stopped". A temporary buffer
    is encoded and written as bytes, with no
    `write-region-annotate-functions` or format, into a new file in the
@@ -343,6 +343,7 @@ about 13 s without; the backlog records it.)
 | A hook fails or quits after a visiting buffer's file was written (added after the second review) | the lines count as applied; the error is shown, a quit stops after this file |
 | A save hook adds a character that the encoding of the visiting buffer cannot hold (added on 2026-12-27) | nothing is written, the buffer is as before; its lines are rejected: "a save hook added a character that CODING cannot encode: C" |
 | After saving, a visiting buffer's file holds other text than the buffer (added on 2026-12-27) | its lines are rejected with that reason; the file is left, and the buffer keeps the changes, modified, with a warning |
+| A save hook kills the visiting buffer or leaves another buffer current (added on 2026-12-27) | no other buffer changes; the saving goes on in the visiting buffer, or ends when that was killed: the lines then count as applied when the file has the new text, else they are rejected with "a hook killed the buffer" or the hook's error, with a warning when the file has neither the old nor the new text |
 | Another Emacs holds the file's lock (added after the second review) | `ask-user-about-lock` asks once; an answer that refuses rejects the file's lines, `C-g` stops; nothing is written either way |
 | A module older than this feature | it ignores `:replace`; the rebuild message below |
 

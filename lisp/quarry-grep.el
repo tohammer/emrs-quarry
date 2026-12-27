@@ -322,6 +322,18 @@ module that is loaded has no grep service."
 
 ;;;; Buffer state
 
+(defmacro quarry-grep--staying (&rest body)
+  "Evaluate BODY, return its value and stay in the current buffer.
+Hooks and questions that BODY runs can leave another buffer current, and
+what follows would then change that one.  Signal an error when they
+killed the buffer."
+  (declare (indent 0) (debug t))
+  (let ((buffer (make-symbol "buffer")))
+    `(let ((,buffer (current-buffer)))
+       (prog1 (save-current-buffer ,@body)
+         (unless (eq (current-buffer) ,buffer)
+           (error "a hook killed the buffer"))))))
+
 (defvar-local quarry-grep--current nil
   "The search this buffer shows, a `quarry-grep--search', or nil.")
 
@@ -1155,7 +1167,7 @@ far goes to the other list.  The lists change only when nothing can
 stop the search from starting any more."
   (quarry-grep--check-not-editing)
   ;; First, so that a missing module leaves the buffer as it is.
-  (let ((instance (quarry-grep--ensure-instance))
+  (let ((instance (quarry-grep--staying (quarry-grep--ensure-instance)))
         (buffer (current-buffer))
         (serial (cl-incf quarry-grep--serial-counter))
         (off (- quarry-grep--replace-total quarry-grep--replace-on))
@@ -2688,8 +2700,10 @@ markers in the rest of the line, point among them, stay with their text."
                     (aref new (- new-length suffix 1))))
       (cl-incf suffix))
     (goto-char (+ start prefix))
-    (delete-region (point) (+ start (- old-length suffix)))
-    (insert (substring new prefix (- new-length suffix)))))
+    (quarry-grep--staying
+      (delete-region (point) (+ start (- old-length suffix))))
+    (quarry-grep--staying
+      (insert (substring new prefix (- new-length suffix))))))
 
 (defun quarry-grep--line-is-p (text)
   "Return non-nil when the line at point, its start, is TEXT for the search.
@@ -3006,21 +3020,47 @@ Setting the flag locks the file, which asks when the file was changed."
   (let ((buffer-file-truename nil))
     (set-buffer-modified-p t)))
 
-(defun quarry-grep--roll-back (group text undo)
-  "Undo the change group GROUP; the current buffer then holds TEXT, unmodified.
-UNDO is the value `buffer-undo-list' had before GROUP.  What was changed
-without undo, as a hook can, is reset from TEXT."
-  (let ((inhibit-read-only t))
-    (ignore-errors (cancel-change-group group))
-    (save-restriction
-      (widen)
-      (unless (string= (buffer-substring-no-properties (point-min) (point-max)) text)
-        (save-excursion
-          (let ((buffer-undo-list t))
-            (quarry-grep--replace-text
-             (point-min) (buffer-substring-no-properties (point-min) (point-max)) text)))))
-    (setq buffer-undo-list undo)
-    (restore-buffer-modified-p nil)))
+(defun quarry-grep--roll-back (lines text undo)
+  "Give the current buffer, where LINES were replaced, the old TEXT, unmodified.
+UNDO is the value `buffer-undo-list' had before.  The undo list is not
+used: it can miss what a hook changed, and undoing goes on in another
+buffer when a change hook leaves one current."
+  (let ((inhibit-read-only t)
+        (buffer-undo-list t))
+    ;; Line by line first, so that markers between them stay.
+    (quarry-grep--replace-lines
+     (mapcar (pcase-lambda (`(,bol ,n ,old ,new)) (list bol n new old)) lines))
+    (save-excursion
+      (save-restriction
+        (widen)
+        (let ((now (buffer-substring-no-properties (point-min) (point-max))))
+          (unless (string= now text)
+            (quarry-grep--replace-text (point-min) now text))))))
+  (setq buffer-undo-list undo)
+  (restore-buffer-modified-p nil))
+
+(defun quarry-grep--guard-hook (hook check)
+  "Let HOOK, which `save-buffer' runs before it writes, harm no other buffer.
+`save-buffer' goes on in the buffer that is current after the functions
+of HOOK, also when they killed the one it saves.  So one function runs
+them instead: the saved buffer is current again afterwards, or an error
+ends the saving.  It calls CHECK when none of them wrote the file.
+HOOK is as before once it runs.  Return a function for the case that it
+did not, which also makes it as before."
+  (let* ((local (local-variable-p hook))
+         (functions (symbol-value hook))
+         (guard nil)
+         (restore (lambda ()
+                    (when (eq (car-safe (symbol-value hook)) guard)
+                      (if local
+                          (set hook functions)
+                        (kill-local-variable hook))))))
+    (setq guard (lambda ()
+                  (funcall restore)
+                  (or (quarry-grep--staying (run-hook-with-args-until-success hook))
+                      (funcall check))))
+    (set (make-local-variable hook) (list guard))
+    restore))
 
 (defun quarry-grep--replace-in-buffer (lines)
   "Replace LINES in the current buffer, which visits a file, and save it.
@@ -3038,6 +3078,8 @@ error or `quit' is signalled.  So is an error when a save hook added
 text that the encoding cannot hold.  When the file was written but does
 not hold the buffer, an error is signalled too, but the file is left as
 it is, and the buffer keeps the changes, modified, with a warning.
+When a hook killed the buffer, the content of the file alone decides.
+No other buffer changes, whichever a hook leaves current.
 Once the file was written with the text of the buffer, the changes
 stay: an error after it, as in `after-save-hook', is shown as a
 message, and a `quit' is kept in `quit-flag' for the caller."
@@ -3065,7 +3107,10 @@ message, and a `quit' is kept in `quit-flag' for the caller."
                                      lines))))
       (make-list (length lines) reason)))
    (t
-    (let* ((coding (quarry-grep--save-coding))
+    (let* ((buffer (current-buffer))
+           (name (buffer-name))
+           (multibyte enable-multibyte-characters)
+           (coding (quarry-grep--save-coding))
            (undo buffer-undo-list)
            (text (save-restriction
                    (widen)
@@ -3084,9 +3129,10 @@ message, and a `quit' is kept in `quit-flag' for the caller."
                          (setq saved t)
                          (setq quarry-grep--own-write
                                (cons before (quarry-grep--file-mtime file)))
-                         ;; It was `undecided' for ASCII only.
-                         (setq buffer-file-coding-system coding)))
-           ;; Last of the functions that can still change the buffer.
+                         (when (buffer-live-p buffer)
+                           ;; It was `undecided' for ASCII only.
+                           (setq buffer-file-coding-system coding))))
+           ;; After the functions that can still change the buffer.
            (check-text (lambda ()
                          (when-let* ((pos (quarry-grep--unencodable-position coding)))
                            (error "a save hook added a character that %s cannot encode: %c"
@@ -3097,6 +3143,15 @@ message, and a `quit' is kept in `quit-flag' for the caller."
                             (if (quarry-grep--saved-p file coding)
                                 (funcall note-saved)
                               (error "%s" quarry-grep--saved-other)))))
+           ;; For a killed buffer: whether the file has the new text.
+           (written (lambda ()
+                      (with-temp-buffer
+                        (set-buffer-multibyte multibyte)
+                        (let ((inhibit-modification-hooks t))
+                          (insert text)
+                          (quarry-grep--replace-lines lines))
+                        (quarry-grep--saved-p file coding))))
+           (restore-hooks nil)
            (done nil))
       (unwind-protect
           (progn
@@ -3107,7 +3162,10 @@ message, and a `quit' is kept in `quit-flag' for the caller."
               (when (memq nil results)
                 ;; So the `let' below is for this buffer only.
                 (make-local-variable 'save-buffer-coding-system)
-                (add-hook 'write-file-functions check-text 100 t)
+                ;; All that `save-buffer' runs before it writes.
+                (dolist (hook '(write-contents-functions local-write-file-hooks
+                                                         write-file-functions))
+                  (push (quarry-grep--guard-hook hook check-text) restore-hooks))
                 (add-hook 'after-save-hook check-saved -100 t)
                 (condition-case err
                     (let ((inhibit-quit nil)
@@ -3120,47 +3178,58 @@ message, and a `quit' is kept in `quit-flag' for the caller."
                           (save-buffer-coding-system coding))
                       (save-buffer))
                   ((quit error) (setq failure err)))
+                (when (buffer-live-p buffer)
+                  (set-buffer buffer))
                 (cond
                  (saved)
                  ;; A function of `write-contents-functions' or
                  ;; `write-file-functions' that wrote the file and then
                  ;; signalled: `save-buffer' did not finish, but the file
                  ;; holds the buffer.
-                 ((quarry-grep--saved-p file coding)
+                 ((if (buffer-live-p buffer)
+                      (quarry-grep--saved-p file coding)
+                    (funcall written))
                   (funcall note-saved)
-                  (set-visited-file-modtime)
-                  (set-buffer-modified-p nil))
+                  (when (buffer-live-p buffer)
+                    (set-visited-file-modtime)
+                    (set-buffer-modified-p nil)))
                  (t
                   (unless failure
                     (setq failure (list 'error quarry-grep--saved-other)))
                   (if (equal (ignore-errors (quarry-grep--file-bytes file)) old)
                       ;; Not written, or a backup by renaming was undone
                       ;; after `save-buffer' noted another time.
-                      (set-visited-file-modtime)
+                      (when (buffer-live-p buffer)
+                        (set-visited-file-modtime))
                     ;; Written in part, or with other text by a hook or
                     ;; another program.  That may exist nowhere else.
                     (setq done t)
-                    (quarry-grep--set-modified)
+                    (when (buffer-live-p buffer)
+                      (quarry-grep--set-modified))
                     (display-warning
                      'quarry
-                     (format "Saving %s failed (%s): the file was changed, and the buffer %s keeps its text, unsaved"
-                             file (error-message-string failure) (buffer-name))
+                     (format (if (buffer-live-p buffer)
+                                 "Saving %s failed (%s): the file was changed, and the buffer %s keeps its text, unsaved"
+                               "Saving %s failed (%s): the file was changed, and its buffer %s was killed")
+                             file (error-message-string failure) name)
                      :error))
                   (signal (car failure) (cdr failure))))
                 (pcase (car failure)
                   ('nil)
                   ('quit (setq quit-flag t))
                   (_ (message "Error after saving %s: %s"
-                              (buffer-name) (error-message-string failure)))))
+                              name (error-message-string failure)))))
               (setq done t)
               results))
-        (remove-hook 'write-file-functions check-text t)
-        (remove-hook 'after-save-hook check-saved t)
-        (if done
-            (progn
-              (accept-change-group group)
-              (undo-amalgamate-change-group group))
-          (quarry-grep--roll-back group text undo)))))))
+        (when (buffer-live-p buffer)
+          (with-current-buffer buffer
+            (mapc #'funcall restore-hooks)
+            (remove-hook 'after-save-hook check-saved t)
+            (if done
+                (progn
+                  (accept-change-group group)
+                  (undo-amalgamate-change-group group))
+              (quarry-grep--roll-back lines text undo)))))))))
 
 (defun quarry-grep--replace-in-file (file lines)
   "Replace LINES in FILE; return the result of each line.

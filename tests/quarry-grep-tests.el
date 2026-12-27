@@ -5268,6 +5268,215 @@ Either file and buffer are as before, or the buffer is kept, modified."
                 (should (equal (quarry-test-grep--bytes dir "x.txt") text))
                 (should (equal buffer-undo-list before))))))))))
 
+(defun quarry-test-grep--buffer-state (buffer)
+  "Return what saving another buffer must not change in BUFFER."
+  (with-current-buffer buffer
+    (list (buffer-string) (buffer-modified-p) (point) (copy-tree buffer-undo-list)
+          buffer-file-name buffer-file-coding-system (visited-file-modtime)
+          (local-variable-p 'save-buffer-coding-system)
+          write-contents-functions write-file-functions after-save-hook
+          (file-exists-p buffer-auto-save-file-name))))
+
+(defun quarry-test-grep--replace-with-buffer-hook (hook action write end)
+  "Replace in an open file whose HOOK does ACTION, WRITE and END.
+ACTION is `kill', `switch' (to another buffer) or `both'.  WRITE is a
+string to write to the file before, or nil.  END is what the function
+returns, or `error' or `quit' to signal that.  Return (RESULT BYTES TEXT
+WARNINGS): TEXT is that of the buffer, `modified' when it is, `killed'
+when it does not live.  Check that the other buffer, which has unsaved
+text, stays as it was."
+  (quarry-test-grep--with-tree (dir '(("x.txt" . "one\nfoo\n") ("other.txt" . "other\n")))
+    (let* ((make-backup-files nil)
+           (file (expand-file-name "x.txt" dir))
+           (other (find-file-noselect (expand-file-name "other.txt" dir)))
+           (saves 0)
+           (warnings nil)
+           (buffer (find-file-noselect file))
+           state result)
+      (unwind-protect
+          (progn
+            (with-current-buffer other
+              (setq buffer-file-coding-system 'latin-1-unix)
+              (add-hook 'after-save-hook (lambda () (cl-incf saves)) nil t)
+              (goto-char (point-max))
+              (insert "unsaved foo\n")
+              (auto-save-mode 1)
+              (let ((inhibit-message t)) (do-auto-save t t)))
+            (setq state (quarry-test-grep--buffer-state other))
+            (with-current-buffer buffer
+              (do-auto-save t t)
+              (add-hook hook
+                        (lambda ()
+                          (when write
+                            ;; As a save does: the buffer is unmodified then.
+                            (write-region write nil file nil t))
+                          (when (memq action '(kill both))
+                            (set-buffer-modified-p nil)
+                            (kill-buffer buffer))
+                          (when (memq action '(switch both))
+                            (set-buffer other))
+                          (pcase end
+                            ('error (error "Boom"))
+                            ('quit (signal 'quit nil))
+                            (_ end)))
+                        nil t))
+            ;; The worst buffer to be in.
+            (with-current-buffer other
+              (cl-letf (((symbol-function 'display-warning)
+                         (lambda (_type message &rest _) (push message warnings))))
+                (let ((inhibit-quit t))
+                  (setq result (condition-case nil
+                                   (car (quarry-grep--replace-in-file
+                                         file '((nil 2 "foo" "bar"))))
+                                 (quit 'quit)))
+                  (when quit-flag
+                    (setq quit-flag nil
+                          result 'quit-after))))
+              (should (eq (current-buffer) other)))
+            (should (equal (quarry-test-grep--buffer-state other) state))
+            (should (= saves 0))
+            (should (equal (quarry-test-grep--bytes dir "other.txt") "other\n"))
+            (list result
+                  (quarry-test-grep--bytes dir "x.txt")
+                  (cond ((not (buffer-live-p buffer)) 'killed)
+                        ((buffer-modified-p buffer) 'modified)
+                        (t (with-current-buffer buffer
+                             (should (verify-visited-file-modtime))
+                             (buffer-string))))
+                  (length warnings)))
+        (dolist (buffer (list buffer other))
+          (when (buffer-live-p buffer)
+            (with-current-buffer buffer
+              (delete-auto-save-file-if-necessary t)
+              (set-buffer-modified-p nil)
+              (kill-buffer buffer))))))))
+
+(ert-deftest quarry-test-grep-replace-apply-hook-leaves-buffer ()
+  "A save hook that kills the buffer or leaves another current harms no other."
+  (let ((old "one\nfoo\n")
+        (new "one\nbar\n")
+        (killed "a hook killed the buffer")
+        (other "after saving, the file holds other text than the buffer"))
+    (dolist (hook '(write-contents-functions write-file-functions))
+      (pcase-dolist
+          (`(,action ,write ,end . ,expected)
+           `(;; Not written by the hook.
+             (switch nil nil nil ,new ,new 0)
+             (switch nil t ,other ,old ,old 0)
+             (switch nil error "Boom" ,old ,old 0)
+             (switch nil quit quit ,old ,old 0)
+             (kill nil nil ,killed ,old killed 0)
+             (kill nil t ,killed ,old killed 0)
+             (kill nil error "Boom" ,old killed 0)
+             (kill nil quit quit ,old killed 0)
+             (both nil nil ,killed ,old killed 0)
+             (both nil t ,killed ,old killed 0)
+             (both nil error "Boom" ,old killed 0)
+             (both nil quit quit ,old killed 0)
+             ;; Written by the hook, as the buffer is.
+             (switch ,new t nil ,new ,new 0)
+             (switch ,new error nil ,new ,new 0)
+             (switch ,new quit quit-after ,new ,new 0)
+             (both ,new t nil ,new killed 0)
+             (both ,new error nil ,new killed 0)
+             (both ,new quit quit-after ,new killed 0)
+             ;; With other text: it is left, and told.
+             (switch "z" t ,other "z" modified 1)
+             (switch "z" error "Boom" "z" modified 1)
+             (kill "z" t ,killed "z" killed 1)
+             (both "z" error "Boom" "z" killed 1)
+             (both "z" quit quit "z" killed 1)))
+        (should (equal (list hook action write end
+                             (quarry-test-grep--replace-with-buffer-hook hook action write end))
+                       (list hook action write end expected)))))
+    ;; After the file was written.
+    (pcase-dolist (`(,action ,end . ,expected)
+                   `((switch nil nil ,new ,new 0)
+                     (kill nil nil ,new killed 0)
+                     (both error nil ,new killed 0)
+                     (both quit quit-after ,new killed 0)))
+      (should (equal (list action end (quarry-test-grep--replace-with-buffer-hook
+                                       'after-save-hook action nil end))
+                     (list action end expected))))))
+
+(ert-deftest quarry-test-grep-replace-apply-save-hooks-stay ()
+  "The save hooks are the user's again after a replace; one can remove itself."
+  (quarry-test-grep--with-tree (dir '(("x.txt" . "foo\n")))
+    (let ((make-backup-files nil)
+          (calls nil))
+      (with-current-buffer (find-file-noselect (expand-file-name "x.txt" dir))
+        (letrec ((once (lambda ()
+                         (push 'once calls)
+                         (remove-hook 'write-file-functions once t)
+                         nil))
+                 (always (lambda () (push 'always calls) nil)))
+          (add-hook 'write-file-functions once nil t)
+          (add-hook 'write-file-functions always 50 t)
+          (dolist (lines '(((nil 1 "foo" "bar")) ((nil 1 "bar" "baz"))))
+            (should (equal (quarry-grep--replace-in-file buffer-file-name lines) '(nil))))
+          (should (equal (nreverse calls) '(once always always)))
+          (should (equal write-file-functions (list t always)))
+          (should-not (local-variable-p 'write-contents-functions))
+          (should-not (local-variable-p 'after-save-hook))
+          ;; Not run: rejected before.
+          (should (quarry-grep--replace-in-file buffer-file-name '((nil 1 "foo" "bar"))))
+          (should (equal write-file-functions (list t always))))))))
+
+(ert-deftest quarry-test-grep-replace-apply-change-hook-leaves-buffer ()
+  "A change hook that kills the buffer or leaves another current harms no other."
+  (dolist (kill '(nil t))
+    (quarry-test-grep--with-tree (dir '(("x.txt" . "foo\nfoo\n")))
+      (let* ((make-backup-files nil)
+             (file (expand-file-name "x.txt" dir))
+             (buffer (find-file-noselect file)))
+        (with-temp-buffer
+          (insert "foo\nfoo\n")
+          (let ((other (current-buffer)))
+            (with-current-buffer buffer
+              (add-hook 'after-change-functions
+                        (lambda (&rest _)
+                          (when kill
+                            (set-buffer-modified-p nil)
+                            (kill-buffer buffer))
+                          (set-buffer other))
+                        nil t))
+            (let ((result (quarry-grep--replace-in-file
+                           file '((nil 1 "foo" "bar") (nil 2 "foo" "bar")))))
+              (should (equal (buffer-string) "foo\nfoo\n"))
+              (should (equal (list kill (car result) (quarry-test-grep--bytes dir "x.txt"))
+                             (if kill
+                                 (list kill "a hook killed the buffer" "foo\nfoo\n")
+                               (list kill nil "bar\nbar\n")))))
+            ;; Also when the changes are undone.
+            (unless kill
+              (with-current-buffer buffer
+                (add-hook 'write-file-functions (lambda () (error "Boom")) nil t))
+              (should (equal (quarry-grep--replace-in-file
+                              file '((nil 1 "bar" "foo") (nil 2 "bar" "foo")))
+                             '("Boom" "Boom")))
+              (should (equal (buffer-string) "foo\nfoo\n"))
+              (should (equal (with-current-buffer buffer (buffer-string))
+                             "bar\nbar\n")))))))))
+
+(ert-deftest quarry-test-grep-search-killed-while-starting ()
+  "Killing the result buffer while the module loads erases no other buffer."
+  (quarry-test-grep--with-tree (dir)
+    (quarry-test-grep--search dir)
+    (with-temp-buffer
+      (insert "other")
+      (let ((other (current-buffer))
+            (ensure (symbol-function 'quarry-grep--ensure-instance)))
+        (with-current-buffer (quarry-test-grep--buffer)
+          (cl-letf (((symbol-function 'quarry-grep--ensure-instance)
+                     (lambda ()
+                       (prog1 (funcall ensure)
+                         ;; As in a question about installing it.
+                         (kill-buffer)
+                         (set-buffer other)))))
+            (should-error (quarry-grep-rerun))))
+        (should (equal (buffer-string) "other"))
+        (should-not (local-variable-p 'quarry-grep--current))))))
+
 (ert-deftest quarry-test-grep-replace-apply-disk-full-with-backup ()
   "After a failed save whose backup by renaming was undone, the buffer is up to date."
   (quarry-test-grep--with-tree (dir '(("x.txt" . "foo\ny\n")))
