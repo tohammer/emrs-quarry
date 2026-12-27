@@ -121,7 +121,9 @@ produce a full rescan instead.
 
 A symbolic link to a file is an entry, but a change of its target makes no
 event at the link. The watcher keeps the set of links and looks at all of
-them, at most every 100 ms, after any change. A target that is not
+them 100 ms after any change. After a look it rests 20 times as long as
+the look took, so that a tree with many links costs at most a twentieth
+of a core while files keep changing. A target that is not
 watched is therefore noticed only with the next change below the root, or
 the next walk.
 

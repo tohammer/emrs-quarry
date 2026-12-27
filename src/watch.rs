@@ -64,8 +64,8 @@
 //!
 //! **Symbolic links.** A link to a file is an entry, so it comes and goes with its target, for which there is no
 //! event at the link's path. The watcher keeps the set of links that walks and events met and looks at all of them
-//! shortly after any change ([`Shared::check_links`]), at most every [`LINK_DELAY`]; that covers links to links and
-//! targets reached through linked directories. A target that is not watched (outside the root, or excluded) makes no
+//! shortly after any change ([`Shared::check_links`], [`LinkTimer`]); that covers links to links and targets reached
+//! through linked directories. A target that is not watched (outside the root, or excluded) makes no
 //! event: its link is corrected at the next change somewhere below the root, or at the next full walk.
 //!
 //! **Full rescans.** A change to `.gitignore`, `.ignore` or `.git/info/exclude` in a directory that is not
@@ -102,6 +102,10 @@ const DEBOUNCE: Duration = Duration::from_millis(100);
 
 /// How long after a change the symbolic links are looked at, together for all changes in between.
 const LINK_DELAY: Duration = Duration::from_millis(100);
+
+/// The watcher rests this many times as long as the last look at the links took before the next one, so that many
+/// links and continuing changes do not keep a core busy.
+const LINK_REST: u32 = 20;
 
 /// How long a request waits for the look at the root's path (see [`Looks`]).
 const LOOK_WAIT: Duration = Duration::from_millis(200);
@@ -748,11 +752,11 @@ impl Shared {
         let mut changes = Vec::new();
         for (rel, meeting, listed) in links {
             let abs = self.abs(&rel);
-            let is_link = std::fs::symlink_metadata(&abs).is_ok_and(|m| m.is_symlink());
             let is_file = std::fs::metadata(&abs).is_ok_and(|m| m.is_file());
-            if is_link && listed == Some(is_file) {
+            if listed == Some(is_file) {
                 continue;
             }
+            let is_link = std::fs::symlink_metadata(&abs).is_ok_and(|m| m.is_symlink());
             let forget = !is_link || (is_file && rules.is_ignored(&rel, false));
             self.with_state(|st| {
                 if let Some(link) = st.links.get_mut(&rel).filter(|link| link.meeting == meeting) {
@@ -1034,6 +1038,32 @@ impl Drop for Watcher {
     }
 }
 
+/// When to look at the symbolic links.
+#[derive(Default)]
+struct LinkTimer {
+    due: Option<Instant>,
+    /// Not before this.
+    rested: Option<Instant>,
+}
+
+impl LinkTimer {
+    /// Something changed that may have touched a target.
+    fn changed(&mut self, now: Instant) {
+        let due = now + LINK_DELAY;
+        self.due.get_or_insert(self.rested.map_or(due, |rested| due.max(rested)));
+    }
+
+    /// Whether to look now.
+    fn is_due(&self, now: Instant) -> bool {
+        self.due.is_some_and(|due| due <= now)
+    }
+
+    fn looked(&mut self, begin: Instant, end: Instant) {
+        self.due = None;
+        self.rested = Some(end + (end - begin) * LINK_REST);
+    }
+}
+
 /// The watcher thread.
 fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
     let mut rules = IgnoreRules::new(&config);
@@ -1048,19 +1078,19 @@ fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
     };
     // A message taken from the channel while collecting removals, handled next.
     let mut next: Option<Msg> = None;
-    // When to look at the symbolic links, after a change that may have touched a target.
-    let mut links_due: Option<Instant> = None;
+    let mut links = LinkTimer::default();
     loop {
-        if links_due.is_some_and(|due| due <= Instant::now()) {
-            links_due = None;
+        let begin = Instant::now();
+        if links.is_due(begin) {
             let backend = shared.backend_number();
             refresh_rules(&mut rules);
             let changes = shared.check_links(&mut rules);
+            links.looked(begin, Instant::now());
             if !changes.is_empty() && shared.is_active() {
                 (shared.sink)(Output::Changes { backend, changes });
             }
         }
-        let received = match (next.take(), links_due) {
+        let received = match (next.take(), links.due) {
             (Some(msg), _) => Ok(msg),
             (None, None) => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
             (None, Some(due)) => rx.recv_timeout(due.saturating_duration_since(Instant::now())),
@@ -1114,7 +1144,7 @@ fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
                 let mut fs = disk_fs(&mut rules);
                 let changes = translate_removed(&paths, &roots, &mut fs);
                 fs.meet_links();
-                links_due.get_or_insert_with(|| Instant::now() + LINK_DELAY);
+                links.changed(Instant::now());
                 if !changes.is_empty() && !shared.closed.load(Ordering::Relaxed) {
                     (shared.sink)(Output::Changes { backend: number, changes });
                 }
@@ -1129,7 +1159,7 @@ fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
                 let outcome = translate(&events, &roots, &mut fs);
                 fs.meet_links();
                 if events.iter().any(is_structural) {
-                    links_due.get_or_insert_with(|| Instant::now() + LINK_DELAY);
+                    links.changed(Instant::now());
                 }
                 match outcome {
                     Outcome::Rescan { lost } => {
@@ -1963,6 +1993,26 @@ mod tests {
         assert_eq!(git_dir_owner("a.git"), None);
         assert_eq!(git_dir_owner("a/x.git/info"), None);
         assert_eq!(git_dir_owner(".git/info"), Some(""));
+    }
+
+    /// After a slow look at the links the next one waits, unless nothing happened for a while.
+    #[test]
+    fn looks_at_links_rest_after_slow_ones() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut timer = LinkTimer::default();
+        assert!(!timer.is_due(at(1000)));
+        timer.changed(at(0));
+        timer.changed(at(50));
+        assert!(!timer.is_due(at(99)) && timer.is_due(at(100)));
+        timer.looked(at(100), at(200));
+        assert!(!timer.is_due(at(9000)));
+        // A change right after it waits 20 times the 100 ms it took, a later one only as usual.
+        timer.changed(at(210));
+        assert!(!timer.is_due(at(2199)) && timer.is_due(at(2200)));
+        timer.looked(at(2200), at(2201));
+        timer.changed(at(5000));
+        assert!(!timer.is_due(at(5099)) && timer.is_due(at(5100)));
     }
 
     fn quiet_watcher(root: &Path) -> Watcher {
