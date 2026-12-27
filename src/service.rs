@@ -1873,6 +1873,37 @@ mod tests {
         assert_eq!(view_paths(&mut host), set(&["keep"]));
     }
 
+    /// Links that a new ignore rule hides stay out, although they are looked at while the walk with that rule runs.
+    #[cfg(unix)]
+    #[test]
+    fn watch_links_hidden_by_a_new_rule_during_walk() {
+        use std::os::unix::fs::symlink;
+        for looked_at in [false, true] {
+            let t = tree(&["target", "mods/bin/file"]);
+            let r = t.path();
+            symlink("../../target", r.join("mods/bin/listed")).unwrap();
+            symlink("../../later", r.join("mods/bin/dangling")).unwrap();
+            let probe = hook::install(r);
+            let mut host = started(r);
+            if looked_at {
+                write(r, "marker");
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            probe.hold();
+            std::fs::write(r.join(".gitignore"), "mods/\n").unwrap();
+            assert!(probe.wait_reached(2));
+            write(r, "later");
+            eventually("the new target is listed", || view_paths(&mut host).contains("later"));
+            // The links are looked at 100 ms after a change.
+            std::thread::sleep(Duration::from_millis(500));
+            probe.release();
+            eventually("the walk is done", || status(&mut host).walks == 2);
+            let mut want = set(&[".gitignore", "later", "target"]);
+            want.extend(looked_at.then(|| "marker".to_string()));
+            assert_eq!(view_paths(&mut host), want, "looked at before: {looked_at}");
+        }
+    }
+
     /// A file replaced by a directory of the same name is no entry any more, also when the directory is there
     /// before the removal is handled.
     #[test]

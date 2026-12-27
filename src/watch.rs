@@ -609,8 +609,9 @@ impl Shared {
     }
 
     /// Looks at every symbolic link and returns the changes of those that lead to a file now and did not, or the
-    /// other way round.
-    fn check_links(&self) -> Vec<Change> {
+    /// other way round. A link that `rules` exclude is forgotten: a new ignore rule can hide one that the walk
+    /// applying the rule, still running, has not dropped yet.
+    fn check_links(&self, rules: &mut IgnoreRules) -> Vec<Change> {
         let links: Vec<(String, u64, Option<bool>)> =
             lock(&self.state).links.iter().map(|(rel, link)| (rel.clone(), link.meeting, link.listed)).collect();
         let mut changes = Vec::new();
@@ -621,17 +622,18 @@ impl Shared {
             if is_link && listed == Some(is_file) {
                 continue;
             }
+            let forget = !is_link || (is_file && rules.is_ignored(&rel, false));
             self.with_state(|st| {
                 if let Some(link) = st.links.get_mut(&rel).filter(|link| link.meeting == meeting) {
                     link.listed = Some(is_file);
-                    if !is_link {
+                    if forget {
                         st.links.remove(&rel);
                     }
                 }
                 Ok(())
             });
             // What became of a path that is no link any more, its own events tell.
-            if is_link {
+            if !forget {
                 changes.push(if is_file { Change::Add(rel) } else { Change::Remove(rel) });
             }
         }
@@ -893,6 +895,14 @@ impl Drop for Watcher {
 fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
     let mut rules = IgnoreRules::new(&config);
     let mut walks = shared.walks.load(Ordering::Relaxed);
+    // The rule cache is cleared at every full walk.
+    let mut refresh_rules = |rules: &mut IgnoreRules| {
+        let now = shared.walks.load(Ordering::Relaxed);
+        if now != walks {
+            rules.clear();
+            walks = now;
+        }
+    };
     // A message taken from the channel while collecting removals, handled next.
     let mut next: Option<Msg> = None;
     // When to look at the symbolic links, after a change that may have touched a target.
@@ -901,7 +911,8 @@ fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
         if links_due.is_some_and(|due| due <= Instant::now()) {
             links_due = None;
             let backend = shared.backend_number();
-            let changes = shared.check_links();
+            refresh_rules(&mut rules);
+            let changes = shared.check_links(&mut rules);
             if !changes.is_empty() && shared.is_active() {
                 (shared.sink)(Output::Changes { backend, changes });
             }
@@ -923,14 +934,6 @@ fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
         let number = shared.backend_number();
         let disk_fs =
             |rules| DiskFs { shared: &shared, config: &config, rules, backend: number, links: RefCell::default() };
-        // The rule cache is cleared at every full walk.
-        let mut refresh_rules = |rules: &mut IgnoreRules| {
-            let now = shared.walks.load(Ordering::Relaxed);
-            if now != walks {
-                rules.clear();
-                walks = now;
-            }
-        };
         match msg {
             Msg::Prune(stamp) => shared.prune(stamp),
             Msg::Events(Err(errors)) => {
