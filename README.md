@@ -122,21 +122,21 @@ installed versions that are no longer used. The options
 [installer reference](https://github.com/tohammer/emrs/blob/master/docs/user/distributing.md#installer-reference).
 
 **Without Rust.** A recipe that follows `master` always builds. To get
-the download, pin quarry to the commit of a release tag, here `v0.2.0`;
+the download, pin quarry to the commit of a release tag, here `v0.3.0`;
 the Elisp and the module of a release have the same version. emrs needs
 no pin. Update the pin to move to a newer release.
 
 - Doom: add `:pin "<commit>"` to the `package!` form of quarry, where
   `<commit>` is the first field of
-  `git ls-remote https://github.com/tohammer/emrs-quarry refs/tags/v0.2.0`.
+  `git ls-remote https://github.com/tohammer/emrs-quarry refs/tags/v0.3.0`.
   Then run `doom sync`.
 - straight.el without Doom (untested): check out the tag in
   `straight/repos/emrs-quarry/` and run `M-x straight-freeze-versions`
   to keep it.
-- elpaca (untested): add `:tag "v0.2.0"` to the recipe.
+- elpaca (untested): add `:tag "v0.3.0"` to the recipe.
 - package-vc (untested): pass the tag as the second argument,
-  `(package-vc-install '(quarry :url "https://github.com/tohammer/emrs-quarry" :lisp-dir "lisp") "v0.2.0")`.
-- Manual installation: `git checkout v0.2.0` in the clone.
+  `(package-vc-install '(quarry :url "https://github.com/tohammer/emrs-quarry" :lisp-dir "lisp") "v0.3.0")`.
+- Manual installation: `git checkout v0.3.0` in the clone.
 
 (v0.1.0 predates the installer: its README describes how to place the
 module by hand. Tags from v0.2.0 on work as described here.)
