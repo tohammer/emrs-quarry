@@ -139,6 +139,9 @@ found while fixing.
   the next change inside the project.
 - **The exclude file of a linked worktree or submodule is not watched**
   (`quarry-rescan` applies a change; README).
+- **A hanging file system can still block the service** when a walk starts
+  or watches are added. The check of the root at every request no longer
+  does (ADR 0028).
 - **embark, marginalia and vertico are not installed in CI;** the ERT tests
   imitate embark's transformers. Adding embark to
   `tests/install-test-packages.sh` would allow a real test.
