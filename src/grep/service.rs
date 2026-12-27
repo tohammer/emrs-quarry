@@ -847,6 +847,14 @@ mod tests {
             assert_eq!(search("dist"), ["b.zz"], "{rules:?}");
             std::fs::write(t.path().join("dist/.gitignore"), "*\n").unwrap();
             assert_eq!(search("dist"), ["a.txt", "b.zz"], "{rules:?}");
+            // Those between the ignored directory and the searched one apply too.
+            std::fs::create_dir_all(t.path().join("dist/js/sub")).unwrap();
+            std::fs::write(t.path().join("dist/.gitignore"), "a.*\n").unwrap();
+            std::fs::write(t.path().join("dist/js/.gitignore"), "c.*\n").unwrap();
+            for name in ["a.txt", "b.zz", "c.txt"] {
+                std::fs::write(t.path().join("dist/js/sub").join(name), "needle\n").unwrap();
+            }
+            assert_eq!(search("dist/js/sub"), ["b.zz"], "{rules:?}");
         }
     }
 

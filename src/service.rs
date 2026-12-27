@@ -1729,9 +1729,9 @@ mod tests {
     /// for a project whose root it is as for one prompt.
     #[test]
     fn roots_in_an_ignored_directory_keep_their_own_ignore_files() {
-        let t = tree(&["build/proj/a", "build/proj/b.log", "build/proj/c.zz", "build/venv/d", "build/empty/x"]);
+        let t = tree(&["build/proj/a", "build/proj/b.yy", "build/proj/c.zz", "build/venv/d", "build/empty/x"]);
         std::fs::write(t.path().join(".gitignore"), "build/\n*.zz\n").unwrap();
-        std::fs::write(t.path().join("build/proj/.gitignore"), "*.log\n").unwrap();
+        std::fs::write(t.path().join("build/proj/.gitignore"), "*.yy\n").unwrap();
         std::fs::write(t.path().join("build/venv/.gitignore"), "*\n").unwrap();
         std::fs::remove_file(t.path().join("build/empty/x")).unwrap();
         for watch in [true, false] {
@@ -1746,16 +1746,37 @@ mod tests {
                 assert_eq!(view_paths(&mut host), set(want), "{dir}, watch {watch}");
                 if watch && dir != "empty" {
                     // The watcher has the same rules.
-                    write(&r, "new.log");
+                    write(&r, "new.yy");
                     write(&r, "new.zz");
                     let mut want: Vec<&str> = want.iter().copied().chain(["new.zz"]).collect();
-                    want.extend((dir == "venv").then_some("new.log"));
+                    want.extend((dir == "venv").then_some("new.yy"));
                     wait_paths(&mut host, &want);
                 }
-                std::fs::remove_file(r.join("new.log")).ok();
+                std::fs::remove_file(r.join("new.yy")).ok();
                 std::fs::remove_file(r.join("new.zz")).ok();
             }
         }
+        // Below a project in an ignored directory the project's ignore files apply, as in the project's own index.
+        write(t.path(), "build/proj/sub/deep/e");
+        write(t.path(), "build/proj/sub/deep/f.yy");
+        for watch in [true, false] {
+            for (dir, want) in [("sub", ["deep/e"]), ("sub/deep", ["e"])] {
+                let mut a = args(&t.path().join("build/proj").join(dir));
+                a.watch = watch;
+                let mut host = Host::<IndexService>::start(a);
+                indexed_files(&mut host);
+                assert_eq!(view_paths(&mut host), set(&want), "{dir}, watch {watch}");
+                if watch {
+                    let new = t.path().join("build/proj").join(dir);
+                    write(&new, "new.yy");
+                    write(&new, "new");
+                    wait_paths(&mut host, &[want[0], "new"]);
+                    std::fs::remove_file(new.join("new.yy")).unwrap();
+                    std::fs::remove_file(new.join("new")).unwrap();
+                }
+            }
+        }
+        std::fs::remove_dir_all(t.path().join("build/proj/sub")).unwrap();
         // Whether the root is in an ignored directory is looked at for every walk.
         let r = t.path().join("build/proj");
         let mut host = started(&r);

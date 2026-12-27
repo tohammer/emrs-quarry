@@ -42,8 +42,10 @@ the rules:
   outer repository does not list those files at all.
 - Without a repository nothing changes: every directory above counts.
 - When the files above the root hide all of it, as for a project in an
-  ignored `build/`, only those from the root downwards apply. If these hide
-  everything too, like the `*` that build tools and virtual environments
+  ignored `build/`, only those from the topmost ignored directory (here
+  `build/`) downwards apply: so in `build/proj/sub` the files of
+  `build/proj` count, as in the index of that project. If these hide all of
+  the root too, like the `*` that build tools and virtual environments
   write into their directory, none does, the global excludes included. This
   holds for the index, a one-shot walk and grep alike
   (`walk::ignore_files_for`). For the last two, where somebody named the
@@ -63,7 +65,9 @@ in the walk of grep and in the watcher.
 - On random trees the result is that of `git ls-files -co
   --exclude-standard`, repositories inside included, and without a
   repository that of the `ignore` crate; two Rust tests compare them
-  (`QUARRY_RANDOM_TREES=3000` for more trees).
+  (`QUARRY_RANDOM_TREES=3000` for more trees). A third checks that in an
+  ignored directory, a directory gets the files that the index of any
+  directory above it has there.
 - `git init`, or removing `.git`, changes which files apply, so the watcher
   answers a `.git` that appears or goes with a full rescan, and looks again
   at one that is not complete yet.

@@ -335,9 +335,11 @@ Candidates are relative to the directory; the query syntax is the same.
   seconds. `C-g` ends the walk.
 - In a directory whose files are all ignored, such as `dist/` with `dist/`
   or `dist/*` in `.gitignore`, the ignore files above it do not apply; its
-  own do, unless they ignore everything too (`*`). Your global excludes and
-  `quarry-ignores` still apply. The rules stay when something in the
-  directory is not ignored (`!dist/.gitkeep`).
+  own do, unless they ignore everything too (`*`). Further down, those
+  from the ignored directory on apply: in `build/proj/src` that of
+  `build/proj`. Your global excludes and `quarry-ignores` still apply. The
+  rules stay when something in the directory is not ignored
+  (`!dist/.gitkeep`).
 
 The plain prompt waits up to a second for the first files and then shows
 what was found by then. The consult prompt fills as the walk goes on.
@@ -387,8 +389,8 @@ Compared with `project-files`:
   below your home directory, and a repository inside the project has
   rules of its own. Without a repository those of all directories above
   the root apply (above its target, if the root is a symbolic link).
-  Those above a project that they ignore completely, such as one in
-  `build/`, do not apply.
+  For a project that they ignore completely, such as one in `build/`,
+  those above the ignored directory do not apply.
 - In a linked worktree or a submodule the `info/exclude` of its git
   directory applies. That file is not watched: after changing it, or an
   ignore file above the root, run `quarry-rescan`.
