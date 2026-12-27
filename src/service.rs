@@ -69,7 +69,7 @@
 
 use crate::index::Index;
 use crate::matcher::{Matcher, Style};
-use crate::walk::{self, WalkConfig};
+use crate::walk::{self, IgnoreFiles, WalkConfig};
 use crate::watch::{Change, Output, WalkStamp, Watcher};
 use emrs::{Context, Error, Level, Reply, Service};
 use serde::{Deserialize, Serialize};
@@ -102,8 +102,8 @@ pub struct Args {
     #[serde(default)]
     pub ignores: Vec<String>,
     /// Whether to watch the file system. With false no [`Watcher`] is created: the index changes only by walks. That
-    /// is for a directory somebody named, so no ignore files apply if they would hide all of it
-    /// ([`walk::is_left_out`]).
+    /// is for a directory somebody named, so its own ignore files do not apply either if they would hide all of it
+    /// ([`walk::ignore_files_for`]).
     #[serde(default = "default_true")]
     pub watch: bool,
 }
@@ -203,6 +203,8 @@ struct Walk {
 
 pub struct IndexService {
     root: String,
+    /// Somebody named the directory for one prompt (see [`Args::watch`]).
+    named: bool,
     config: Arc<WalkConfig>,
     /// The index of the last finished walk (empty before the first one).
     current: Index,
@@ -309,9 +311,14 @@ impl IndexService {
         self.generation += 1;
         let generation = self.generation;
         let cancel = Arc::new(AtomicBool::new(false));
+        // Looked at for every walk: the ignore files above the root can change.
+        let ignore_files = walk::ignore_files_for(&self.config.root, self.named);
+        if ignore_files != self.config.ignore_files {
+            self.config = Arc::new(WalkConfig { ignore_files, ..(*self.config).clone() });
+        }
         let (visitor, watch_stamp) = match &self.watch {
             Some(watch) => {
-                let (tracker, stamp) = watch.begin_walk();
+                let (tracker, stamp) = watch.begin_walk(ignore_files);
                 (Some(tracker.visitor()), Some(stamp))
             }
             None => (None, None),
@@ -460,8 +467,12 @@ impl Service for IndexService {
             }
             Ok(_) => {}
         }
-        let use_ignore_files = args.watch || !walk::is_left_out(&root);
-        let config = WalkConfig { root, include_hidden: args.include_hidden, ignores: args.ignores, use_ignore_files };
+        let config = WalkConfig {
+            root,
+            include_hidden: args.include_hidden,
+            ignores: args.ignores,
+            ignore_files: IgnoreFiles::All, // decided when a walk starts
+        };
         walk::check_ignores(&config).map_err(Error::new)?;
         let config = Arc::new(config);
         // `Address` is `Send` but not necessarily `Sync`; the watcher sends from several threads.
@@ -489,6 +500,7 @@ impl Service for IndexService {
         };
         let mut service = IndexService {
             root: args.root,
+            named: !args.watch,
             config,
             current: Index::new(),
             has_index: false,
@@ -1706,15 +1718,72 @@ mod tests {
                 indexed_files(&mut host);
                 view_paths(&mut host)
             };
-            assert_eq!(one_shot("dist"), set(&["js/.gitignore", "js/b", "js/c.zz"]), "{rules:?}");
+            assert_eq!(one_shot("dist"), set(&["js/.gitignore", "js/c.zz"]), "{rules:?}");
+            std::fs::write(t.path().join("dist/.gitignore"), "*\n").unwrap();
+            assert_eq!(one_shot("dist"), set(&[".gitignore", "js/.gitignore", "js/b", "js/c.zz"]), "{rules:?}");
             assert_eq!(one_shot("src"), set(&["d"]), "{rules:?}");
         }
     }
 
+    /// In an ignored directory only the ignore files above it are left out, and its own too when they hide the rest:
+    /// for a project whose root it is as for one prompt.
+    #[test]
+    fn roots_in_an_ignored_directory_keep_their_own_ignore_files() {
+        let t = tree(&["build/proj/a", "build/proj/b.log", "build/proj/c.zz", "build/venv/d", "build/empty/x"]);
+        std::fs::write(t.path().join(".gitignore"), "build/\n*.zz\n").unwrap();
+        std::fs::write(t.path().join("build/proj/.gitignore"), "*.log\n").unwrap();
+        std::fs::write(t.path().join("build/venv/.gitignore"), "*\n").unwrap();
+        std::fs::remove_file(t.path().join("build/empty/x")).unwrap();
+        for watch in [true, false] {
+            for (dir, want) in
+                [("proj", &[".gitignore", "a", "c.zz"][..]), ("venv", &[".gitignore", "d"]), ("empty", &[])]
+            {
+                let r = t.path().join("build").join(dir);
+                let mut a = args(&r);
+                a.watch = watch;
+                let mut host = Host::<IndexService>::start(a);
+                indexed_files(&mut host);
+                assert_eq!(view_paths(&mut host), set(want), "{dir}, watch {watch}");
+                if watch && dir != "empty" {
+                    // The watcher has the same rules.
+                    write(&r, "new.log");
+                    write(&r, "new.zz");
+                    let mut want: Vec<&str> = want.iter().copied().chain(["new.zz"]).collect();
+                    want.extend((dir == "venv").then_some("new.log"));
+                    wait_paths(&mut host, &want);
+                }
+                std::fs::remove_file(r.join("new.log")).ok();
+                std::fs::remove_file(r.join("new.zz")).ok();
+            }
+        }
+        // Whether the root is in an ignored directory is looked at for every walk.
+        let r = t.path().join("build/proj");
+        let mut host = started(&r);
+        std::fs::write(t.path().join(".gitignore"), "*.zz\n").unwrap();
+        host.call::<usize>(Request::Rescan).unwrap();
+        assert_eq!(view_paths(&mut host), set(&[".gitignore", "a"]));
+        write(&r, "new.zz");
+        write(&r, "marker");
+        wait_paths(&mut host, &[".gitignore", "a", "marker"]);
+    }
+
+    /// A project that is not in an ignored directory keeps an ignore file that hides everything: it may be `~`.
+    #[test]
+    fn project_with_everything_ignored_is_empty() {
+        let t = tree(&["a", "b/c"]);
+        std::fs::write(t.path().join(".gitignore"), "*\n").unwrap();
+        let mut host = started(t.path());
+        assert_eq!(view_paths(&mut host), set(&[]));
+    }
+
     /// What a fresh walk of `root` lists now.
     fn fresh_walk(root: &Path) -> BTreeSet<String> {
-        let config =
-            WalkConfig { root: root.to_path_buf(), include_hidden: true, ignores: Vec::new(), use_ignore_files: true };
+        let config = WalkConfig {
+            root: root.to_path_buf(),
+            include_hidden: true,
+            ignores: Vec::new(),
+            ignore_files: IgnoreFiles::All,
+        };
         let paths = Mutex::new(BTreeSet::new());
         walk::walk(&config, None, &|| false, &|batch| paths.lock().unwrap().extend(batch)).unwrap();
         paths.into_inner().unwrap()

@@ -65,9 +65,8 @@ pub struct WalkConfig {
     pub include_hidden: bool,
     /// Extra gitignore-syntax lines relative to the root.
     pub ignores: Vec<String>,
-    /// false: `.gitignore`, `.ignore`, `.git/info/exclude` and the global git excludes are not applied. Extra
-    /// `ignores` and the VCS directory rule still apply.
-    pub use_ignore_files: bool,
+    /// Extra `ignores` and the VCS directory rule apply in any case.
+    pub ignore_files: IgnoreFiles,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -177,7 +176,7 @@ impl GitEntry {
 struct Rules {
     root: PathBuf,
     include_hidden: bool,
-    use_ignore_files: bool,
+    ignore_files: IgnoreFiles,
     extra: Gitignore,
     types: Option<ignore::types::Types>,
     /// Consulted for entries that passed every other rule (not for the walk's start directory).
@@ -189,7 +188,7 @@ struct Rules {
 /// The configured walk builder: the one implementation of the rules (the index's parallel walk, the test
 /// reference walk and [`walker`]).
 fn make_builder_from(rules: Rules, start: &Path) -> WalkBuilder {
-    let Rules { root, include_hidden, use_ignore_files, extra, types, filter, on_dir, on_unfinished } = rules;
+    let Rules { root, include_hidden, ignore_files, extra, types, filter, on_dir, on_unfinished } = rules;
     let mut b = WalkBuilder::new(start);
     b.hidden(!include_hidden)
         // The `ignore` crate reads ignore files above a repository too; see [`IgnoreRules`].
@@ -204,7 +203,7 @@ fn make_builder_from(rules: Rules, start: &Path) -> WalkBuilder {
         b.types(types);
     }
     let ignore_rules =
-        IgnoreRules::with_extra(root.clone(), include_hidden, extra, use_ignore_files).telling(on_unfinished);
+        IgnoreRules::with_extra(root.clone(), include_hidden, extra, ignore_files).telling(on_unfinished);
     // `filter_entry` runs after the `ignore` crate's own rules (hidden, types) and before a
     // directory's contents are read, so `on_dir` sees exactly the directories the walk descends into, before it
     // lists them.
@@ -248,7 +247,7 @@ fn make_builder(
     let rules = Rules {
         root: config.root.clone(),
         include_hidden: config.include_hidden,
-        use_ignore_files: config.use_ignore_files,
+        ignore_files: config.ignore_files,
         extra,
         types: None,
         filter: None,
@@ -265,9 +264,8 @@ pub struct WalkOptions {
     pub include_hidden: bool,
     /// Extra gitignore-syntax lines, as in [`WalkConfig::ignores`].
     pub ignores: Vec<String>,
-    /// false: `.gitignore`, `.ignore`, `.git/info/exclude` and the global git excludes are not applied (also not
-    /// those of parent directories). Extra `ignores` and the VCS directory rule still apply.
-    pub use_ignore_files: bool,
+    /// Extra `ignores` and the VCS directory rule apply in any case.
+    pub ignore_files: IgnoreFiles,
     /// Restricts files to these types; `None` means all files. Directories are not affected by types.
     pub types: Option<ignore::types::Types>,
 }
@@ -278,7 +276,7 @@ pub type EntryFilter = Arc<dyn Fn(&str, bool) -> bool + Send + Sync>;
 
 /// A parallel walker over `options.root` with the rules of the index's walk (VCS directories never entered,
 /// symbolic links not followed, hidden files per `include_hidden`, extra `ignores` as an additional exclusion
-/// layer, ignore files per `use_ignore_files`) and the walker's thread count.
+/// layer, ignore files per `ignore_files`) and the walker's thread count.
 ///
 /// With `include_hidden` false no entry whose name starts with a dot is yielded, also not a file that
 /// `options.types` selects (the `ignore` crate alone would yield that one).
@@ -293,7 +291,7 @@ pub fn walker(options: &WalkOptions, filter: Option<EntryFilter>) -> Result<igno
     let rules = Rules {
         root: options.root.clone(),
         include_hidden: options.include_hidden,
-        use_ignore_files: options.use_ignore_files,
+        ignore_files: options.ignore_files,
         extra,
         types: options.types.clone(),
         filter,
@@ -477,6 +475,16 @@ impl Level {
     }
 }
 
+/// Which ignore files (`.ignore`, `.gitignore`, `.git/info/exclude` and the global git excludes) apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IgnoreFiles {
+    /// Those of every directory from the top level of the repository downwards, and the global excludes.
+    All,
+    /// Not those of the directories above the root.
+    FromRoot,
+    None,
+}
+
 /// Decide whether a single path (relative to the root, `/`-separated) is excluded, without walking.
 ///
 /// The path is ignored if it or any ancestor directory is excluded by the hidden rule, the VCS directory rule, the
@@ -506,7 +514,7 @@ pub struct IgnoreRules {
     root: PathBuf,
     include_hidden: bool,
     extra: Gitignore,
-    use_ignore_files: bool,
+    ignore_files: IgnoreFiles,
     /// Tells these rules, as they are cached now, from any others.
     stamp: u64,
     /// The root without symbolic links; read from disk with the ignore files. The directories above the root are
@@ -521,15 +529,15 @@ pub struct IgnoreRules {
 impl IgnoreRules {
     pub fn new(config: &WalkConfig) -> Self {
         let extra = build_extra(config).unwrap_or_else(|_| Gitignore::empty());
-        Self::with_extra(config.root.clone(), config.include_hidden, extra, config.use_ignore_files)
+        Self::with_extra(config.root.clone(), config.include_hidden, extra, config.ignore_files)
     }
 
-    fn with_extra(root: PathBuf, include_hidden: bool, extra: Gitignore, use_ignore_files: bool) -> Self {
+    fn with_extra(root: PathBuf, include_hidden: bool, extra: Gitignore, ignore_files: IgnoreFiles) -> Self {
         IgnoreRules {
             root,
             include_hidden,
             extra,
-            use_ignore_files,
+            ignore_files,
             stamp: unique(),
             canonical: OnceLock::new(),
             global: OnceLock::new(),
@@ -583,7 +591,7 @@ impl IgnoreRules {
         if self.extra.matched(path, is_dir).is_ignore() {
             return true;
         }
-        let Some(dir) = path.parent().filter(|_| self.use_ignore_files) else { return false };
+        let Some(dir) = path.parent().filter(|_| self.ignore_files != IgnoreFiles::None) else { return false };
         LAST.with_borrow_mut(|last| {
             last.take_if(|(stamp, d, _)| *stamp != self.stamp || d.as_os_str() != dir.as_os_str());
             let (_, _, levels) = last.get_or_insert_with(|| (self.stamp, dir.to_path_buf(), self.levels(dir)));
@@ -618,6 +626,36 @@ impl IgnoreRules {
             .unwrap_or_else(|| self.global.get_or_init(|| Gitignore::global().0).matched(path, is_dir).is_ignore())
     }
 
+    /// Whether whatever is in `dir` is excluded.
+    fn hide_all_of(&self, dir: &Path) -> bool {
+        let kept = |entry: std::io::Result<std::fs::DirEntry>| {
+            entry.is_ok_and(|e| {
+                let name = e.file_name();
+                let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+                name != ".gitignore" && name != ".ignore" && !self.excludes(&e.path(), is_dir)
+            })
+        };
+        self.hide_every_name(&self.levels(dir), dir)
+            && std::fs::read_dir(dir).is_ok_and(|mut entries| !entries.any(kept))
+    }
+
+    /// Whether `levels` exclude every name in `dir`, but for exceptions.
+    fn hide_every_name(&self, levels: &Levels, dir: &Path) -> bool {
+        // A name that only a rule for every name matches.
+        let any = dir.join("\u{1}quarry\u{1}");
+        self.ignored_by(levels, &any, false) && self.ignored_by(levels, &any, true)
+    }
+
+    pub fn ignore_files(&self) -> IgnoreFiles {
+        self.ignore_files
+    }
+
+    /// Applies other ignore files from now on.
+    pub fn use_ignore_files(&mut self, ignore_files: IgnoreFiles) {
+        self.ignore_files = ignore_files;
+        self.clear();
+    }
+
     fn canonical(&self) -> &Path {
         self.canonical.get_or_init(|| self.root.canonicalize().unwrap_or_else(|_| self.root.clone()))
     }
@@ -636,6 +674,7 @@ impl IgnoreRules {
         }
         let levels = Level::load(dir, git, false, || match dir.parent() {
             Some(parent) if dir != self.root && dir.starts_with(&self.root) => self.levels(parent),
+            _ if self.ignore_files == IgnoreFiles::FromRoot => None,
             _ => levels_above(self.canonical()),
         });
         self.dirs.write().unwrap_or_else(|e| e.into_inner()).insert(dir.to_path_buf(), levels.clone());
@@ -648,31 +687,39 @@ fn levels_above(dir: &Path) -> Levels {
     dir.parent().and_then(|parent| Level::load(parent, git_entry(parent), true, || levels_above(parent)))
 }
 
-/// Whether the ignore files (in a repository also the global excludes) leave nothing of the directory `dir`: they exclude it or a
-/// directory above it, or whatever is in it, as `dist/*` does. A directory that somebody names is shown without
-/// ignore files then, since they would hide all of it. Rules for some names (`*.o`) do not count, nor does a rule for
-/// everything with an exception for something that is there (`!.gitkeep`).
-pub fn is_left_out(dir: &Path) -> bool {
-    let Ok(dir) = dir.canonicalize() else { return false };
+/// The ignore files to use for the directory `dir`, so that those that hide all of it do not leave it empty.
+///
+/// All of them, unless they exclude it or a directory above it, or whatever is in it, as `dist/*` does. Then those
+/// above `dir` do not apply, but its own do, which are about its contents. When these hide everything too, like the
+/// `*` that build tools write into their directory, none applies.
+///
+/// `named` is for a directory that somebody chose for one listing or search. Without it, for a project that is
+/// followed, only what is above `dir` can lead to anything but `All`: its own `*` is a decision about the project.
+///
+/// Rules for some names (`*.o`) do not hide everything, nor does a rule for everything with an exception for something
+/// that is there (`!.gitkeep`); an exception for the ignore file itself does not count. In a repository the global
+/// excludes can hide everything as well. No directory is listed unless a rule matches every name.
+pub fn ignore_files_for(dir: &Path, named: bool) -> IgnoreFiles {
+    let Ok(dir) = dir.canonicalize() else { return IgnoreFiles::All };
     let repository = dir.ancestors().find(|d| git_entry(d).top_level());
-    let Some(top) = repository.or(dir.ancestors().last()) else { return false };
-    let rules = IgnoreRules::with_extra(top.to_path_buf(), true, Gitignore::empty(), true);
-    if repository.is_none() {
-        // The global excludes are about what is in repositories; `build/` there says nothing about `~/build`.
-        let _ = rules.global.set(Gitignore::empty());
-    }
-    let to_top: Vec<&Path> = dir.ancestors().take_while(|d| *d != top).collect();
-    if to_top.iter().rev().any(|d| rules.excludes(d, true)) {
-        return true;
-    }
-    // A name that only a rule for every name matches.
-    let any = dir.join("\u{1}quarry\u{1}");
-    let kept = |entry: std::io::Result<std::fs::DirEntry>| {
-        entry.is_ok_and(|e| !rules.excludes(&e.path(), e.file_type().is_ok_and(|t| t.is_dir())))
+    let Some(top) = repository.or(dir.ancestors().last()) else { return IgnoreFiles::All };
+    let rules = |root: &Path, ignore_files| {
+        let rules = IgnoreRules::with_extra(root.to_path_buf(), true, Gitignore::empty(), ignore_files);
+        if repository.is_none() {
+            // The global excludes are about what is in repositories; `build/` there says nothing about `~/build`.
+            let _ = rules.global.set(Gitignore::empty());
+        }
+        rules
     };
-    rules.excludes(&any, false)
-        && rules.excludes(&any, true)
-        && std::fs::read_dir(&dir).is_ok_and(|mut entries| !entries.any(kept))
+    let all = rules(top, IgnoreFiles::All);
+    let to_top: Vec<&Path> = dir.ancestors().take_while(|d| *d != top).collect();
+    if !to_top.iter().rev().any(|d| all.excludes(d, true)) {
+        let above = || dir != top && dir.parent().is_some_and(|parent| all.hide_every_name(&all.levels(parent), &dir));
+        if !all.hide_all_of(&dir) || !(named || above()) {
+            return IgnoreFiles::All;
+        }
+    }
+    if rules(&dir, IgnoreFiles::FromRoot).hide_all_of(&dir) { IgnoreFiles::None } else { IgnoreFiles::FromRoot }
 }
 
 #[cfg(test)]
@@ -693,7 +740,7 @@ mod tests {
             root: root.to_path_buf(),
             include_hidden,
             ignores: ignores.iter().map(|s| s.to_string()).collect(),
-            use_ignore_files: true,
+            ignore_files: IgnoreFiles::All,
         }
     }
 
@@ -1218,7 +1265,7 @@ mod tests {
             root: root.to_path_buf(),
             include_hidden,
             ignores: ignores.iter().map(|s| s.to_string()).collect(),
-            use_ignore_files,
+            ignore_files: if use_ignore_files { IgnoreFiles::All } else { IgnoreFiles::None },
             types: None,
         }
     }
@@ -1442,8 +1489,9 @@ mod tests {
     }
 
     #[test]
-    fn directories_the_ignore_files_leave_nothing_of() {
-        let left_out = |rules: &str, own_rules: &str, repository: bool| {
+    fn ignore_files_for_a_directory_they_hide() {
+        use IgnoreFiles::{All, FromRoot};
+        let of = |rules: &str, own_rules: &str, repository: bool| {
             let t = TempDir::new().unwrap();
             let top = t.path().join("p");
             for file in ["dist/a.zz", "dist/js/b.yy", "src/c"] {
@@ -1457,17 +1505,28 @@ mod tests {
             if repository {
                 git(&top, &["init", "-q"]);
             }
-            assert!(!is_left_out(&top) && !is_left_out(&top.join("src")), "{rules:?} {own_rules:?}");
-            assert_eq!(is_left_out(&top.join("dist")), is_left_out(&top.join("dist/js")), "{rules:?} {own_rules:?}");
-            is_left_out(&top.join("dist"))
+            for dir in [top.clone(), top.join("src")] {
+                assert_eq!(ignore_files_for(&dir, true), All, "{rules:?} {own_rules:?}");
+                assert_eq!(ignore_files_for(&dir, false), All, "{rules:?} {own_rules:?}");
+            }
+            (ignore_files_for(&top.join("dist"), true), ignore_files_for(&top.join("dist"), false))
         };
         for repository in [true, false] {
             for rules in ["dist/\n", "dist\n", "/dist/*\n", "dist/**\n", "dist/*\n!dist/not-there\n"] {
-                assert!(left_out(rules, "", repository), "{rules:?}");
+                assert_eq!(of(rules, "", repository), (FromRoot, FromRoot), "{rules:?}");
+                assert_eq!(of(rules, "*.yy\n", repository), (FromRoot, FromRoot), "{rules:?}");
+                for own in ["*\n", "*\n!.gitignore\n", "*\n!js/\n!js/b.yy\n!not-there\n"] {
+                    let want = if own.contains("js") { FromRoot } else { IgnoreFiles::None };
+                    let got = of(rules, own, repository);
+                    // An exception for something that is there brings it back where the directory is not excluded.
+                    let kept = own.contains("js") && !["dist/\n", "dist\n"].contains(&rules);
+                    assert_eq!(got, if kept { (All, All) } else { (want, want) }, "{rules:?} {own:?}");
+                }
             }
-            assert!(left_out("", "*\n", repository));
+            assert_eq!(of("", "*\n", repository), (IgnoreFiles::None, All));
+            assert_eq!(of("", "*\n!.gitignore\n", repository), (IgnoreFiles::None, All));
             for rules in ["", "*.zz\n*.yy\n", "/js/\n", "*\n!dist/\n!src/\n!js/\n!*.yy\n!c\n!.gitignore\n"] {
-                assert!(!left_out(rules, "", repository), "{rules:?}");
+                assert_eq!(of(rules, "", repository), (All, All), "{rules:?}");
             }
         }
         // Something is kept.
@@ -1475,14 +1534,14 @@ mod tests {
         write(t.path(), "dist/.gitkeep", "");
         write(t.path(), "dist/a", "");
         write(t.path(), ".gitignore", "dist/*\n!dist/.gitkeep\n");
-        assert!(!is_left_out(&t.path().join("dist")));
+        assert_eq!(ignore_files_for(&t.path().join("dist"), true), All);
         // A repository in an ignored directory has rules of its own.
         write(t.path(), "vendor/r/a", "");
         write(t.path(), ".gitignore", "vendor/\n");
-        assert!(is_left_out(&t.path().join("vendor/r")));
+        assert_eq!(ignore_files_for(&t.path().join("vendor/r"), false), FromRoot);
         git(&t.path().join("vendor/r"), &["init", "-q"]);
-        assert!(!is_left_out(&t.path().join("vendor/r")));
-        assert!(!is_left_out(&t.path().join("missing")));
+        assert_eq!(ignore_files_for(&t.path().join("vendor/r"), false), All);
+        assert_eq!(ignore_files_for(&t.path().join("missing"), true), All);
     }
 
     /// Repeatable random choices.
@@ -1557,7 +1616,7 @@ mod tests {
 
     fn all_files(root: &Path) -> Vec<String> {
         let mut c = cfg(root, true, &[]);
-        c.use_ignore_files = false;
+        c.ignore_files = IgnoreFiles::None;
         paths(&c).into_iter().collect()
     }
 

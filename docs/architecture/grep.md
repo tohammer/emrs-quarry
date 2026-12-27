@@ -62,8 +62,9 @@ of the index, with ignore files and hidden files switchable per search.
 The ignore files are read and applied by `walk::IgnoreRules`, not by the
 `ignore` crate: from the top level of the git repository downwards, and
 with the `info/exclude` of a linked worktree or a submodule (ADR 0029).
-When they would hide all of the searched directory, they do not apply
-(`walk::is_left_out`, asked by the service).
+When they would hide all of the searched directory, those above it do not
+apply, nor its own when they hide everything too
+(`walk::ignore_files_for`, asked by the service).
 Only regular files are searched. Symbolic links are not, neither to
 directories (the walker never follows them) nor to files (the index lists
 those; grep leaves them out as `rg` does, so that a file is found once,

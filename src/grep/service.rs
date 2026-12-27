@@ -21,7 +21,7 @@
 //! | `:case` | `:smart`, `:sensitive` or `:insensitive`: the case rule of the line filters | `:smart` |
 //! | `:file-types` | list of strings: names from `(:types)`, each optionally with `!` in front to exclude it; for each file the last listed type it is of decides; a file of no listed type is searched only when no type is included (`("cpp" "!c")`, `("!json")`); may be combined with `:globs`, a file must pass both (ADR 0024) | nil: all files |
 //! | `:globs` | list of strings: gitignore-style path globs relative to `:dir`, like `rg -g`: `("*.el" "src/**" "!*.min.js")`. A glob without `/` matches a name at any depth, one with a `/` at its start or inside a path below `:dir` (a `/` at the end only says "a directory": `!vendor/` is every directory `vendor`), `**` crosses directories, a leading `!` excludes, the last glob that matches decides; with a glob that has no `!`, a file must match one, so name files, not their directory (`src/**`, not `src/`). An excluding glob that matches a directory keeps the walk out of it (`!gen/`; `!gen/**` drops the files one by one). Case-sensitive. A file must also be of one of the `:file-types` if any are given. Globs only restrict: they never bring back a file that an ignore file names or that is hidden (ADR 0017) | nil: all files |
-//! | `:no-ignore` | non-nil: `.gitignore`, `.ignore` and the git exclude files are not applied; they are neither when they would hide all of `:dir` | nil |
+//! | `:no-ignore` | non-nil: `.gitignore`, `.ignore` and the git exclude files are not applied; when they would hide all of `:dir`, those above it are neither, nor its own if they hide all of it too | nil |
 //! | `:hidden` | search hidden files; say `:hidden nil` to leave out every file and directory whose name starts with a dot, whatever the file types or globs (a glob cannot bring a hidden file back) | t |
 //! | `:ignores` | list of strings: extra gitignore lines relative to `:dir` | nil |
 //! | `:max-lines` | integer: the search stops when this many kept lines are collected (with `:count-up-to`, see that key) | 50000 |
@@ -118,7 +118,7 @@
 
 use crate::grep::filter::{Case, FilterSpec, Filters};
 use crate::grep::search::{Config, Item, MAX_BUFFER, Output, Search};
-use crate::walk;
+use crate::walk::{self, IgnoreFiles};
 use emrs::{CancelToken, Context, Error, Reply, Service, StreamSender};
 use ignore::overrides::{Override, OverrideBuilder};
 use ignore::types::{Types, TypesBuilder};
@@ -357,13 +357,13 @@ impl Service for GrepService {
                     Err(message) => return reply.err(Error::new(message)),
                 };
                 // Ignore files that would hide all of the directory do not apply, as for the file commands.
-                let use_ignore_files = !no_ignore && !walk::is_left_out(&dir);
+                let ignore_files = if no_ignore { IgnoreFiles::None } else { walk::ignore_files_for(&dir, true) };
                 let config = Config {
                     dir,
                     filters,
                     types,
                     globs,
-                    use_ignore_files,
+                    ignore_files,
                     include_hidden: hidden,
                     ignores,
                     max_lines,
@@ -842,6 +842,11 @@ mod tests {
             assert_eq!(search("dist"), ["a.txt", "b.zz"], "{rules:?}");
             assert_eq!(search("src"), ["a.txt"], "{rules:?}");
             assert_eq!(search(""), ["src/a.txt"], "{rules:?}");
+            // Its own ignore files apply, unless they hide everything too.
+            std::fs::write(t.path().join("dist/.gitignore"), "a.*\n").unwrap();
+            assert_eq!(search("dist"), ["b.zz"], "{rules:?}");
+            std::fs::write(t.path().join("dist/.gitignore"), "*\n").unwrap();
+            assert_eq!(search("dist"), ["a.txt", "b.zz"], "{rules:?}");
         }
     }
 

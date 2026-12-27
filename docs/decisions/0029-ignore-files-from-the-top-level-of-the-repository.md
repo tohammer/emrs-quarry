@@ -41,8 +41,16 @@ the rules:
   directory is entered. git does the same when it is asked in there; the
   outer repository does not list those files at all.
 - Without a repository nothing changes: every directory above counts.
+- When the files above the root hide all of it, as for a project in an
+  ignored `build/`, only those from the root downwards apply. If these hide
+  everything too, like the `*` that build tools and virtual environments
+  write into their directory, none does, the global excludes included. This
+  holds for the index, a one-shot walk and grep alike
+  (`walk::ignore_files_for`). For the last two, where somebody named the
+  directory, its own `*` is enough; the index of a project that is not
+  ignored respects it.
 - git's global excludes, `quarry-ignores` and the rule for hidden files
-  apply everywhere, as before.
+  apply everywhere else, as before.
 
 The `ignore` crate still walks and matches the patterns, with its own
 ignore files switched off. `IgnoreRules` decides in the walk of the index,
@@ -59,6 +67,9 @@ in the walk of grep and in the watcher.
 - `git init`, or removing `.git`, changes which files apply, so the watcher
   answers a `.git` that appears or goes with a full rescan, and looks again
   at one that is not complete yet.
+- Which of the three cases holds is looked at when a full walk starts, and
+  kept for everything the watcher does until the next one. A change to an
+  ignore file above the root takes effect with the next full walk.
 - Three more `stat` calls per directory. Measured on 2026-12-27, warm
   cache, CPU time of a walk: 15 % more on a generated tree of 300,000
   files in 32,000 directories, 25 % more on 24,000 files in 4,600

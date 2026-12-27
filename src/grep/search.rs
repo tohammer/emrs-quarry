@@ -80,7 +80,7 @@
 //! output closed has the same effect: the stop flag is set, the walk quits, and no summary is sent.
 
 use crate::grep::filter::{Filters, Span};
-use crate::walk::{self, EntryFilter, WalkOptions};
+use crate::walk::{self, EntryFilter, IgnoreFiles, WalkOptions};
 use grep_matcher::LineTerminator;
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkFinish, SinkMatch};
 use ignore::{WalkParallel, WalkState};
@@ -110,8 +110,8 @@ pub struct Config {
     pub types: Option<ignore::types::Types>,
     /// Path globs relative to `dir`, asked after the walker's rules: they only take files away (ADR 0017).
     pub globs: Option<ignore::overrides::Override>,
-    /// false: `.gitignore`, `.ignore` and the git exclude files are not applied.
-    pub use_ignore_files: bool,
+    /// See [`walk::ignore_files_for`].
+    pub ignore_files: IgnoreFiles,
     pub include_hidden: bool,
     /// Extra gitignore-syntax lines relative to `dir`.
     pub ignores: Vec<String>,
@@ -265,7 +265,7 @@ impl Search {
             root: config.dir.clone(),
             include_hidden: config.include_hidden,
             ignores: std::mem::take(&mut config.ignores),
-            use_ignore_files: config.use_ignore_files,
+            ignore_files: config.ignore_files,
             types: config.types.take(),
         };
         let filters = config.filters.clone();
@@ -1566,7 +1566,7 @@ mod tests {
                 filters,
                 types: None,
                 globs: None,
-                use_ignore_files: true,
+                ignore_files: IgnoreFiles::All,
                 include_hidden: true,
                 ignores: Vec::new(),
                 max_lines: usize::MAX,
@@ -2003,7 +2003,7 @@ mod tests {
             filters: Filters::compile(&[line("needle")], Case::Smart).unwrap(),
             types: None,
             globs: None,
-            use_ignore_files: true,
+            ignore_files: IgnoreFiles::All,
             include_hidden: true,
             ignores: Vec::new(),
             max_lines: usize::MAX,
@@ -2043,7 +2043,7 @@ mod tests {
             filters: Filters::compile(&[line("needle"), line("yes")], Case::Smart).unwrap(),
             types: None,
             globs: None,
-            use_ignore_files: true,
+            ignore_files: IgnoreFiles::All,
             include_hidden: true,
             ignores: Vec::new(),
             max_lines: usize::MAX,
@@ -2110,7 +2110,7 @@ mod tests {
             filters: Filters::compile(&[line("needle")], Case::Smart).unwrap(),
             types: None,
             globs: None,
-            use_ignore_files: true,
+            ignore_files: IgnoreFiles::All,
             include_hidden: true,
             ignores: Vec::new(),
             // The first item fills the cap, so the search counts when it is cancelled.

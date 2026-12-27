@@ -91,7 +91,7 @@
 //! debouncer is therefore only used for debouncing: it is built over [`SharedWatcher`], whose backend watcher
 //! is shared with this module, and every watch is added and removed on the backend directly.
 
-use crate::walk::{self, GitState, IgnoreRules, OnUnfinished, Visitor, WalkConfig};
+use crate::walk::{self, GitState, IgnoreFiles, IgnoreRules, OnUnfinished, Visitor, WalkConfig};
 use notify::event::{EventKind, ModifyKind, RenameMode};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
 use notify_debouncer_full::{DebounceEventResult, DebouncedEvent, Debouncer, NoCache, new_debouncer_opt};
@@ -485,6 +485,8 @@ struct Shared {
     /// Has a lock of its own, held only briefly, because every request reads it.
     root_watch: Mutex<RootWatch>,
     state: Mutex<DirState>,
+    /// What the last full walk uses (see [`walk::ignore_files_for`]); so does everything between two walks.
+    ignore_files: Mutex<IgnoreFiles>,
     /// By root-relative directory.
     unfinished: Mutex<BTreeMap<String, Unfinished>>,
     /// Watching and not failed.
@@ -971,6 +973,7 @@ impl Watcher {
             backend,
             root_watch: Mutex::new(RootWatch { backend: 0, state: RootState::Missing }),
             state: Mutex::new(DirState::default()),
+            ignore_files: Mutex::new(config.ignore_files),
             unfinished: Mutex::default(),
             active: AtomicBool::new(true),
             closed: AtomicBool::new(false),
@@ -1068,7 +1071,7 @@ impl Watcher {
     /// [`Watcher::walk_done`]. If watches became doubtful ([`Watcher::distrust`]) since the last full walk that
     /// re-added its watches began and that walk's index became current, this walk re-adds the watch of every
     /// directory it visits.
-    pub fn begin_walk(&self) -> (DirTracker, WalkStamp) {
+    pub fn begin_walk(&self, ignore_files: IgnoreFiles) -> (DirTracker, WalkStamp) {
         let lost = self.shared.lost.load(Ordering::Relaxed);
         let force = lost > self.shared.rewatched.load(Ordering::Relaxed);
         let clock = {
@@ -1080,7 +1083,8 @@ impl Watcher {
         if self.shared.is_known("") {
             self.shared.mark("", force);
         }
-        self.shared.walks.fetch_add(1, Ordering::Relaxed);
+        *lock(&self.shared.ignore_files) = ignore_files;
+        self.shared.walks.fetch_add(1, Ordering::Release);
         (DirTracker { shared: self.shared.clone(), force }, WalkStamp { clock, lost })
     }
 
@@ -1136,12 +1140,13 @@ impl LinkTimer {
 /// The watcher thread.
 fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
     let mut rules = IgnoreRules::new(&config).telling(Some(shared.on_unfinished()));
-    let mut walks = shared.walks.load(Ordering::Relaxed);
-    // The rule cache is cleared at every full walk.
+    // The rule cache is cleared at every full walk, and the walk says which ignore files apply. The first one may have
+    // begun already.
+    let mut walks = 0;
     let mut refresh_rules = |rules: &mut IgnoreRules| {
-        let now = shared.walks.load(Ordering::Relaxed);
+        let now = shared.walks.load(Ordering::Acquire);
         if now != walks {
-            rules.clear();
+            rules.use_ignore_files(*lock(&shared.ignore_files));
             walks = now;
         }
     };
@@ -1337,7 +1342,8 @@ impl Fs for DiskFs<'_> {
         let closed = || self.shared.closed.load(Ordering::Relaxed);
         let on_batch = |paths: Vec<String>| lock(&files).extend(paths);
         // An error here is an invalid extra ignore pattern, which `start` already rejected.
-        let _ = walk::walk_dirs(self.config, Some(Path::new(rel)), &closed, &on_batch, Some(self.shared.visitor(true)));
+        let config = WalkConfig { ignore_files: self.rules.ignore_files(), ..self.config.clone() };
+        let _ = walk::walk_dirs(&config, Some(Path::new(rel)), &closed, &on_batch, Some(self.shared.visitor(true)));
         files.into_inner().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -2118,8 +2124,12 @@ mod tests {
     }
 
     fn quiet_watcher(root: &Path) -> Watcher {
-        let config =
-            WalkConfig { root: root.to_path_buf(), include_hidden: true, ignores: Vec::new(), use_ignore_files: true };
+        let config = WalkConfig {
+            root: root.to_path_buf(),
+            include_hidden: true,
+            ignores: Vec::new(),
+            ignore_files: IgnoreFiles::All,
+        };
         Watcher::start(Arc::new(config), Arc::new(|_| {})).unwrap()
     }
 
@@ -2128,7 +2138,7 @@ mod tests {
         let t = tempfile::TempDir::new().unwrap();
         let watcher = quiet_watcher(t.path());
         let begin = || {
-            let (tracker, stamp) = watcher.begin_walk();
+            let (tracker, stamp) = watcher.begin_walk(IgnoreFiles::All);
             (tracker.force, stamp)
         };
         assert!(!begin().0);
@@ -2165,7 +2175,7 @@ mod tests {
             root: t.path().to_path_buf(),
             include_hidden: true,
             ignores: Vec::new(),
-            use_ignore_files: true,
+            ignore_files: IgnoreFiles::All,
         };
         let (tx, rx) = channel();
         let tx = Mutex::new(tx);
@@ -2173,7 +2183,7 @@ mod tests {
         let watcher = Watcher::start(Arc::new(config), sink).unwrap();
         // "p" and "p/old" are not watched, so nothing reports the renaming of what is above "sub".
         watcher.shared.mark("p/old/sub", false);
-        let (tracker, stamp) = watcher.begin_walk();
+        let (tracker, stamp) = watcher.begin_walk(IgnoreFiles::All);
         std::fs::rename(t.path().join("p/old"), t.path().join("p/new")).unwrap();
         (tracker.visitor().on_dir)("p/new/sub");
         // The walk did not see the old path.
@@ -2254,7 +2264,7 @@ mod tests {
             root: t.path().to_path_buf(),
             include_hidden: true,
             ignores: Vec::new(),
-            use_ignore_files: true,
+            ignore_files: IgnoreFiles::All,
         };
         let error = Watcher::start(Arc::new(config), Arc::new(|_| {})).err().expect("a set-up error");
         assert!(error.contains("simulated backend failure"), "{error}");
