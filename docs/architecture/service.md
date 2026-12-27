@@ -116,8 +116,9 @@ directory removes everything below it), a new directory is walked and its
 directories watched, and the entry of a file it replaced is removed. `notify-debouncer-full` drops a create and remove
 within its window, so raw remove and rename-away events also go straight
 to the translating thread. A changed ignore file in a non-ignored
-directory, a new `.git` that already has `info/exclude`, or lost events
-produce a full rescan instead.
+directory, a `.git` that appears or goes (ignore files apply from the top
+level of a repository downwards, ADR 0029), or lost events produce a full
+rescan instead.
 
 A symbolic link to a file is an entry, but a change of its target makes no
 event at the link. The watcher keeps the set of links and looks at all of

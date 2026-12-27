@@ -458,7 +458,8 @@ impl Service for IndexService {
             }
             Ok(_) => {}
         }
-        let config = WalkConfig { root, include_hidden: args.include_hidden, ignores: args.ignores };
+        let config =
+            WalkConfig { root, include_hidden: args.include_hidden, ignores: args.ignores, use_ignore_files: true };
         walk::check_ignores(&config).map_err(Error::new)?;
         let config = Arc::new(config);
         // `Address` is `Send` but not necessarily `Sync`; the watcher sends from several threads.
@@ -1690,7 +1691,8 @@ mod tests {
 
     /// What a fresh walk of `root` lists now.
     fn fresh_walk(root: &Path) -> BTreeSet<String> {
-        let config = WalkConfig { root: root.to_path_buf(), include_hidden: true, ignores: Vec::new() };
+        let config =
+            WalkConfig { root: root.to_path_buf(), include_hidden: true, ignores: Vec::new(), use_ignore_files: true };
         let paths = Mutex::new(BTreeSet::new());
         walk::walk(&config, None, &|| false, &|batch| paths.lock().unwrap().extend(batch)).unwrap();
         paths.into_inner().unwrap()
@@ -1779,6 +1781,31 @@ mod tests {
             assert_follows(&mut host, r, &dirs, &format!("checkout {i} of {branch}"));
         }
         assert!(status(&mut host).watching);
+    }
+
+    /// Ignore files outside a repository stop applying in it when it is created, and apply again when it is gone.
+    #[test]
+    fn watch_repository_created_and_removed() {
+        let t = tree(&["p/a.zz", "p/b", "p/sub/c.yy", "p/sub/deep/d.yy"]);
+        std::fs::write(t.path().join(".gitignore"), "*.zz\n").unwrap();
+        let r = t.path().join("p");
+        std::fs::write(r.join(".ignore"), "*.yy\n").unwrap();
+        let mut host = started(&r);
+        assert_eq!(view_paths(&mut host), set(&[".ignore", "b"]));
+        git(&r, &["init", "-q", "--template="]);
+        wait_paths(&mut host, &[".ignore", "a.zz", "b"]);
+        write(&r, "new.zz");
+        wait_paths(&mut host, &[".ignore", "a.zz", "b", "new.zz"]);
+        std::fs::remove_dir_all(r.join(".git")).unwrap();
+        wait_paths(&mut host, &[".ignore", "b"]);
+        // Inside the tree.
+        git(&r, &["init", "-q", "--template=", "sub"]);
+        wait_paths(&mut host, &[".ignore", "b", "sub/c.yy", "sub/deep/d.yy"]);
+        write(&r, "sub/deep/e.yy");
+        write(&r, "f.yy");
+        wait_paths(&mut host, &[".ignore", "b", "sub/c.yy", "sub/deep/d.yy", "sub/deep/e.yy"]);
+        std::fs::remove_dir_all(r.join("sub/.git")).unwrap();
+        wait_paths(&mut host, &[".ignore", "b"]);
     }
 
     /// The `info/exclude` of the main repository applies in a linked worktree, for the walk and for new files.

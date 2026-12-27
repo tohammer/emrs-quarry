@@ -7,8 +7,7 @@
 //! that point is missed. In addition, `<dir>/.git/info` is watched when it exists, so a change to
 //! `.git/info/exclude` is seen although `.git` itself is not watched: it is checked (one `stat` while not
 //! watched) whenever a walk confirms the directory, the root at the start of every full walk, and when a `.git`
-//! (or `.git/info`) directory is created or renamed into a known directory (`git init`); if that new `.git`
-//! already has an `info/exclude`, whose rules now apply, a full rescan follows. Elsewhere (macOS FSEvents, Windows) the
+//! (or `.git/info`) directory is created or renamed into a known directory (`git init`). Elsewhere (macOS FSEvents, Windows) the
 //! root is watched recursively and events below ignored directories are filtered ([`Mode::Recursive`]).
 //!
 //! In both modes the watcher keeps the set of known directories (root-relative), each stamped with the value of
@@ -69,7 +68,8 @@
 //! event: its link is corrected at the next change somewhere below the root, or at the next full walk.
 //!
 //! **Full rescans.** A change to `.gitignore`, `.ignore` or `.git/info/exclude` in a directory that is not
-//! ignored, or lost events (notify's rescan flag, which inotify sets on queue overflow and FSEvents on dropped
+//! ignored, a `.git` that appears in or goes from such a directory (ignore files apply from the top level of a
+//! repository downwards, see [`IgnoreRules`]), or lost events (notify's rescan flag, which inotify sets on queue overflow and FSEvents on dropped
 //! events), produce [`Output::Rescan`] instead of incremental changes; the rest of that batch is dropped,
 //! since the walk starts after those events and sees their effect (it re-adds the watches if the batch reported a
 //! directory, see above). Ignore rules are cached per directory
@@ -1318,7 +1318,10 @@ fn is_structural(event: &DebouncedEvent) -> bool {
 /// The outcome for a batch that needs a full walk; its other events are dropped.
 fn rescan(events: &[DebouncedEvent], roots: &[PathBuf], fs: &impl Fs) -> Outcome {
     let mut paths = events.iter().filter(|e| is_structural(e)).flat_map(|e| &e.paths);
-    let lost = paths.any(|p| relative(roots, p).is_some_and(|rel| !rel.is_empty() && fs.kind(&rel) == Kind::Dir));
+    let lost = paths.any(|p| {
+        relative(roots, p)
+            .is_some_and(|rel| !rel.is_empty() && git_dir_owner(&rel).is_none() && fs.kind(&rel) == Kind::Dir)
+    });
     Outcome::Rescan { lost }
 }
 
@@ -1354,12 +1357,14 @@ pub(crate) fn translate(events: &[DebouncedEvent], roots: &[PathBuf], fs: &mut i
                 EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => i == 0,
                 _ => true,
             };
-            if !removed
-                && let Some(owner) = git_dir_owner(&rel)
+            if let Some(owner) = git_dir_owner(&rel)
                 && (owner.is_empty() || !fs.is_ignored(owner, true))
-                && fs.git_dir_created(owner)
             {
-                return rescan(events, roots, fs);
+                let exclude = !removed && fs.git_dir_created(owner);
+                let boundary = !rel.ends_with("/info") && fs.is_known_dir(owner);
+                if exclude || boundary {
+                    return rescan(events, roots, fs);
+                }
             }
             match paths.iter_mut().find(|(p, _)| *p == rel) {
                 Some((_, r)) => *r |= removed,
@@ -1977,18 +1982,28 @@ mod tests {
     }
 
     #[test]
-    fn git_dir_created_watches_info_and_rescans_with_exclude() {
-        // A `.git` directory with no exclude file: watched, no rescan, the rest of the batch is translated.
-        let mut fs = FakeFs::default().known("").known("sub").with("x", Kind::File).ignore(".git").ignore("sub/.git");
-        assert_eq!(changes(&[ev(CREATE_DIR, &["sub/.git"]), ev(CREATE_FILE, &["x"])], &mut fs), vec![add("x")]);
-        assert_eq!(fs.log, vec!["git sub"]);
-        // With an exclude file its rules now apply: a rescan.
-        let mut fs = FakeFs::default().known("").with(".git/info/exclude", Kind::File).ignore(".git");
-        assert_eq!(run(&[ev(RENAME_TO, &[".git"])], &mut fs), Outcome::Rescan { lost: false });
+    fn git_dir_created_watches_info_and_rescans() {
+        // A `.git` is the top level of a repository, so other ignore files apply now; the same when it goes.
+        let fs =
+            || FakeFs::default().known("").known("sub").with("sub/.git", Kind::Dir).ignore(".git").ignore("sub/.git");
+        let mut created = fs();
+        assert_eq!(run(&[ev(CREATE_DIR, &["sub/.git"])], &mut created), Outcome::Rescan { lost: false });
+        assert_eq!(created.log, vec!["git sub"]);
+        assert_eq!(run(&[ev(CREATE_FILE, &["sub/.git"])], &mut fs()), Outcome::Rescan { lost: false });
+        assert_eq!(run(&[ev(REMOVE, &["sub/.git"])], &mut fs()), Outcome::Rescan { lost: false });
+        // Not when the directory that held it is gone too.
+        assert_eq!(changes(&[ev(REMOVE, &["gone/.git"])], &mut fs().ignore("gone/.git")), vec![]);
+        // An exclude file that is there with a new `.git/info`.
+        let mut fs =
+            FakeFs::default().known("").with(".git/info/exclude", Kind::File).ignore(".git").ignore(".git/info");
+        assert_eq!(run(&[ev(CREATE_DIR, &[".git/info"])], &mut fs), Outcome::Rescan { lost: false });
         assert_eq!(fs.log, vec!["git "]);
         // `.git/info` itself (seen in recursive mode), and not for removals or `.git` in an ignored directory.
-        let mut fs = FakeFs::default().known("a").ignore("build");
-        changes(&[ev(CREATE_DIR, &["a/.git/info"]), ev(REMOVE, &[".git"]), ev(CREATE_DIR, &["build/.git"])], &mut fs);
+        let mut fs = FakeFs::default().known("a").known("build").ignore("build").ignore("a/.git/info");
+        changes(
+            &[ev(CREATE_DIR, &["a/.git/info"]), ev(REMOVE, &["a/.git/info"]), ev(CREATE_DIR, &["build/.git"])],
+            &mut fs,
+        );
         assert_eq!(fs.log, vec!["git a"]);
         assert_eq!(git_dir_owner("a.git"), None);
         assert_eq!(git_dir_owner("a/x.git/info"), None);
@@ -2016,7 +2031,8 @@ mod tests {
     }
 
     fn quiet_watcher(root: &Path) -> Watcher {
-        let config = WalkConfig { root: root.to_path_buf(), include_hidden: true, ignores: Vec::new() };
+        let config =
+            WalkConfig { root: root.to_path_buf(), include_hidden: true, ignores: Vec::new(), use_ignore_files: true };
         Watcher::start(Arc::new(config), Arc::new(|_| {})).unwrap()
     }
 
@@ -2058,7 +2074,12 @@ mod tests {
     fn forgetting_a_renamed_directory_keeps_the_watch_of_its_new_path() {
         let t = tempfile::TempDir::new().unwrap();
         std::fs::create_dir_all(t.path().join("p/old/sub")).unwrap();
-        let config = WalkConfig { root: t.path().to_path_buf(), include_hidden: true, ignores: Vec::new() };
+        let config = WalkConfig {
+            root: t.path().to_path_buf(),
+            include_hidden: true,
+            ignores: Vec::new(),
+            use_ignore_files: true,
+        };
         let (tx, rx) = channel();
         let tx = Mutex::new(tx);
         let sink: Sink = Arc::new(move |output| drop(lock(&tx).send(output)));
@@ -2142,7 +2163,12 @@ mod tests {
     fn backend_failure_starts_no_debouncer_thread() {
         let t = tempfile::TempDir::new().unwrap();
         hook::fail_backend(t.path());
-        let config = WalkConfig { root: t.path().to_path_buf(), include_hidden: true, ignores: Vec::new() };
+        let config = WalkConfig {
+            root: t.path().to_path_buf(),
+            include_hidden: true,
+            ignores: Vec::new(),
+            use_ignore_files: true,
+        };
         let error = Watcher::start(Arc::new(config), Arc::new(|_| {})).err().expect("a set-up error");
         assert!(error.contains("simulated backend failure"), "{error}");
         assert!(!hook::has_debouncer(t.path()));
