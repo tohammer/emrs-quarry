@@ -5122,6 +5122,95 @@ the message of the `user-error' the command ends with, or nil."
       (should (equal (car (last (quarry-test-grep--replace-results)))
                      '("d/e.txt" 1 applied "replaced"))))))
 
+(ert-deftest quarry-test-grep-replace-apply-hooks-lose-nothing ()
+  "Text that hooks add and the encoding lacks is never lost silently.
+Either file and buffer are as before, or the buffer is kept, modified."
+  (let* ((old "caf\xe9\nfoo\n")
+         (insert-han (lambda (&rest _) (goto-char (point-max)) (insert "\u6f22") nil))
+         (write (lambda (text) (let ((coding-system-for-write 'no-conversion))
+                                 (write-region text nil buffer-file-name nil 'silent))))
+         (lossy "caf\xe9\nbar\n ")
+         (disk-full '(file-error "Write error" "No space left on device"))
+         (other "after saving, the file holds other text than the buffer")
+         (kept-text "caf\u00e9\nbar\n"))
+    (pcase-dolist
+        (`(,name ,hook ,global ,function ,reason . ,kept)
+         ;; KEPT is (BYTES TEXT): what file and buffer hold then.
+         `(("local" write-file-functions nil ,insert-han
+            "a save hook added a character that iso-latin-1-unix cannot encode: \u6f22")
+           ("global" write-file-functions t ,insert-han
+            "a save hook added a character that iso-latin-1-unix cannot encode: \u6f22")
+           ("contents" write-contents-functions nil ,insert-han
+            "a save hook added a character that iso-latin-1-unix cannot encode: \u6f22")
+           ;; Not in the buffer, only in what is written.
+           ("annotate" write-region-annotate-functions nil
+            ,(lambda (&rest _) (list (cons (point-max) "\u6f22"))) ,other)
+           ;; Says that it wrote the file, but did not.
+           ("nothing" write-file-functions nil ,(lambda () t) ,other)
+           ;; Writes the file itself, without the character.
+           ("itself" write-file-functions nil
+            ,(lambda () (funcall insert-han) (funcall write lossy) t)
+            ,other ,lossy ,(concat kept-text "\u6f22"))
+           ("unmodified" write-file-functions nil
+            ,(lambda ()
+               (funcall insert-han)
+               (funcall write lossy)
+               (set-buffer-modified-p nil)
+               t)
+            ,other ,lossy ,(concat kept-text "\u6f22"))
+           ;; As a full disk: part of the file is written.
+           ("cut" write-file-functions nil
+            ,(lambda () (funcall write "caf") (signal (car disk-full) (cdr disk-full)))
+            "Write error: No space left on device" "caf" ,kept-text)))
+      (quarry-test-grep--with-tree (dir '(("x.txt" . "")))
+        (quarry-test-grep--write-bytes dir "x.txt" old)
+        (let* ((make-backup-files nil)
+               (file (expand-file-name "x.txt" dir))
+               (buffer (let ((coding-system-for-read 'latin-1-unix)) (find-file-noselect file)))
+               (default (and (boundp hook) (default-value hook)))
+               (after nil)
+               (warnings nil))
+          (with-current-buffer buffer
+            (unwind-protect
+                (progn
+                  (add-hook hook function nil (not global))
+                  (add-hook 'after-save-hook (lambda () (setq after t)) nil t)
+                  (cl-letf (((symbol-function 'display-warning)
+                             (lambda (_type message &rest _) (push message warnings))))
+                    (should (equal (list name (quarry-grep--replace-in-file
+                                               file '((nil 2 "foo" "bar"))))
+                                   (list name (list reason))))))
+              (set-default hook default))
+            (should (equal (list name (quarry-test-grep--bytes dir "x.txt") (buffer-string))
+                           (cons name (or kept (list old "caf\u00e9\nfoo\n")))))
+            (should (equal (list name (buffer-modified-p) (length warnings))
+                           (list name (and kept t) (if kept 1 0))))
+            (unless kept
+              (should (verify-visited-file-modtime)))
+            (should-not after)
+            (should (eq (coding-system-base buffer-file-coding-system) 'iso-latin-1))
+            (set-buffer-modified-p nil)))))))
+
+(ert-deftest quarry-test-grep-replace-apply-old-file-not-restored ()
+  "When the old file cannot be written back, the buffer keeps its text, modified."
+  (quarry-test-grep--with-tree (dir '(("x.txt" . "foo\ny\n")))
+    (let ((make-backup-files nil)
+          (warnings nil))
+      (with-current-buffer (find-file-noselect (expand-file-name "x.txt" dir))
+        (add-hook 'write-region-annotate-functions
+                  (lambda (&rest _) (list (cons (point-max) "added"))) nil t)
+        (cl-letf (((symbol-function 'quarry-grep--write-file)
+                   (lambda (_file) (error "No space left on device")))
+                  ((symbol-function 'display-warning)
+                   (lambda (_type message &rest _) (push message warnings))))
+          (should (equal (quarry-grep--replace-in-file buffer-file-name '((nil 1 "foo" "bar")))
+                         '("after saving, the file holds other text than the buffer"))))
+        (should (equal (buffer-string) "foo\ny\n"))
+        (should (buffer-modified-p))
+        (should (= (length warnings) 1))
+        (should (string-match-p "No space left on device" (car warnings)))
+        (set-buffer-modified-p nil)))))
+
 (ert-deftest quarry-test-grep-replace-apply-written-then-signal ()
   "A save that wrote the file and then signalled keeps the changes."
   (quarry-test-grep--with-tree (dir '(("a.txt" . "x\nfoo\ny\n")

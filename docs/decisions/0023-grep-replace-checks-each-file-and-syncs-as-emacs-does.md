@@ -42,7 +42,12 @@ commands read properties and never the text.
   with one that `save-buffer` chooses again from a coding cookie or by
   asking (added on 2026-12-26). `save-buffer-coding-system` is bound for
   that, not `coding-system-for-write`, which would also change the
-  encoding of files that save hooks write.
+  encoding of files that save hooks write. Hooks can add text after the
+  check, so it is made again just before the writing, and the file is
+  compared with the buffer after it (added on 2026-12-27). On a
+  difference a file that `save-buffer` wrote gets its old content back;
+  one that a hook or another program wrote is left, since its content
+  may exist nowhere else, and the buffer stays modified.
 - Writes inhibit the handlers that `insert-file-contents-literally`
   inhibits (compressed, encrypted, image files).
 - The target is locked with `lock-file` before writing, with `C-g`
