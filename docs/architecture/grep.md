@@ -59,10 +59,11 @@ searches without replacements.
 The walker comes from `walk::walker`, so the rules for version control
 directories, hidden files, ignore files and extra ignore lines are those
 of the index, with ignore files and hidden files switchable per search.
-That includes the `info/exclude` of a linked worktree or a submodule,
-where `.git` is a file that names the git directory: the `ignore` crate
-does not look there, so `walk::walker` adds it (`LinkedExcludes`), unless
-ignore files are switched off.
+The ignore files are read and applied by `walk::IgnoreRules`, not by the
+`ignore` crate: from the top level of the git repository downwards, and
+with the `info/exclude` of a linked worktree or a submodule (ADR 0029).
+When they would hide all of the searched directory, they do not apply
+(`walk::is_left_out`, asked by the service).
 Only regular files are searched. Symbolic links are not, neither to
 directories (the walker never follows them) nor to files (the index lists
 those; grep leaves them out as `rg` does, so that a file is found once,

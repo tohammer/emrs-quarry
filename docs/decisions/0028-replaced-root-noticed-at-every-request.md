@@ -25,6 +25,11 @@ Options:
 - **Compare in Emacs**, before using an instance. The other callers of the
   service would need it too.
 
+A `stat` hangs when the file system does not answer (a network one whose
+server is gone), and can fail with errors that say nothing about the
+root (`EIO`, `ESTALE`, `EACCES`). Made by the service itself it would
+block every query of a finished index.
+
 ## Decision
 
 The service compares at every request from Emacs, and at once when the
@@ -32,6 +37,12 @@ watcher reports the root removed or renamed, since an inode number can be
 used again. When the root is another one, the service starts over: a new
 `notify` backend, an empty index, a new walk. Without a directory at the
 path nothing is watched, `:watching` is nil and the index is empty.
+
+The `stat` for a request is made by a thread of its own, at most one at a
+time. The request waits 200 ms for it; after a slow one, requests do not
+wait until one was fast again, and the next request uses a late answer.
+Only "not found", "not a directory" and another identity count as a
+replaced root; any other error changes nothing.
 
 A new backend replaces the old one instead of removing each watch, so no
 watch of the old tree can be left over. Backends are numbered; events,
@@ -42,7 +53,10 @@ removal of the old tree would otherwise remove parts of the new one.
 
 - The next prompt after a new clone offers its files, without a command;
   `project-files` and `(:rescan)` wait for the new walk.
-- One `stat` per request.
+- One `stat` per request, handed to another thread and back.
+- When the file system stops answering, one request is up to 200 ms late;
+  the index stays usable, and a replaced root is noticed one request
+  after the file system answers again.
 - A project deleted while nobody asks loses its files from the index at
   once; the new directory is watched and walked at the next request.
 - Where the standard library offers no inode number (Windows), the

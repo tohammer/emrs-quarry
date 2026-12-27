@@ -52,8 +52,8 @@
 //!
 //! **The root.** The directory at the root's path can be replaced: a project is deleted and cloned again, or renamed
 //! and created anew, alone or with a directory above it. On [`Request::RootLost`] and at every request from Lisp the
-//! service asks the watcher ([`Watcher::root_changed`]: one `stat`) and, if so, starts over: the watcher watches the
-//! new root, the index is emptied (`(:changed ...)`), a running walk is abandoned and a new one starts, which counts
+//! service asks the watcher ([`Watcher::root_changed`]: one `stat`, for which it waits briefly) and, if so, starts
+//! over: the watcher watches the new root, the index is emptied (`(:changed ...)`), a running walk is abandoned and a new one starts, which counts
 //! as the first one and answers all waiting replies. `:watching` is false while there is no directory. If the new
 //! root cannot be watched, that is a watcher failure as above. Without a watcher nothing is checked; walks go by the
 //! root's path.
@@ -101,7 +101,9 @@ pub struct Args {
     /// Extra gitignore-syntax lines relative to the root.
     #[serde(default)]
     pub ignores: Vec<String>,
-    /// Whether to watch the file system. With false no [`Watcher`] is created: the index changes only by walks.
+    /// Whether to watch the file system. With false no [`Watcher`] is created: the index changes only by walks. That
+    /// is for a directory somebody named, so no ignore files apply if they would hide all of it
+    /// ([`walk::is_left_out`]).
     #[serde(default = "default_true")]
     pub watch: bool,
 }
@@ -458,7 +460,8 @@ impl Service for IndexService {
             }
             Ok(_) => {}
         }
-        let config = WalkConfig { root, include_hidden: args.include_hidden, ignores: args.ignores };
+        let use_ignore_files = args.watch || !walk::is_left_out(&root);
+        let config = WalkConfig { root, include_hidden: args.include_hidden, ignores: args.ignores, use_ignore_files };
         walk::check_ignores(&config).map_err(Error::new)?;
         let config = Arc::new(config);
         // `Address` is `Send` but not necessarily `Sync`; the watcher sends from several threads.
@@ -1688,9 +1691,30 @@ mod tests {
         assert!(!host.logs().iter().any(|l| l.contains("not watching")));
     }
 
+    /// A directory walked for one prompt that the ignore files hide is listed without them.
+    #[test]
+    fn one_shot_of_an_ignored_directory() {
+        for rules in ["dist/*\n*.zz\n", "dist/\n*.zz\n"] {
+            let t = tree(&["dist/a", "dist/js/b", "dist/js/c.zz", "src/d", "src/e.zz"]);
+            std::fs::write(t.path().join(".gitignore"), rules).unwrap();
+            std::fs::write(t.path().join("dist/js/.gitignore"), "b\n").unwrap();
+            let one_shot = |dir: &str| {
+                let mut a = args(&t.path().join(dir));
+                a.watch = false;
+                a.ignores = vec!["a".to_string()];
+                let mut host = Host::<IndexService>::start(a);
+                indexed_files(&mut host);
+                view_paths(&mut host)
+            };
+            assert_eq!(one_shot("dist"), set(&["js/.gitignore", "js/b", "js/c.zz"]), "{rules:?}");
+            assert_eq!(one_shot("src"), set(&["d"]), "{rules:?}");
+        }
+    }
+
     /// What a fresh walk of `root` lists now.
     fn fresh_walk(root: &Path) -> BTreeSet<String> {
-        let config = WalkConfig { root: root.to_path_buf(), include_hidden: true, ignores: Vec::new() };
+        let config =
+            WalkConfig { root: root.to_path_buf(), include_hidden: true, ignores: Vec::new(), use_ignore_files: true };
         let paths = Mutex::new(BTreeSet::new());
         walk::walk(&config, None, &|| false, &|batch| paths.lock().unwrap().extend(batch)).unwrap();
         paths.into_inner().unwrap()
@@ -1779,6 +1803,31 @@ mod tests {
             assert_follows(&mut host, r, &dirs, &format!("checkout {i} of {branch}"));
         }
         assert!(status(&mut host).watching);
+    }
+
+    /// Ignore files outside a repository stop applying in it when it is created, and apply again when it is gone.
+    #[test]
+    fn watch_repository_created_and_removed() {
+        let t = tree(&["p/a.zz", "p/b", "p/sub/c.yy", "p/sub/deep/d.yy"]);
+        std::fs::write(t.path().join(".gitignore"), "*.zz\n").unwrap();
+        let r = t.path().join("p");
+        std::fs::write(r.join(".ignore"), "*.yy\n").unwrap();
+        let mut host = started(&r);
+        assert_eq!(view_paths(&mut host), set(&[".ignore", "b"]));
+        git(&r, &["init", "-q", "--template="]);
+        wait_paths(&mut host, &[".ignore", "a.zz", "b"]);
+        write(&r, "new.zz");
+        wait_paths(&mut host, &[".ignore", "a.zz", "b", "new.zz"]);
+        std::fs::remove_dir_all(r.join(".git")).unwrap();
+        wait_paths(&mut host, &[".ignore", "b"]);
+        // Inside the tree.
+        git(&r, &["init", "-q", "--template=", "sub"]);
+        wait_paths(&mut host, &[".ignore", "b", "sub/c.yy", "sub/deep/d.yy"]);
+        write(&r, "sub/deep/e.yy");
+        write(&r, "f.yy");
+        wait_paths(&mut host, &[".ignore", "b", "sub/c.yy", "sub/deep/d.yy", "sub/deep/e.yy"]);
+        std::fs::remove_dir_all(r.join("sub/.git")).unwrap();
+        wait_paths(&mut host, &[".ignore", "b"]);
     }
 
     /// The `info/exclude` of the main repository applies in a linked worktree, for the walk and for new files.
@@ -1871,6 +1920,37 @@ mod tests {
         probe.release();
         wait_indexed(&mut host, 1);
         assert_eq!(view_paths(&mut host), set(&["keep"]));
+    }
+
+    /// Links that a new ignore rule hides stay out, although they are looked at while the walk with that rule runs.
+    #[cfg(unix)]
+    #[test]
+    fn watch_links_hidden_by_a_new_rule_during_walk() {
+        use std::os::unix::fs::symlink;
+        for looked_at in [false, true] {
+            let t = tree(&["target", "mods/bin/file"]);
+            let r = t.path();
+            symlink("../../target", r.join("mods/bin/listed")).unwrap();
+            symlink("../../later", r.join("mods/bin/dangling")).unwrap();
+            let probe = hook::install(r);
+            let mut host = started(r);
+            if looked_at {
+                write(r, "marker");
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            probe.hold();
+            std::fs::write(r.join(".gitignore"), "mods/\n").unwrap();
+            assert!(probe.wait_reached(2));
+            write(r, "later");
+            eventually("the new target is listed", || view_paths(&mut host).contains("later"));
+            // The links are looked at 100 ms after a change.
+            std::thread::sleep(Duration::from_millis(500));
+            probe.release();
+            eventually("the walk is done", || status(&mut host).walks == 2);
+            let mut want = set(&[".gitignore", "later", "target"]);
+            want.extend(looked_at.then(|| "marker".to_string()));
+            assert_eq!(view_paths(&mut host), want, "looked at before: {looked_at}");
+        }
     }
 
     /// A file replaced by a directory of the same name is no entry any more, also when the directory is there
@@ -1994,6 +2074,30 @@ mod tests {
         root_renamed_and_recreated(true);
     }
 
+    /// The watcher reports a renamed root by itself: the index is emptied although nobody asks for anything, and a
+    /// new root is noticed although it has the identity of the old one.
+    #[test]
+    fn watch_root_renamed_while_nobody_asks() {
+        for (recursive, at_once) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (t, r) = project(&["a", "d/b"]);
+            watch_hook::same_identity(&r);
+            if recursive {
+                watch_hook::recursive(&r);
+            }
+            write(t.path(), "next/x");
+            let mut host = started(&r);
+            std::fs::rename(&r, t.path().join("old")).unwrap();
+            if !at_once {
+                wait_changed(&mut host, 0, 2);
+            }
+            std::fs::rename(t.path().join("next"), &r).unwrap();
+            if at_once {
+                wait_changed(&mut host, 0, 2);
+            }
+            assert_new_root(&mut host, &r, &[""], &format!("recursive {recursive}, at once {at_once}"));
+        }
+    }
+
     /// Renaming a directory above the root produces no event; the next request notices it.
     #[test]
     fn watch_directory_above_root_renamed() {
@@ -2049,6 +2153,90 @@ mod tests {
         assert_eq!(host.finish_stream::<usize>(second).items, vec![1]);
         assert_eq!(host.finish_stream::<String>(files).items, vec!["x".to_string()]);
         assert_new_root(&mut host, &r, &[""], "after the walks");
+    }
+
+    /// The root is replaced a second time while the first new one is being watched, by a directory with the same
+    /// identity: the removal is all that tells.
+    #[test]
+    fn watch_root_replaced_again_after_its_watch_was_added() {
+        let (t, r) = project(&["a"]);
+        watch_hook::same_identity(&r);
+        let mut host = started(&r);
+        let root = r.clone();
+        watch_hook::around_root_watch(
+            &r,
+            || {},
+            move || {
+                std::fs::remove_dir(&root).unwrap();
+                std::fs::create_dir(&root).unwrap();
+                // Time for the watcher thread to handle the removal.
+                std::thread::sleep(Duration::from_millis(100));
+            },
+        );
+        std::fs::rename(&r, t.path().join("old")).unwrap();
+        std::fs::create_dir(&r).unwrap();
+        eventually("the old files are gone", || view_paths(&mut host).is_empty());
+        eventually("the root is watched", || status(&mut host).watching);
+        write(&r, "x");
+        assert_new_root(&mut host, &r, &[""], "replaced twice");
+    }
+
+    /// The new root is gone when it is to be watched, and there again right after: watching does not end.
+    #[test]
+    fn watch_root_gone_for_a_moment_when_it_is_watched() {
+        let (t, r) = project(&["a"]);
+        let mut host = started(&r);
+        let (gone, back) = (r.clone(), r.clone());
+        watch_hook::around_root_watch(
+            &r,
+            move || std::fs::remove_dir(&gone).unwrap(),
+            move || std::fs::create_dir(&back).unwrap(),
+        );
+        std::fs::rename(&r, t.path().join("old")).unwrap();
+        std::fs::create_dir(&r).unwrap();
+        eventually("the old files are gone", || view_paths(&mut host).is_empty());
+        eventually("the root is watched", || status(&mut host).watching);
+        write(&r, "x");
+        assert_new_root(&mut host, &r, &[""], "replaced twice");
+    }
+
+    /// The file system of the root does not answer: requests are answered from the index, and what happened to the
+    /// root is noticed when it answers again.
+    #[test]
+    fn watch_root_look_hangs() {
+        let (t, r) = project(&["a", "d/b"]);
+        let mut host = started(&r);
+        watch_hook::hold_looks(&r, true);
+        let begin = Instant::now();
+        for _ in 0..20 {
+            assert_eq!(view_paths(&mut host), set(&["a", "d/b"]));
+        }
+        assert!(status(&mut host).watching);
+        assert!(begin.elapsed() < Duration::from_secs(4), "{:?}", begin.elapsed());
+        std::fs::rename(t.path().join("up"), t.path().join("away")).unwrap();
+        write(&r, "x");
+        assert_eq!(view_paths(&mut host), set(&["a", "d/b"]));
+        watch_hook::hold_looks(&r, false);
+        wait_paths(&mut host, &["x"]);
+        assert_new_root(&mut host, &r, &[""], "answers again");
+    }
+
+    /// An error that does not say that the root is gone changes nothing.
+    #[cfg(unix)]
+    #[test]
+    fn watch_root_look_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let (t, r) = project(&["a", "d/b"]);
+        let up = t.path().join("up");
+        let mode = |mode| std::fs::set_permissions(&up, std::fs::Permissions::from_mode(mode)).unwrap();
+        let mut host = started(&r);
+        mode(0o000);
+        let (paths, watching) = (view_paths(&mut host), status(&mut host).watching);
+        mode(0o755);
+        assert_eq!(paths, set(&["a", "d/b"]));
+        assert!(watching);
+        assert_follows(&mut host, &r, &["", "d"], "readable again");
+        assert_eq!(status(&mut host).walks, 1);
     }
 
     /// Changes the watcher found in the old tree arrive after the new root's walk has started.

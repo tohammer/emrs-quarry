@@ -78,7 +78,12 @@ Start argument `:watch BOOL`, default t. With nil, `start` creates no
 `Watcher`: `(:status)` reports `:watching nil`, no `(:watch-failed)`
 event is emitted, and walks report their directories to nobody.
 Everything else, walks, generations, `(:rescan)`, queries, is as with a
-watcher.
+watcher. Changed on 2026-12-27: when the ignore files hide all of the
+root, it is walked without them. They do when they exclude it or a
+directory above it (up to the top level of its repository), or every name
+in it (`dist/*`) without an exception for something that is there. In a
+directory that is not ignored they apply as before, and `:ignores` always
+does.
 
 ### Elisp: records, targets and queries (`lisp/quarry.el`)
 

@@ -333,6 +333,10 @@ Candidates are relative to the directory; the query syntax is the same.
   project, is walked once for the prompt, following the rules of
   [What is indexed](#what-is-indexed). Large directories such as `~` take
   seconds. `C-g` ends the walk.
+- A directory whose files are all ignored, such as `dist/` with `dist/` or
+  `dist/*` in `.gitignore`, is walked without ignore files, so every file
+  in it is offered. `quarry-ignores` still applies. The rules stay when
+  something in the directory is not ignored (`!dist/.gitkeep`).
 
 The plain prompt waits up to a second for the first files and then shows
 what was found by then. The consult prompt fills as the walk goes on.
@@ -377,8 +381,11 @@ Compared with `project-files`:
   `project-vc-include-untracked`.
 - `project-vc-ignores` does not apply; use `quarry-ignores`.
 - `.gitignore`, `.ignore`, `.git/info/exclude` and your global git
-  excludes apply, also outside git repositories and from directories
-  above the root (above its target, if the root is a symbolic link).
+  excludes apply. In a git repository they are read from its top level
+  downwards, as git does: a `~/.gitignore` does not affect the projects
+  below your home directory, and a repository inside the project has
+  rules of its own. Without a repository those of all directories above
+  the root apply (above its target, if the root is a symbolic link).
 - In a linked worktree or a submodule the `info/exclude` of its git
   directory applies. That file is not watched: after changing it, or an
   ignore file above the root, run `quarry-rescan`.
@@ -393,8 +400,8 @@ Compared with `project-files`:
 
 Created, deleted and renamed files show up in the next query, about
 100 ms after the change. A changed ignore file makes quarry walk the
-project again in the background, and so does a project directory that was
-deleted or renamed and then created anew.
+project again in the background, and so do `git init` and a project
+directory that was deleted or renamed and then created anew.
 
 ### Speed
 

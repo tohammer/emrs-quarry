@@ -7,8 +7,7 @@
 //! that point is missed. In addition, `<dir>/.git/info` is watched when it exists, so a change to
 //! `.git/info/exclude` is seen although `.git` itself is not watched: it is checked (one `stat` while not
 //! watched) whenever a walk confirms the directory, the root at the start of every full walk, and when a `.git`
-//! (or `.git/info`) directory is created or renamed into a known directory (`git init`); if that new `.git`
-//! already has an `info/exclude`, whose rules now apply, a full rescan follows. Elsewhere (macOS FSEvents, Windows) the
+//! (or `.git/info`) directory is created or renamed into a known directory (`git init`). Elsewhere (macOS FSEvents, Windows) the
 //! root is watched recursively and events below ignored directories are filtered ([`Mode::Recursive`]).
 //!
 //! In both modes the watcher keeps the set of known directories (root-relative), each stamped with the value of
@@ -37,6 +36,9 @@
 //! is one; until then [`Watcher::is_watching`] is false. What is still under way for the old root (events in the old
 //! backend, translations in the watcher thread) carries the number of its backend and is dropped.
 //!
+//! That look at the path is made on a thread of its own ([`Looks`]), since it can hang on a network file system. A
+//! look that is late or fails for another reason than "not there" changes nothing.
+//!
 //! **Threads.** `notify` runs its backend thread and the debouncer's thread. The backend is created first, so
 //! that a failure to create it (inotify instance limit, too many open files) leaves no debouncer thread behind.
 //! The debouncer hands each batch of debounced events to a channel; the watcher's own thread (`quarry-watch`)
@@ -61,12 +63,13 @@
 //!
 //! **Symbolic links.** A link to a file is an entry, so it comes and goes with its target, for which there is no
 //! event at the link's path. The watcher keeps the set of links that walks and events met and looks at all of them
-//! shortly after any change ([`Shared::check_links`]), at most every [`LINK_DELAY`]; that covers links to links and
-//! targets reached through linked directories. A target that is not watched (outside the root, or excluded) makes no
+//! shortly after any change ([`Shared::check_links`], [`LinkTimer`]); that covers links to links and targets reached
+//! through linked directories. A target that is not watched (outside the root, or excluded) makes no
 //! event: its link is corrected at the next change somewhere below the root, or at the next full walk.
 //!
 //! **Full rescans.** A change to `.gitignore`, `.ignore` or `.git/info/exclude` in a directory that is not
-//! ignored, or lost events (notify's rescan flag, which inotify sets on queue overflow and FSEvents on dropped
+//! ignored, a `.git` that appears in or goes from such a directory (ignore files apply from the top level of a
+//! repository downwards, see [`IgnoreRules`]), or lost events (notify's rescan flag, which inotify sets on queue overflow and FSEvents on dropped
 //! events), produce [`Output::Rescan`] instead of incremental changes; the rest of that batch is dropped,
 //! since the walk starts after those events and sees their effect (it re-adds the watches if the batch reported a
 //! directory, see above). Ignore rules are cached per directory
@@ -99,6 +102,17 @@ const DEBOUNCE: Duration = Duration::from_millis(100);
 
 /// How long after a change the symbolic links are looked at, together for all changes in between.
 const LINK_DELAY: Duration = Duration::from_millis(100);
+
+/// The watcher rests this many times as long as the last look at the links took before the next one, so that many
+/// links and continuing changes do not keep a core busy.
+const LINK_REST: u32 = 20;
+
+/// How long a request waits for the look at the root's path (see [`Looks`]).
+const LOOK_WAIT: Duration = Duration::from_millis(200);
+
+/// How often and how far apart [`Watcher::renew`] tries to create a new backend.
+const RENEW_TRIES: u32 = 20;
+const RENEW_PAUSE: Duration = Duration::from_millis(10);
 
 /// One change to the index, with a root-relative path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -235,6 +249,16 @@ fn create_backend(_root: &Path, number: u64, tx: Sender<Msg>, slot: Slot) -> not
     RecommendedWatcher::new(handler, notify::Config::default())
 }
 
+/// Does an error from adding a watch say that nothing is at the path?
+fn is_not_found(e: &notify::Error) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    match &e.kind {
+        notify::ErrorKind::PathNotFound => true,
+        notify::ErrorKind::Io(e) => matches!(e.kind(), NotFound | NotADirectory),
+        _ => false,
+    }
+}
+
 /// Is an error from adding a watch fatal for the whole watcher (rather than for one directory)?
 fn watch_error_is_fatal(e: &notify::Error) -> bool {
     matches!(e.kind, notify::ErrorKind::MaxFilesWatch | notify::ErrorKind::Generic(_))
@@ -261,21 +285,117 @@ fn fatal_errors(errors: &[notify::Error]) -> Option<String> {
 /// Identifies a directory on disk whatever its path is: device and inode number.
 type DirId = (u64, u64);
 
-/// The identity of the directory at `path` (a symbolic link is followed); `None` if there is no directory.
-fn dir_id(path: &Path) -> Option<DirId> {
-    let meta = std::fs::metadata(path).ok().filter(|m| m.is_dir())?;
+/// What a path leads to (a symbolic link is followed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Found {
+    Dir(DirId),
+    /// Nothing, or no directory.
+    NoDir,
+    /// An error that says neither, such as a file server that is gone or a directory above that cannot be searched.
+    Unknown,
+}
+
+fn look_at(path: &Path) -> Found {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => meta,
+        Ok(_) => return Found::NoDir,
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => return Found::NoDir,
+        Err(_) => return Found::Unknown,
+    };
     #[cfg(unix)]
     let id = {
         use std::os::unix::fs::MetadataExt;
         (meta.dev(), meta.ino())
     };
+    #[cfg(test)]
+    let id = if hook::has_same_identity(path) { (0, 1) } else { id };
     // The creation time stands in for the file index, which the standard library does not offer.
     #[cfg(not(unix))]
     let id = {
         let created = meta.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
         created.map_or((0, 0), |d| (d.as_secs(), u64::from(d.subsec_nanos())))
     };
-    Some(id)
+    Found::Dir(id)
+}
+
+/// The identity of the directory at `path`; `None` if there is none, or none that can be looked at.
+fn dir_id(path: &Path) -> Option<DirId> {
+    match look_at(path) {
+        Found::Dir(id) => Some(id),
+        Found::NoDir | Found::Unknown => None,
+    }
+}
+
+/// The answer to a look at the root's path.
+struct Look {
+    /// The number of the backend when it was asked for.
+    backend: u64,
+    found: Found,
+    took: Duration,
+}
+
+/// Looks at the root's path on a thread of its own, because a look at a file system that does not answer (a network
+/// one whose server is gone) hangs, and the service must go on answering from its index. There is one look at a
+/// time; one that takes longer than [`LOOK_WAIT`] is used by the first request after its end, and requests do not
+/// wait for looks until one was fast again.
+struct Looks {
+    /// Asks for a look; the thread ends when this is dropped, after the look it is at.
+    ask: Sender<u64>,
+    answers: Receiver<Look>,
+    under_way: bool,
+    slow: bool,
+}
+
+impl Looks {
+    fn start(root: PathBuf) -> std::io::Result<Looks> {
+        let (ask, asked) = channel();
+        let (answer, answers) = channel();
+        std::thread::Builder::new().name("quarry-root".to_string()).spawn(move || {
+            for backend in asked {
+                let begin = Instant::now();
+                #[cfg(test)]
+                hook::root_look(&root);
+                let found = look_at(&root);
+                if answer.send(Look { backend, found, took: begin.elapsed() }).is_err() {
+                    break;
+                }
+            }
+        })?;
+        Ok(Looks { ask, answers, under_way: false, slow: false })
+    }
+
+    /// Whether what is at the root's path `differs` from what the backend with this number watches; false while
+    /// that is not known.
+    fn any(&mut self, backend: u64, differs: impl Fn(Found) -> bool) -> bool {
+        if self.under_way {
+            let Ok(look) = self.answers.try_recv() else { return false };
+            self.finished(&look);
+            if look.backend == backend && differs(look.found) {
+                return true;
+            }
+        }
+        if self.ask.send(backend).is_err() {
+            return false;
+        }
+        self.under_way = true;
+        let wait = if self.slow { Duration::ZERO } else { LOOK_WAIT };
+        match self.answers.recv_timeout(wait) {
+            Ok(look) => {
+                self.finished(&look);
+                differs(look.found)
+            }
+            Err(_) => {
+                self.slow = true;
+                false
+            }
+        }
+    }
+
+    fn finished(&mut self, look: &Look) {
+        self.under_way = false;
+        self.slow = look.took > LOOK_WAIT;
+    }
 }
 
 /// A known directory.
@@ -402,17 +522,33 @@ impl Shared {
     }
 
     /// Watches the root and records what is watched. The identity is taken before the watch is added: a root
-    /// replaced in between then counts as changed at the next look instead of never.
+    /// replaced in between then counts as changed at the next look instead of never. It is also recorded before
+    /// that, since a removal can be reported as soon as there is a watch, and must find a watched root then. When
+    /// nothing is at the path the root is missing, which is no error, even if there is a directory again by now.
     fn watch_root(&self, st: &mut DirState) -> Result<(), String> {
-        let id = dir_id(&self.root).unwrap_or_default();
+        let Some(id) = dir_id(&self.root) else {
+            lock(&self.root_watch).state = RootState::Missing;
+            return Ok(());
+        };
         let recursive = match self.mode {
             Mode::PerDir => RecursiveMode::NonRecursive,
             Mode::Recursive => RecursiveMode::Recursive,
         };
-        if let Some(watcher) = lock(&self.backend).as_mut() {
-            watcher
-                .watch(&self.root, recursive)
-                .map_err(|e| format!("cannot watch {}: {}", self.root.display(), describe(&e)))?;
+        lock(&self.root_watch).state = RootState::Watched(id);
+        #[cfg(test)]
+        hook::root_watch_step(&self.root);
+        let result = lock(&self.backend).as_mut().map_or(Ok(()), |watcher| watcher.watch(&self.root, recursive));
+        #[cfg(test)]
+        hook::root_watch_step(&self.root);
+        if let Err(e) = result {
+            let mut root = lock(&self.root_watch);
+            if root.state == RootState::Watched(id) {
+                root.state = RootState::Missing;
+            }
+            if is_not_found(&e) {
+                return Ok(());
+            }
+            return Err(format!("cannot watch {}: {}", self.root.display(), describe(&e)));
         }
         let stamp = st.clock;
         match self.mode {
@@ -425,7 +561,6 @@ impl Shared {
                 st.dirs.insert(String::new(), Known { stamp, id: None });
             }
         }
-        lock(&self.root_watch).state = RootState::Watched(id);
         Ok(())
     }
 
@@ -609,29 +744,31 @@ impl Shared {
     }
 
     /// Looks at every symbolic link and returns the changes of those that lead to a file now and did not, or the
-    /// other way round.
-    fn check_links(&self) -> Vec<Change> {
+    /// other way round. A link that `rules` exclude is forgotten: a new ignore rule can hide one that the walk
+    /// applying the rule, still running, has not dropped yet.
+    fn check_links(&self, rules: &mut IgnoreRules) -> Vec<Change> {
         let links: Vec<(String, u64, Option<bool>)> =
             lock(&self.state).links.iter().map(|(rel, link)| (rel.clone(), link.meeting, link.listed)).collect();
         let mut changes = Vec::new();
         for (rel, meeting, listed) in links {
             let abs = self.abs(&rel);
-            let is_link = std::fs::symlink_metadata(&abs).is_ok_and(|m| m.is_symlink());
             let is_file = std::fs::metadata(&abs).is_ok_and(|m| m.is_file());
-            if is_link && listed == Some(is_file) {
+            if listed == Some(is_file) {
                 continue;
             }
+            let is_link = std::fs::symlink_metadata(&abs).is_ok_and(|m| m.is_symlink());
+            let forget = !is_link || (is_file && rules.is_ignored(&rel, false));
             self.with_state(|st| {
                 if let Some(link) = st.links.get_mut(&rel).filter(|link| link.meeting == meeting) {
                     link.listed = Some(is_file);
-                    if !is_link {
+                    if forget {
                         st.links.remove(&rel);
                     }
                 }
                 Ok(())
             });
             // What became of a path that is no link any more, its own events tell.
-            if is_link {
+            if !forget {
                 changes.push(if is_file { Change::Add(rel) } else { Change::Remove(rel) });
             }
         }
@@ -699,6 +836,7 @@ pub struct Watcher {
     /// Where each backend passes its events on to.
     slot: Slot,
     shared: Arc<Shared>,
+    looks: Mutex<Looks>,
 }
 
 /// Returned by [`Watcher::begin_walk`], passed back to [`Watcher::walk_done`].
@@ -774,6 +912,7 @@ impl Watcher {
             sink,
         });
         shared.watch_root(&mut lock(&shared.state))?;
+        let looks = Looks::start(config.root.clone()).map_err(|e| format!("cannot start the root's thread: {e}"))?;
         #[cfg(test)]
         hook::register(&config.root, &shared);
 
@@ -782,7 +921,7 @@ impl Watcher {
             .name("quarry-watch".to_string())
             .spawn(move || run(thread_shared, config, rx))
             .map_err(|e| format!("cannot start the watcher thread: {e}"))?;
-        Ok(Watcher { debouncer: Some(debouncer), tx, slot, shared })
+        Ok(Watcher { debouncer: Some(debouncer), tx, slot, shared, looks: Mutex::new(looks) })
     }
 
     /// Watching the root: not failed, and the root was neither missing nor lost when last looked at.
@@ -796,17 +935,22 @@ impl Watcher {
     }
 
     /// Whether the root's path leads to another directory than the watched one: the root was removed or renamed,
-    /// alone or with a directory above it (of which there is no event), or it appeared. Costs one `stat`.
+    /// alone or with a directory above it (of which there is no event), or it appeared. Costs one `stat`; false
+    /// while its answer is overdue or an error (see [`Looks`]).
     pub fn root_changed(&self) -> bool {
         if !self.shared.is_active() {
             return false;
         }
-        let state = lock(&self.shared.root_watch).state;
-        match state {
-            RootState::Watched(id) => dir_id(&self.shared.root) != Some(id),
-            RootState::Lost => true,
-            RootState::Missing => dir_id(&self.shared.root).is_some(),
-        }
+        let (backend, state) = {
+            let root = lock(&self.shared.root_watch);
+            (root.backend, root.state)
+        };
+        let differs = |found| match (state, found) {
+            (_, Found::Unknown) => false,
+            (RootState::Watched(id), found) => found != Found::Dir(id),
+            (_, found) => found != Found::NoDir,
+        };
+        state == RootState::Lost || lock(&self.looks).any(backend, differs)
     }
 
     /// Drops every watch and starts over with the directory that is at the root's path now; without one nothing
@@ -836,14 +980,19 @@ impl Watcher {
         if dir_id(&shared.root).is_none() {
             return Ok(());
         }
-        let backend = create_backend(&shared.root, number, self.tx.clone(), self.slot.clone())
-            .map_err(|e| format!("cannot start the file watcher: {}", describe(&e)))?;
+        // The old backend's thread closes its inotify instance some time after the drop, and until then the new one
+        // can be one too many for the limit.
+        let mut tries = 0;
+        let backend = loop {
+            tries += 1;
+            match create_backend(&shared.root, number, self.tx.clone(), self.slot.clone()) {
+                Ok(backend) => break backend,
+                Err(_) if tries < RENEW_TRIES => std::thread::sleep(RENEW_PAUSE),
+                Err(e) => return Err(format!("cannot start the file watcher: {}", describe(&e))),
+            }
+        };
         *lock(&shared.backend) = Some(backend);
-        match shared.watch_root(&mut st) {
-            // Gone again.
-            Err(_) if dir_id(&shared.root).is_none() => Ok(()),
-            result => result,
-        }
+        shared.watch_root(&mut st)
     }
 
     /// Called when a full walk starts; returns its directory tracker and the stamp to pass to
@@ -889,24 +1038,59 @@ impl Drop for Watcher {
     }
 }
 
+/// When to look at the symbolic links.
+#[derive(Default)]
+struct LinkTimer {
+    due: Option<Instant>,
+    /// Not before this.
+    rested: Option<Instant>,
+}
+
+impl LinkTimer {
+    /// Something changed that may have touched a target.
+    fn changed(&mut self, now: Instant) {
+        let due = now + LINK_DELAY;
+        self.due.get_or_insert(self.rested.map_or(due, |rested| due.max(rested)));
+    }
+
+    /// Whether to look now.
+    fn is_due(&self, now: Instant) -> bool {
+        self.due.is_some_and(|due| due <= now)
+    }
+
+    fn looked(&mut self, begin: Instant, end: Instant) {
+        self.due = None;
+        self.rested = Some(end + (end - begin) * LINK_REST);
+    }
+}
+
 /// The watcher thread.
 fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
     let mut rules = IgnoreRules::new(&config);
     let mut walks = shared.walks.load(Ordering::Relaxed);
+    // The rule cache is cleared at every full walk.
+    let mut refresh_rules = |rules: &mut IgnoreRules| {
+        let now = shared.walks.load(Ordering::Relaxed);
+        if now != walks {
+            rules.clear();
+            walks = now;
+        }
+    };
     // A message taken from the channel while collecting removals, handled next.
     let mut next: Option<Msg> = None;
-    // When to look at the symbolic links, after a change that may have touched a target.
-    let mut links_due: Option<Instant> = None;
+    let mut links = LinkTimer::default();
     loop {
-        if links_due.is_some_and(|due| due <= Instant::now()) {
-            links_due = None;
+        let begin = Instant::now();
+        if links.is_due(begin) {
             let backend = shared.backend_number();
-            let changes = shared.check_links();
+            refresh_rules(&mut rules);
+            let changes = shared.check_links(&mut rules);
+            links.looked(begin, Instant::now());
             if !changes.is_empty() && shared.is_active() {
                 (shared.sink)(Output::Changes { backend, changes });
             }
         }
-        let received = match (next.take(), links_due) {
+        let received = match (next.take(), links.due) {
             (Some(msg), _) => Ok(msg),
             (None, None) => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
             (None, Some(due)) => rx.recv_timeout(due.saturating_duration_since(Instant::now())),
@@ -923,14 +1107,6 @@ fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
         let number = shared.backend_number();
         let disk_fs =
             |rules| DiskFs { shared: &shared, config: &config, rules, backend: number, links: RefCell::default() };
-        // The rule cache is cleared at every full walk.
-        let mut refresh_rules = |rules: &mut IgnoreRules| {
-            let now = shared.walks.load(Ordering::Relaxed);
-            if now != walks {
-                rules.clear();
-                walks = now;
-            }
-        };
         match msg {
             Msg::Prune(stamp) => shared.prune(stamp),
             Msg::Events(Err(errors)) => {
@@ -968,7 +1144,7 @@ fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
                 let mut fs = disk_fs(&mut rules);
                 let changes = translate_removed(&paths, &roots, &mut fs);
                 fs.meet_links();
-                links_due.get_or_insert_with(|| Instant::now() + LINK_DELAY);
+                links.changed(Instant::now());
                 if !changes.is_empty() && !shared.closed.load(Ordering::Relaxed) {
                     (shared.sink)(Output::Changes { backend: number, changes });
                 }
@@ -983,7 +1159,7 @@ fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
                 let outcome = translate(&events, &roots, &mut fs);
                 fs.meet_links();
                 if events.iter().any(is_structural) {
-                    links_due.get_or_insert_with(|| Instant::now() + LINK_DELAY);
+                    links.changed(Instant::now());
                 }
                 match outcome {
                     Outcome::Rescan { lost } => {
@@ -1142,7 +1318,10 @@ fn is_structural(event: &DebouncedEvent) -> bool {
 /// The outcome for a batch that needs a full walk; its other events are dropped.
 fn rescan(events: &[DebouncedEvent], roots: &[PathBuf], fs: &impl Fs) -> Outcome {
     let mut paths = events.iter().filter(|e| is_structural(e)).flat_map(|e| &e.paths);
-    let lost = paths.any(|p| relative(roots, p).is_some_and(|rel| !rel.is_empty() && fs.kind(&rel) == Kind::Dir));
+    let lost = paths.any(|p| {
+        relative(roots, p)
+            .is_some_and(|rel| !rel.is_empty() && git_dir_owner(&rel).is_none() && fs.kind(&rel) == Kind::Dir)
+    });
     Outcome::Rescan { lost }
 }
 
@@ -1178,12 +1357,14 @@ pub(crate) fn translate(events: &[DebouncedEvent], roots: &[PathBuf], fs: &mut i
                 EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => i == 0,
                 _ => true,
             };
-            if !removed
-                && let Some(owner) = git_dir_owner(&rel)
+            if let Some(owner) = git_dir_owner(&rel)
                 && (owner.is_empty() || !fs.is_ignored(owner, true))
-                && fs.git_dir_created(owner)
             {
-                return rescan(events, roots, fs);
+                let exclude = !removed && fs.git_dir_created(owner);
+                let boundary = !rel.ends_with("/info") && fs.is_known_dir(owner);
+                if exclude || boundary {
+                    return rescan(events, roots, fs);
+                }
             }
             match paths.iter_mut().find(|(p, _)| *p == rel) {
                 Some((_, r)) => *r |= removed,
@@ -1266,18 +1447,24 @@ pub(crate) fn translate_removed(paths: &[PathBuf], roots: &[PathBuf], fs: &mut i
 }
 
 /// Test hooks keyed by the project root: make set-up or the backend fail, force [`Mode::Recursive`], inspect the
-/// known (watched) directories, and simulate lost events and lost watches.
+/// known (watched) directories, simulate lost events and lost watches, and act while the root is being watched.
 #[cfg(test)]
 pub(crate) mod hook {
     use super::Shared;
-    use std::collections::{BTreeSet, HashMap, HashSet};
+    use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, LazyLock, Mutex, Weak};
 
+    type Step = Box<dyn FnOnce() + Send>;
+
     static FAIL_SETUP: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
-    static FAIL_BACKEND: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+    /// How many more times.
+    static FAIL_BACKEND: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
     static DEBOUNCERS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
     static RECURSIVE: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+    static SAME_IDENTITY: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+    static ROOT_WATCH_STEPS: LazyLock<Mutex<HashMap<PathBuf, VecDeque<Step>>>> = LazyLock::new(Default::default);
+    static HELD_LOOKS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
     static WATCHERS: LazyLock<Mutex<HashMap<PathBuf, Weak<Shared>>>> = LazyLock::new(Default::default);
 
     /// Watcher set-up for `root` fails from now on.
@@ -1287,11 +1474,68 @@ pub(crate) mod hook {
 
     /// Creating the backend watcher for `root` fails from now on.
     pub fn fail_backend(root: &Path) {
-        FAIL_BACKEND.lock().unwrap().insert(root.to_path_buf());
+        fail_backends(root, usize::MAX);
+    }
+
+    /// Creating the backend watcher for `root` fails the next `times` times.
+    pub fn fail_backends(root: &Path, times: usize) {
+        FAIL_BACKEND.lock().unwrap().insert(root.to_path_buf(), times);
     }
 
     pub(super) fn backend_fails(root: &Path) -> bool {
-        FAIL_BACKEND.lock().unwrap().contains(root)
+        let mut left = FAIL_BACKEND.lock().unwrap();
+        left.get_mut(root).is_some_and(|left| {
+            let fails = *left > 0;
+            *left = left.saturating_sub(1);
+            fails
+        })
+    }
+
+    /// Every directory at the path `root` has the same identity from now on, as when a file system gives a new
+    /// directory the inode number of the removed one.
+    pub fn same_identity(root: &Path) {
+        SAME_IDENTITY.lock().unwrap().insert(root.to_path_buf());
+    }
+
+    pub(super) fn has_same_identity(path: &Path) -> bool {
+        SAME_IDENTITY.lock().unwrap().contains(path)
+    }
+
+    /// Looks at what is at the path `root` hang from now on, for 5 seconds each at most, as on a file system whose
+    /// server does not answer; or no longer.
+    pub fn hold_looks(root: &Path, hold: bool) {
+        let mut held = HELD_LOOKS.lock().unwrap();
+        if hold {
+            held.insert(root.to_path_buf())
+        } else {
+            held.remove(root)
+        };
+    }
+
+    pub(super) fn root_look(root: &Path) {
+        for _ in 0..1000 {
+            if !HELD_LOOKS.lock().unwrap().contains(root) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// The next time the watch of `root` is added, `before` runs just before and `after` just after that.
+    pub fn around_root_watch(
+        root: &Path,
+        before: impl FnOnce() + Send + 'static,
+        after: impl FnOnce() + Send + 'static,
+    ) {
+        let steps: [Step; 2] = [Box::new(before), Box::new(after)];
+        ROOT_WATCH_STEPS.lock().unwrap().entry(root.to_path_buf()).or_default().extend(steps);
+    }
+
+    pub(super) fn root_watch_step(root: &Path) {
+        let step = ROOT_WATCH_STEPS.lock().unwrap().get_mut(root).and_then(VecDeque::pop_front);
+        if let Some(step) = step {
+            step();
+        }
     }
 
     pub(super) fn debouncer_started(root: &Path) {
@@ -1738,26 +1982,57 @@ mod tests {
     }
 
     #[test]
-    fn git_dir_created_watches_info_and_rescans_with_exclude() {
-        // A `.git` directory with no exclude file: watched, no rescan, the rest of the batch is translated.
-        let mut fs = FakeFs::default().known("").known("sub").with("x", Kind::File).ignore(".git").ignore("sub/.git");
-        assert_eq!(changes(&[ev(CREATE_DIR, &["sub/.git"]), ev(CREATE_FILE, &["x"])], &mut fs), vec![add("x")]);
-        assert_eq!(fs.log, vec!["git sub"]);
-        // With an exclude file its rules now apply: a rescan.
-        let mut fs = FakeFs::default().known("").with(".git/info/exclude", Kind::File).ignore(".git");
-        assert_eq!(run(&[ev(RENAME_TO, &[".git"])], &mut fs), Outcome::Rescan { lost: false });
+    fn git_dir_created_watches_info_and_rescans() {
+        // A `.git` is the top level of a repository, so other ignore files apply now; the same when it goes.
+        let fs =
+            || FakeFs::default().known("").known("sub").with("sub/.git", Kind::Dir).ignore(".git").ignore("sub/.git");
+        let mut created = fs();
+        assert_eq!(run(&[ev(CREATE_DIR, &["sub/.git"])], &mut created), Outcome::Rescan { lost: false });
+        assert_eq!(created.log, vec!["git sub"]);
+        assert_eq!(run(&[ev(CREATE_FILE, &["sub/.git"])], &mut fs()), Outcome::Rescan { lost: false });
+        assert_eq!(run(&[ev(REMOVE, &["sub/.git"])], &mut fs()), Outcome::Rescan { lost: false });
+        // Not when the directory that held it is gone too.
+        assert_eq!(changes(&[ev(REMOVE, &["gone/.git"])], &mut fs().ignore("gone/.git")), vec![]);
+        // An exclude file that is there with a new `.git/info`.
+        let mut fs =
+            FakeFs::default().known("").with(".git/info/exclude", Kind::File).ignore(".git").ignore(".git/info");
+        assert_eq!(run(&[ev(CREATE_DIR, &[".git/info"])], &mut fs), Outcome::Rescan { lost: false });
         assert_eq!(fs.log, vec!["git "]);
         // `.git/info` itself (seen in recursive mode), and not for removals or `.git` in an ignored directory.
-        let mut fs = FakeFs::default().known("a").ignore("build");
-        changes(&[ev(CREATE_DIR, &["a/.git/info"]), ev(REMOVE, &[".git"]), ev(CREATE_DIR, &["build/.git"])], &mut fs);
+        let mut fs = FakeFs::default().known("a").known("build").ignore("build").ignore("a/.git/info");
+        changes(
+            &[ev(CREATE_DIR, &["a/.git/info"]), ev(REMOVE, &["a/.git/info"]), ev(CREATE_DIR, &["build/.git"])],
+            &mut fs,
+        );
         assert_eq!(fs.log, vec!["git a"]);
         assert_eq!(git_dir_owner("a.git"), None);
         assert_eq!(git_dir_owner("a/x.git/info"), None);
         assert_eq!(git_dir_owner(".git/info"), Some(""));
     }
 
+    /// After a slow look at the links the next one waits, unless nothing happened for a while.
+    #[test]
+    fn looks_at_links_rest_after_slow_ones() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut timer = LinkTimer::default();
+        assert!(!timer.is_due(at(1000)));
+        timer.changed(at(0));
+        timer.changed(at(50));
+        assert!(!timer.is_due(at(99)) && timer.is_due(at(100)));
+        timer.looked(at(100), at(200));
+        assert!(!timer.is_due(at(9000)));
+        // A change right after it waits 20 times the 100 ms it took, a later one only as usual.
+        timer.changed(at(210));
+        assert!(!timer.is_due(at(2199)) && timer.is_due(at(2200)));
+        timer.looked(at(2200), at(2201));
+        timer.changed(at(5000));
+        assert!(!timer.is_due(at(5099)) && timer.is_due(at(5100)));
+    }
+
     fn quiet_watcher(root: &Path) -> Watcher {
-        let config = WalkConfig { root: root.to_path_buf(), include_hidden: true, ignores: Vec::new() };
+        let config =
+            WalkConfig { root: root.to_path_buf(), include_hidden: true, ignores: Vec::new(), use_ignore_files: true };
         Watcher::start(Arc::new(config), Arc::new(|_| {})).unwrap()
     }
 
@@ -1799,7 +2074,12 @@ mod tests {
     fn forgetting_a_renamed_directory_keeps_the_watch_of_its_new_path() {
         let t = tempfile::TempDir::new().unwrap();
         std::fs::create_dir_all(t.path().join("p/old/sub")).unwrap();
-        let config = WalkConfig { root: t.path().to_path_buf(), include_hidden: true, ignores: Vec::new() };
+        let config = WalkConfig {
+            root: t.path().to_path_buf(),
+            include_hidden: true,
+            ignores: Vec::new(),
+            use_ignore_files: true,
+        };
         let (tx, rx) = channel();
         let tx = Mutex::new(tx);
         let sink: Sink = Arc::new(move |output| drop(lock(&tx).send(output)));
@@ -1852,6 +2132,17 @@ mod tests {
         assert!(!watcher.shared.is_known("d"));
     }
 
+    /// At the limit of inotify instances the old backend, which its own thread closes, is in the way of the new one
+    /// for a moment.
+    #[test]
+    fn new_backend_waits_for_the_old_one_to_close() {
+        let t = tempfile::TempDir::new().unwrap();
+        let watcher = quiet_watcher(t.path());
+        hook::fail_backends(t.path(), 3);
+        watcher.renew().unwrap();
+        assert!(watcher.is_watching());
+    }
+
     #[test]
     fn dropped_directory_events_make_watches_doubtful() {
         let mut fs = FakeFs::default().known("d").with("d", Kind::Dir).with("f", Kind::File);
@@ -1872,7 +2163,12 @@ mod tests {
     fn backend_failure_starts_no_debouncer_thread() {
         let t = tempfile::TempDir::new().unwrap();
         hook::fail_backend(t.path());
-        let config = WalkConfig { root: t.path().to_path_buf(), include_hidden: true, ignores: Vec::new() };
+        let config = WalkConfig {
+            root: t.path().to_path_buf(),
+            include_hidden: true,
+            ignores: Vec::new(),
+            use_ignore_files: true,
+        };
         let error = Watcher::start(Arc::new(config), Arc::new(|_| {})).err().expect("a set-up error");
         assert!(error.contains("simulated backend failure"), "{error}");
         assert!(!hook::has_debouncer(t.path()));

@@ -132,19 +132,9 @@ noticeably slower than `quarry-find-file`'s.
 ## Review of 2026-12-26: open points
 
 Origin: full review of emrs, quarry and emrs-dirdiff, 2026-12-26. Its other
-findings are fixed on the branch `fix/review-2026-12-26`; these wait for a
-decision or were found while fixing.
+findings are fixed on the branch `fix/review-2026-12-26`; these were
+found while fixing.
 
-- **To decide: an ignore file above the root can empty the index of a
-  separate repository** (`src/walk.rs`, `parents(true)` with
-  `require_git(false)`). `~/.gitignore` with `*` (dotfiles repository)
-  hides every project below it, while `project-find-file` lists the files.
-  Recommended: stop at the repository boundary; else warn when a walk
-  finds no file.
-- **To decide: the directory commands are empty in many ignored
-  directories,** for example with `dist/*` in the root's `.gitignore`
-  (`quarry--dir-target`). Recommended: no ignore files for a one-shot
-  whose directory is itself ignored; else document it.
 - **A symlink's target outside the watched directories** is noticed only at
   the next change inside the project.
 - **The exclude file of a linked worktree or submodule is not watched**
