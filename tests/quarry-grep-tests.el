@@ -3980,6 +3980,34 @@ DISPLAY is the text of the `display' property, or nil."
       (should-not (search 100))
       (should-not (search 1)))))
 
+(ert-deftest quarry-test-grep-replace-off-equal-lines-while-running ()
+  "Searching again before the end does not make a match uncertain for good."
+  (dolist (stop '(rerun cancel limit))
+    (quarry-test-grep--with-replace (dir '(("a.txt" . "foo_1\nfoo_2\n")) "foo_([0-9])" "bar_$1")
+      (quarry-test-grep--switch "a.txt" 1 "foo_1")
+      (quarry-test-grep--write-bytes dir "a.txt" "foo_1\nfoo_3\n")
+      (set-file-times (expand-file-name "a.txt" dir) 1000)
+      (quarry-test-grep--with-fake-stream
+        (quarry-grep-rerun)
+        (pcase-let ((`(,_ ,batch ,end) (car quarry-test-grep--fake)))
+          (funcall batch
+                   (list (list :file :path "a.txt" :mtime 1000000
+                               :lines (list (list :n 1 :text "foo_1" :spans '((0 5))
+                                                  :replacements '("bar_1"))))))
+          (should (equal (quarry-test-grep--off-matches) '(("a.txt" 1 "foo_1"))))
+          (pcase stop
+            ('cancel (funcall end 'cancelled nil))
+            ('limit (funcall batch (list (list :summary :truncated t)))
+                    (funcall end 'done nil)))
+          (unless (eq stop 'rerun)
+            (should (string-search "1 match switched off by line number alone"
+                                   (quarry-test-grep--status))))))
+      (quarry-grep-rerun)
+      (quarry-test-grep--wait)
+      (should (equal (quarry-test-grep--off-matches) '(("a.txt" 1 "foo_1"))))
+      (should (string-suffix-p ", 1 match switched off as before"
+                               (quarry-test-grep--status))))))
+
 (ert-deftest quarry-test-grep-replace-off-equal-lines-own-write ()
   "Writing a file does not make its matches among equal lines uncertain."
   (dolist (visit '(nil t hook))
@@ -5127,8 +5155,9 @@ the message of the `user-error' the command ends with, or nil."
 Either file and buffer are as before, or the buffer is kept, modified."
   (let* ((old "caf\xe9\nfoo\n")
          (insert-han (lambda (&rest _) (goto-char (point-max)) (insert "\u6f22") nil))
-         (write (lambda (text) (let ((coding-system-for-write 'no-conversion))
-                                 (write-region text nil buffer-file-name nil 'silent))))
+         (write (lambda (text &optional visit)
+                  (let ((coding-system-for-write 'no-conversion))
+                    (write-region text nil buffer-file-name nil (or visit 'silent)))))
          (lossy "caf\xe9\nbar\n ")
          (disk-full '(file-error "Write error" "No space left on device"))
          (other "after saving, the file holds other text than the buffer")
@@ -5144,7 +5173,8 @@ Either file and buffer are as before, or the buffer is kept, modified."
             "a save hook added a character that iso-latin-1-unix cannot encode: \u6f22")
            ;; Not in the buffer, only in what is written.
            ("annotate" write-region-annotate-functions nil
-            ,(lambda (&rest _) (list (cons (point-max) "\u6f22"))) ,other)
+            ,(lambda (&rest _) (list (cons (point-max) "\u6f22")))
+            ,other ,lossy ,kept-text)
            ;; Says that it wrote the file, but did not.
            ("nothing" write-file-functions nil ,(lambda () t) ,other)
            ;; Writes the file itself, without the character.
@@ -5158,6 +5188,16 @@ Either file and buffer are as before, or the buffer is kept, modified."
                (set-buffer-modified-p nil)
                t)
             ,other ,lossy ,(concat kept-text "\u6f22"))
+           ;; The same as Emacs's own save, which notes the file's time.
+           ("visiting" write-file-functions nil
+            ,(lambda () (funcall write "other\n" t) t)
+            ,other "other\n" ,kept-text)
+           ("visiting, signals" write-file-functions nil
+            ,(lambda () (funcall write "other\n" t) (error "Late"))
+            "Late" "other\n" ,kept-text)
+           ("time cleared" write-file-functions nil
+            ,(lambda () (funcall write "other\n") (clear-visited-file-modtime) t)
+            ,other "other\n" ,kept-text)
            ;; As a full disk: part of the file is written.
            ("cut" write-file-functions nil
             ,(lambda () (funcall write "caf") (signal (car disk-full) (cdr disk-full)))
@@ -5191,25 +5231,72 @@ Either file and buffer are as before, or the buffer is kept, modified."
             (should (eq (coding-system-base buffer-file-coding-system) 'iso-latin-1))
             (set-buffer-modified-p nil)))))))
 
-(ert-deftest quarry-test-grep-replace-apply-old-file-not-restored ()
-  "When the old file cannot be written back, the buffer keeps its text, modified."
+(ert-deftest quarry-test-grep-replace-apply-rollback-without-undo ()
+  "A failed save gives the old text back, also after changes without undo."
+  (let ((text "one foo\ntwo\nthree foo\n"))
+    (dolist (change (list (lambda () (goto-char (point-min)) (insert "NU"))
+                          (lambda () (goto-char (point-max)) (insert "NU"))
+                          #'erase-buffer
+                          (lambda () (narrow-to-region 2 4) (delete-region 2 4))))
+      (dolist (undo '(t nil))
+        (quarry-test-grep--with-tree (dir (list (cons "x.txt" text)))
+          (let ((make-backup-files nil))
+            (with-current-buffer (find-file-noselect (expand-file-name "x.txt" dir))
+              ;; Something to undo from before.
+              (if undo
+                  (progn (goto-char (point-max))
+                         (insert "three foo\n")
+                         (undo-boundary)
+                         (delete-region (- (point-max) 10) (point-max))
+                         (undo-boundary)
+                         (save-buffer))
+                (buffer-disable-undo))
+              (add-hook 'write-file-functions
+                        (lambda ()
+                          (let ((buffer-undo-list t)) (funcall change))
+                          (error "Boom"))
+                        nil t)
+              (let ((before (copy-tree buffer-undo-list)))
+                (should (equal (quarry-grep--replace-in-file
+                                buffer-file-name '((nil 1 "one foo" "one bar")
+                                                   (nil 3 "three foo" "three bar")))
+                               '("Boom" "Boom")))
+                (widen)
+                (should (equal (buffer-string) text))
+                (should-not (buffer-modified-p))
+                (should (verify-visited-file-modtime))
+                (should (equal (quarry-test-grep--bytes dir "x.txt") text))
+                (should (equal buffer-undo-list before))))))))))
+
+(ert-deftest quarry-test-grep-replace-apply-disk-full-with-backup ()
+  "After a failed save whose backup by renaming was undone, the buffer is up to date."
   (quarry-test-grep--with-tree (dir '(("x.txt" . "foo\ny\n")))
-    (let ((make-backup-files nil)
-          (warnings nil))
-      (with-current-buffer (find-file-noselect (expand-file-name "x.txt" dir))
-        (add-hook 'write-region-annotate-functions
-                  (lambda (&rest _) (list (cons (point-max) "added"))) nil t)
-        (cl-letf (((symbol-function 'quarry-grep--write-file)
-                   (lambda (_file) (error "No space left on device")))
-                  ((symbol-function 'display-warning)
-                   (lambda (_type message &rest _) (push message warnings))))
-          (should (equal (quarry-grep--replace-in-file buffer-file-name '((nil 1 "foo" "bar")))
-                         '("after saving, the file holds other text than the buffer"))))
-        (should (equal (buffer-string) "foo\ny\n"))
-        (should (buffer-modified-p))
-        (should (= (length warnings) 1))
-        (should (string-match-p "No space left on device" (car warnings)))
-        (set-buffer-modified-p nil)))))
+    (let* ((make-backup-files t)
+           (backup-inhibited nil)
+           (backup-by-copying nil)
+           (backup-directory-alist nil)
+           (backup-enable-predicate #'always)
+           (file (expand-file-name "x.txt" dir))
+           (write (symbol-function 'write-region))
+           (full t))
+      (set-file-times file 1000)
+      (with-current-buffer (find-file-noselect file)
+        (cl-letf (((symbol-function 'write-region)
+                   (lambda (start end name &rest args)
+                     (if (not (and full (equal name file)))
+                         (apply write start end name args)
+                       ;; Emacs notes the time of what it wrote, then fails.
+                       (apply write "b" nil name args)
+                       (signal 'file-error '("Write error" "No space left on device"))))))
+          (should (equal (quarry-grep--replace-in-file file '((nil 1 "foo" "bar")))
+                         '("Write error: No space left on device")))
+          (should (equal (quarry-test-grep--bytes dir "x.txt") "foo\ny\n"))
+          (should (equal (buffer-string) "foo\ny\n"))
+          (should-not (buffer-modified-p))
+          (should (verify-visited-file-modtime))
+          (setq full nil)
+          (should (equal (quarry-grep--replace-in-file file '((nil 1 "foo" "bar"))) '(nil)))
+          (should (equal (quarry-test-grep--bytes dir "x.txt") "bar\ny\n")))))))
 
 (ert-deftest quarry-test-grep-replace-apply-written-then-signal ()
   "A save that wrote the file and then signalled keeps the changes."

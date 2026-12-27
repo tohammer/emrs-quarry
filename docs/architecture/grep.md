@@ -627,10 +627,11 @@ The match is still switched off by it, but marked
 (`quarry-grep--replace-uncertain`); the status line and the question to
 replace name the count. It stays uncertain, as (nil . t), through
 further searches until the user switches the match or applies the
-replacement. While the search runs, a match in a changed file without an
-equal line in sight is marked `maybe`; at the end
-`quarry-grep--settle-uncertain` makes it uncertain unless the search is
-complete.
+replacement. A match in a changed file without an equal line in sight is
+marked `maybe` and counts as uncertain, until
+`quarry-grep--settle-uncertain` finds the ended search complete. Its
+entry is kept as it was, so a search that was cancelled, repeated while
+it ran or cut off at the limit leaves the decision to the next one.
 Our own writes move no line: `quarry-grep--own-writes` maps a file and
 its time before a write to the time after it, taken before the
 `after-save-hook` functions run, and `quarry-grep--unmoved-p` follows
@@ -767,15 +768,15 @@ the same helper.
 
   When the changes or `save-buffer` signal an error or `quit`, or
   returned without the file holding the buffer, the file decides:
-  - It has its old bytes: `cancel-change-group` undoes the changes, also
-    those of the hooks, and the buffer is unmodified again.
-  - It is as the visited modification time says, so `save-buffer` wrote
-    it, for example with text of `write-region-annotate-functions`:
-    `quarry-grep--restore-file` writes the old bytes back, and the buffer
-    goes back too. If that fails, the buffer has the old text, is
-    modified, and a warning says so.
-  - Otherwise a hook or another program wrote it, or it was written in
-    part. It is left alone, the buffer keeps the changes and is
+  - It has its old bytes: `quarry-grep--roll-back` cancels the change
+    group, which undoes the changes, also those of the hooks, resets the
+    text when a hook changed it without undo, and marks the buffer
+    unmodified. The visited modification time is set again, since a save
+    that failed on a full disk has noted another.
+  - Otherwise it was written in part, or with other text by a hook,
+    `write-region-annotate-functions` or another program; the
+    modification time does not tell which. It is left alone, since its
+    content may exist nowhere else, the buffer keeps the changes and is
     modified, and a warning says so.
 
   Then the signal goes on: an error rejects the file's lines with its
