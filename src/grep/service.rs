@@ -855,6 +855,10 @@ mod tests {
                 std::fs::write(t.path().join("dist/js/sub").join(name), "needle\n").unwrap();
             }
             assert_eq!(search("dist/js/sub"), ["b.zz"], "{rules:?}");
+            // An ignored directory in there has its own.
+            std::fs::write(t.path().join("dist/js/.gitignore"), "c.*\nsub/\n").unwrap();
+            std::fs::write(t.path().join("dist/js/sub/.gitignore"), "b.*\n").unwrap();
+            assert_eq!(search("dist/js/sub"), ["a.txt", "c.txt"], "{rules:?}");
         }
     }
 

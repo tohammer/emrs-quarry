@@ -95,7 +95,8 @@ reports `:watching nil`, no `(:watch-failed)` event is emitted, and the
 walks report their directories to nobody. Such a root is a directory that
 somebody named, so its own ignore files do not apply when they hide all of
 it. When files above the root hide it, only those from the topmost ignored
-directory downwards apply, with and without a watcher
+directory downwards apply, and so on while these hide it too, at last only
+its own, then none, with and without a watcher
 (`walk::ignore_files_for`, asked when a full walk starts; the
 watcher keeps the answer until the next one). Everything else is as with a
 watcher: walks, generations, `(:rescan)`, queries. The index then changes

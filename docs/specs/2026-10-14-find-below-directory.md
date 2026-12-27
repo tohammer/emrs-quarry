@@ -79,10 +79,13 @@ Start argument `:watch BOOL`, default t. With nil, `start` creates no
 event is emitted, and walks report their directories to nobody.
 Everything else, walks, generations, `(:rescan)`, queries, is as with a
 watcher. Changed on 2026-12-27: when the ignore files hide all of the
-root, those above the topmost ignored directory do not apply, and when
-those from there downwards hide all of the root too, none does. So
-`build/proj/sub`, with `build/` ignored, gets the rules of `build/proj`,
-like the project's index. They hide it when they exclude it or a
+root, those above the topmost ignored directory do not apply. When those
+from there downwards hide all of the root too, those above the next
+ignored directory do not either, and so on, at last with only the root's
+own; none applies when these hide everything. So `build/proj/sub`, with
+`build/` ignored, gets the rules of `build/proj`, like the project's
+index, and `build/proj/target`, ignored there, keeps its own.
+They hide it when they exclude it or a
 directory above it (up to the top level of its repository), or every name
 in it (`dist/*`) without an exception for something that is there (one for
 the ignore file itself does not count). In a directory that is not

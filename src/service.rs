@@ -1776,6 +1776,18 @@ mod tests {
                 }
             }
         }
+        // A directory that the project ignores has its own.
+        std::fs::write(t.path().join("build/proj/.gitignore"), "*.yy\nsub/\n").unwrap();
+        std::fs::write(t.path().join("build/proj/sub/.gitignore"), "*.xx\n").unwrap();
+        write(t.path(), "build/proj/sub/g.xx");
+        for watch in [true, false] {
+            let mut a = args(&t.path().join("build/proj/sub"));
+            a.watch = watch;
+            let mut host = Host::<IndexService>::start(a);
+            indexed_files(&mut host);
+            assert_eq!(view_paths(&mut host), set(&[".gitignore", "deep/e", "deep/f.yy"]), "watch {watch}");
+        }
+        std::fs::write(t.path().join("build/proj/.gitignore"), "*.yy\n").unwrap();
         std::fs::remove_dir_all(t.path().join("build/proj/sub")).unwrap();
         // Whether the root is in an ignored directory is looked at for every walk.
         let r = t.path().join("build/proj");

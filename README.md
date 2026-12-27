@@ -337,7 +337,8 @@ Candidates are relative to the directory; the query syntax is the same.
   or `dist/*` in `.gitignore`, the ignore files above it do not apply; its
   own do, unless they ignore everything too (`*`). Further down, those
   from the ignored directory on apply: in `build/proj/src` that of
-  `build/proj`. Your global excludes and `quarry-ignores` still apply. The
+  `build/proj`, and in `build/proj/target`, if that is ignored in turn,
+  only its own. Your global excludes and `quarry-ignores` still apply. The
   rules stay when something in the directory is not ignored
   (`!dist/.gitkeep`).
 
@@ -390,7 +391,7 @@ Compared with `project-files`:
   rules of its own. Without a repository those of all directories above
   the root apply (above its target, if the root is a symbolic link).
   For a project that they ignore completely, such as one in `build/`,
-  those above the ignored directory do not apply.
+  those above the (innermost) ignored directory do not apply.
 - In a linked worktree or a submodule the `info/exclude` of its git
   directory applies. That file is not watched: after changing it, or an
   ignore file above the root, run `quarry-rescan`.

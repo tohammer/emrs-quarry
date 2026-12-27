@@ -582,7 +582,7 @@ it, it is (ROOT . REL), REL being DIR relative to the root with a
 trailing slash.  Otherwise, also when the index is still walking and
 has not reached DIR, it is (REC . nil), REC a one-shot record for DIR.
 When the ignore files would hide all of DIR, its walk does not use those
-above the ignored directory, nor the others when they hide DIR too.
+above the innermost ignored directory, nor DIR's own if they hide it too.
 The target is prepared with `quarry--prepare' and NO-WAIT; a one-shot
 instance that cannot be prepared is stopped.  Callers stop a one-shot
 target with `emrs-stop' when their prompt ends."
@@ -682,9 +682,9 @@ it.  A directory below the root of the current project is answered from
 the project's index when that has files below it.  Any other local
 directory is walked once for the prompt, without a watcher, and the
 walk is stopped when the prompt ends.  When the ignore files hide all of
-DIR, as for a build directory, those above the ignored directory do not
-apply, nor the others when they hide everything too.  The candidates
-are relative to DIR."
+DIR, as for a build directory, those above the innermost ignored
+directory do not apply, nor DIR's own when they hide everything too.
+The candidates are relative to DIR."
   (interactive
    (list (and current-prefix-arg
               (read-directory-name "Find file in directory: "))))

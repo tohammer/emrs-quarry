@@ -698,8 +698,12 @@ fn levels_above(dir: &Path, dirs: usize) -> Levels {
 ///
 /// All of them, unless they exclude it or a directory above it, or whatever is in one of these, as `dist/*` does. Then
 /// those above the topmost such directory do not apply, but those from there down to `dir` and below do, as in a
-/// project in an ignored `build/`. When these hide all of `dir` too, like the `*` that build tools write into their
-/// directory, none applies. So a directory gets the files that the index of a directory above it has there, if any.
+/// project in an ignored `build/`. When these hide `dir` again, as when that project ignores its `target/`, the same is
+/// done with them, and so on, at last with only those of `dir` and below. When these hide everything too, like the `*`
+/// that build tools write into their directory, none applies.
+///
+/// So a directory gets the files that the index of a directory above it has there, if any. The exception is an index
+/// for which none applies: a directory in it still keeps its own.
 ///
 /// `named` is for a directory that somebody chose for one listing or search. Without it, for a project that is
 /// followed, only what is above `dir` can lead to anything but `All`: its own `*` is a decision about the project.
@@ -731,17 +735,19 @@ pub fn ignore_files_for(dir: &Path, named: bool) -> IgnoreFiles {
         all.excludes(d, true) || (names() && all.hide_all_of(d))
     };
     let below_top = below(top);
-    let start = match below_top.iter().copied().find(|d| hidden_from_above(d)) {
+    let mut start = match below_top.iter().copied().find(|d| hidden_from_above(d)) {
         Some(start) => start,
         None if named && all.hide_all_of(&dir) => &dir,
         None => return IgnoreFiles::All,
     };
-    let rest = rules(start, IgnoreFiles::FromAbove(0));
-    let below_start = below(start);
-    if below_start.iter().any(|d| rest.excludes(d, true)) || rest.hide_all_of(&dir) {
-        IgnoreFiles::None
-    } else {
-        IgnoreFiles::FromAbove(below_start.len())
+    loop {
+        let rest = rules(start, IgnoreFiles::FromAbove(0));
+        let below_start = below(start);
+        match below_start.iter().copied().find(|d| rest.excludes(d, true) || rest.hide_all_of(d)) {
+            Some(next) => start = next,
+            None if start == dir && rest.hide_all_of(&dir) => return IgnoreFiles::None,
+            None => return IgnoreFiles::FromAbove(below_start.len()),
+        }
     }
 }
 
@@ -1564,9 +1570,10 @@ mod tests {
             ("out/*\n", "*.log\n", FromAbove(2)),
             ("proj/\n", "*.log\n", FromAbove(1)),
             ("sub/\n", "*.log\n", FromAbove(0)),
-            // The rest hides everything too.
-            ("out/\n", "sub/\n", IgnoreFiles::None),
-            ("out/\n", "*\n", IgnoreFiles::None),
+            // The rest hides it too, but not what is from there downwards.
+            ("out/\n", "sub/\n", FromAbove(0)),
+            ("out/\n", "/sub/*\n", FromAbove(0)),
+            ("out/\n", "*\n", FromAbove(0)),
             // The project is not ignored here.
             ("", "sub/\n", FromAbove(0)),
             ("", "*.log\n", All),
@@ -1580,7 +1587,28 @@ mod tests {
                 assert_eq!(ignore_files_for(&t.path().join("out/proj/sub"), named), want, "{outer:?} {own:?}");
             }
         }
+        // One ignored directory in another, and so on: the first rules that leave something apply.
+        let t = TempDir::new().unwrap();
+        write(t.path(), "out/proj/target/debug/deps/a", "");
+        write(t.path(), ".gitignore", "out/\n");
+        write(t.path(), "out/proj/.gitignore", "target/\n");
+        git(t.path(), &["init", "-q"]);
+        let of = |dir: &str| {
+            let dir = t.path().join("out/proj/target").join(dir);
+            assert_eq!(ignore_files_for(&dir, true), ignore_files_for(&dir, false));
+            ignore_files_for(&dir, true)
+        };
+        assert_eq!((of(""), of("debug/deps")), (FromAbove(0), FromAbove(2)));
+        write(t.path(), "out/proj/target/.gitignore", "*.log\n/debug/deps/\n");
+        assert_eq!((of(""), of("debug"), of("debug/deps")), (FromAbove(0), FromAbove(1), FromAbove(0)));
+        write(t.path(), "out/proj/target/debug/deps/.gitignore", "*\n");
+        assert_eq!(of("debug/deps"), IgnoreFiles::None);
+        // Its own rules hide all of `target` only together with those above it.
+        write(t.path(), "out/proj/.gitignore", "target/*\n!target/debug/\n");
+        write(t.path(), "out/proj/target/.gitignore", "debug/\n");
+        assert_eq!((of(""), of("debug")), (FromAbove(0), FromAbove(0)));
         // A repository in an ignored directory has rules of its own.
+        let t = TempDir::new().unwrap();
         write(t.path(), "vendor/r/a", "");
         write(t.path(), ".gitignore", "vendor/\n");
         assert_eq!(ignore_files_for(&t.path().join("vendor/r"), false), FromAbove(1));
@@ -1736,10 +1764,28 @@ mod tests {
         files.iter().filter_map(|f| f.strip_prefix(&prefix)).map(String::from).collect()
     }
 
+    /// Whether the ignore files exclude the directory itself or one above it.
+    fn git_ignores(top: &Path, dir: &Path) -> bool {
+        let mut git = std::process::Command::new("git");
+        git.args(["check-ignore", "-q"]).arg(dir).current_dir(top);
+        git.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null");
+        git.status().unwrap().success()
+    }
+
+    /// The files git lists in `dir` as a repository of its own.
+    fn git_files_alone(dir: &Path) -> BTreeSet<String> {
+        git(dir, &["init", "-q"]);
+        let files = git_files(dir);
+        std::fs::remove_dir_all(dir.join(".git")).unwrap();
+        files
+    }
+
     /// A directory is listed and searched as the index of any directory above it shows it, when that has files
-    /// there; and in an ignored directory as if this were a repository, as long as that leaves something.
+    /// there (but for an index without rules, whose root has a `*` of its own); and in an ignored directory as if
+    /// this were a repository, as long as that leaves something. The same for ignored directories in it.
     #[test]
     fn random_directories_in_an_ignored_one_agree() {
+        let mut nested = 0;
         // Each tree is walked from all its directories.
         for seed in 1..=rounds().div_ceil(3) {
             let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
@@ -1749,17 +1795,33 @@ mod tests {
             let outer = random.of(&["build/\n", "build\n", "/build/*\n", "build/**\n", "*\n"]);
             write(t.path(), ".gitignore", &(random.ignore_file() + outer));
             git(t.path(), &["init", "-q"]);
+            for dir in dirs_below(&build) {
+                if random.below(4) == 0 {
+                    let rules = std::fs::read_to_string(dir.parent().unwrap().join(".gitignore")).unwrap_or_default();
+                    let name = dir.file_name().unwrap().to_str().unwrap();
+                    write(dir.parent().unwrap(), ".gitignore", &format!("{rules}/{name}/\n"));
+                }
+            }
             git(&build, &["init", "-q"]);
             let want = git_files(&build);
-            std::fs::remove_dir_all(build.join(".git")).unwrap();
             let dirs = dirs_below(t.path());
+            let is_ignored = |dir: &Path| dir != build && git_ignores(&build, dir);
+            let outermost: Vec<&PathBuf> =
+                dirs.iter().filter(|d| is_ignored(d) && !is_ignored(d.parent().unwrap())).collect();
+            std::fs::remove_dir_all(build.join(".git")).unwrap();
             let what = |dir: &Path| format!("seed {seed}, {}", dir.display());
             let listed: Vec<BTreeSet<String>> = dirs.iter().map(|dir| chosen(dir, true, &what(dir))).collect();
             for (dir, files) in dirs.iter().zip(&listed).filter(|(dir, _)| **dir != build) {
                 let below = files_below(&want, &build, dir);
                 assert!(below.is_empty() || *files == below, "{}: {files:?}, want {below:?}", what(dir));
             }
-            for dir in &dirs {
+            for dir in outermost {
+                let own = git_files_alone(dir);
+                nested += usize::from(!own.is_empty());
+                let files = &listed[dirs.binary_search(dir).unwrap()];
+                assert!(own.is_empty() || *files == own, "{}: {files:?}, own {own:?}", what(dir));
+            }
+            for dir in dirs.iter().filter(|dir| ignore_files_for(dir, false) != IgnoreFiles::None) {
                 let index = chosen(dir, false, &what(dir));
                 for (sub, files) in dirs.iter().zip(&listed).filter(|(sub, _)| *sub != dir && sub.starts_with(dir)) {
                     let below = files_below(&index, dir, sub);
@@ -1768,6 +1830,7 @@ mod tests {
                 }
             }
         }
+        assert!(nested > 0);
     }
 
     /// Without a repository every ignore file above the root applies, as in the `ignore` crate.

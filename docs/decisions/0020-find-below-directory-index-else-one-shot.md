@@ -59,8 +59,8 @@ The project index where it can answer, a one-shot instance elsewhere.
   2026-12-27, decided by the author: that was nothing with `dist/*` in the
   `.gitignore`. A one-shot walk, and a grep, of a directory that the
   ignore files hide completely now leaves out those above the ignored
-  directory, and the others only when they hide everything too. Which files above count is in
-  ADR 0029.)
+  directory, and so on; it keeps its own unless they hide everything too.
+  The rules, and which files above count, are in ADR 0029.)
 - The index service gets a start argument, `:watch`, and `(:query)` an
   argument, `:dir`; neither changes the meaning of existing requests.
 - An empty directory inside a project, and a directory a running walk

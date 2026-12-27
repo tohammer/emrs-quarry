@@ -63,7 +63,8 @@ The ignore files are read and applied by `walk::IgnoreRules`, not by the
 `ignore` crate: from the top level of the git repository downwards, and
 with the `info/exclude` of a linked worktree or a submodule (ADR 0029).
 When they would hide all of the searched directory, those above the topmost
-ignored directory do not apply, nor the others when they hide it too
+ignored directory do not apply. This is repeated with the others until they
+leave something, at last with the searched directory's own, then with none
 (`walk::ignore_files_for`, asked by the service).
 Only regular files are searched. Symbolic links are not, neither to
 directories (the walker never follows them) nor to files (the index lists
