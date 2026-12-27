@@ -93,8 +93,10 @@ Rust test checks it.
 With the start argument `:watch nil` no `Watcher` is created: `(:status)`
 reports `:watching nil`, no `(:watch-failed)` event is emitted, and the
 walks report their directories to nobody. Such a root is a directory that
-somebody named, so when the ignore files would hide all of it
-(`walk::is_left_out`), its walks use none. Everything else is as with a
+somebody named, so its own ignore files do not apply when they hide all of
+it. Those above the root do not apply when they do, with and without a
+watcher (`walk::ignore_files_for`, asked when a full walk starts; the
+watcher keeps the answer until the next one). Everything else is as with a
 watcher: walks, generations, `(:rescan)`, queries. The index then changes
 only by walks. The Elisp side starts a one-shot instance this way
 ([elisp.md](elisp.md), "Targets and one-shot records").
@@ -121,6 +123,16 @@ to the translating thread. A changed ignore file in a non-ignored
 directory, a `.git` that appears or goes (ignore files apply from the top
 level of a repository downwards, ADR 0029), or lost events produce a full
 rescan instead.
+
+What makes a `.git` a repository can come after the rescan: `git init` on
+a busy disk, a copy, an archive being unpacked, or the git directory that
+the `.git` file of a worktree or submodule names. A directory whose
+`.git` has no `HEAD` or no `info` directory is therefore looked at again,
+at first every 100 ms, then after a quarter of the time that has passed,
+at least every 30 seconds, and a change starts a rescan. This is a timer
+and not a watch, because the git directory can be anywhere and need not
+exist yet. A repository that never gets an `info` directory costs a few
+`stat` calls every 30 seconds.
 
 A symbolic link to a file is an entry, but a change of its target makes no
 event at the link. The watcher keeps the set of links and looks at all of

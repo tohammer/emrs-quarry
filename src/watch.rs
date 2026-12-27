@@ -76,6 +76,12 @@
 //! ([`IgnoreRules`]) and the cache is cleared at every full walk; the rules of a directory that is created or
 //! removed are dropped from the cache.
 //!
+//! **Incomplete repositories.** What the rules depend on in a `.git` can come after the walk that its appearance starts:
+//! the `HEAD` that makes it a repository, its `info`, or the git directory that a `.git` file names, which can be
+//! anywhere. Whoever reads the rules of a directory with such a `.git` reports it, and the watcher thread looks at it
+//! again until it is complete, at first every 100 ms and then after a quarter of the time that has passed, at least
+//! every 30 seconds; a change starts a full rescan.
+//!
 //! **Failures.** Reaching the inotify watch limit, or an error from the backend, stops watching: every watch
 //! is dropped and [`Output::Failed`] is sent once. Errors about a single path that vanished or cannot be
 //! watched (for example an unreadable directory) only leave that directory unwatched.
@@ -85,7 +91,7 @@
 //! debouncer is therefore only used for debouncing: it is built over [`SharedWatcher`], whose backend watcher
 //! is shared with this module, and every watch is added and removed on the backend directly.
 
-use crate::walk::{self, IgnoreRules, Visitor, WalkConfig};
+use crate::walk::{self, GitState, IgnoreFiles, IgnoreRules, OnUnfinished, Visitor, WalkConfig};
 use notify::event::{EventKind, ModifyKind, RenameMode};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
 use notify_debouncer_full::{DebounceEventResult, DebouncedEvent, Debouncer, NoCache, new_debouncer_opt};
@@ -106,6 +112,10 @@ const LINK_DELAY: Duration = Duration::from_millis(100);
 /// The watcher rests this many times as long as the last look at the links took before the next one, so that many
 /// links and continuing changes do not keep a core busy.
 const LINK_REST: u32 = 20;
+
+/// How soon and how seldom the watcher looks at a `.git` that is not complete (see [`Unfinished`]).
+const UNFINISHED_MIN: Duration = Duration::from_millis(100);
+const UNFINISHED_MAX: Duration = Duration::from_secs(30);
 
 /// How long a request waits for the look at the root's path (see [`Looks`]).
 const LOOK_WAIT: Duration = Duration::from_millis(200);
@@ -417,6 +427,20 @@ struct Link {
     listed: Option<bool>,
 }
 
+/// A directory whose `.git` is not complete (see "Incomplete repositories" in the module docs).
+struct Unfinished {
+    state: GitState,
+    /// When it was first found in this state, and when it was looked at last.
+    since: Instant,
+    looked: Instant,
+}
+
+impl Unfinished {
+    fn due(&self) -> Instant {
+        self.looked + ((self.looked - self.since) / 4).clamp(UNFINISHED_MIN, UNFINISHED_MAX)
+    }
+}
+
 #[derive(Default)]
 struct DirState {
     /// Known directories (root-relative; "" is the root). In [`Mode::PerDir`] each has a watch; so does a
@@ -461,6 +485,10 @@ struct Shared {
     /// Has a lock of its own, held only briefly, because every request reads it.
     root_watch: Mutex<RootWatch>,
     state: Mutex<DirState>,
+    /// What the last full walk uses (see [`walk::ignore_files_for`]); so does everything between two walks.
+    ignore_files: Mutex<IgnoreFiles>,
+    /// By root-relative directory.
+    unfinished: Mutex<BTreeMap<String, Unfinished>>,
     /// Watching and not failed.
     active: AtomicBool,
     /// The service dropped the watcher.
@@ -694,12 +722,22 @@ impl Shared {
         Ok(())
     }
 
-    /// A `.git` (or `.git/info`) directory appeared in the known directory `owner`: watches its `.git/info`.
-    fn git_dir_created(&self, owner: &str) {
+    /// A `.git` (or `.git/info`) appeared in the known directory `owner`, or went: watches the `.git/info` that is
+    /// there now, instead of the one of an earlier `.git`.
+    fn git_dir_changed(&self, owner: &str) {
         if self.mode != Mode::PerDir {
             return;
         }
-        self.with_state(|st| if st.dirs.contains_key(owner) { self.watch_git_info(st, owner, true) } else { Ok(()) });
+        self.with_state(|st| {
+            if !st.dirs.contains_key(owner) {
+                return Ok(());
+            }
+            let info = git_info(owner);
+            if st.dirs.contains_key(&info) {
+                self.drop_dirs(st, &[info])?;
+            }
+            self.watch_git_info(st, owner, true)
+        });
     }
 
     /// Records what a walk meets; see [`Shared::mark`] for `force`.
@@ -708,7 +746,38 @@ impl Shared {
         Visitor {
             on_dir: Arc::new(move |rel: &str| dirs.mark(rel, force)),
             on_link: Arc::new(move |rel: &str| links.meet_link(rel)),
+            on_unfinished: self.on_unfinished(),
         }
+    }
+
+    /// Remembers the directories with an incomplete `.git`. The watcher thread looks at them from its next message
+    /// on; one follows every walk.
+    fn on_unfinished(self: &Arc<Self>) -> OnUnfinished {
+        let shared = self.clone();
+        Arc::new(move |rel: &str, state: GitState| {
+            let mut unfinished = lock(&shared.unfinished);
+            if unfinished.get(rel).is_none_or(|u| u.state != state) {
+                let now = Instant::now();
+                unfinished.insert(rel.to_string(), Unfinished { state, since: now, looked: now });
+            }
+        })
+    }
+
+    /// Looks at the incomplete `.git`s whose time has come, and returns whether one has changed.
+    fn check_unfinished(&self, now: Instant) -> bool {
+        let mut unfinished = lock(&self.unfinished);
+        let mut changed = false;
+        unfinished.retain(|rel, u| {
+            if u.due() > now {
+                return true;
+            }
+            u.looked = now;
+            let state = walk::git_state(&self.abs(rel));
+            // One that is gone tells by itself.
+            changed |= state.is_some_and(|state| state != u.state);
+            state == Some(u.state)
+        });
+        changed
     }
 
     fn is_known(&self, rel: &str) -> bool {
@@ -904,6 +973,8 @@ impl Watcher {
             backend,
             root_watch: Mutex::new(RootWatch { backend: 0, state: RootState::Missing }),
             state: Mutex::new(DirState::default()),
+            ignore_files: Mutex::new(config.ignore_files),
+            unfinished: Mutex::default(),
             active: AtomicBool::new(true),
             closed: AtomicBool::new(false),
             lost: AtomicU64::new(0),
@@ -964,6 +1035,7 @@ impl Watcher {
         st.dirs.clear();
         st.ids.clear();
         st.links.clear();
+        lock(&shared.unfinished).clear();
         // A new backend instead of removing each watch: nothing of the old tree can be left over in it.
         drop(lock(&shared.backend).take());
         // Before the number changes: whoever sees the new number must not use rules cached for the old tree.
@@ -999,7 +1071,7 @@ impl Watcher {
     /// [`Watcher::walk_done`]. If watches became doubtful ([`Watcher::distrust`]) since the last full walk that
     /// re-added its watches began and that walk's index became current, this walk re-adds the watch of every
     /// directory it visits.
-    pub fn begin_walk(&self) -> (DirTracker, WalkStamp) {
+    pub fn begin_walk(&self, ignore_files: IgnoreFiles) -> (DirTracker, WalkStamp) {
         let lost = self.shared.lost.load(Ordering::Relaxed);
         let force = lost > self.shared.rewatched.load(Ordering::Relaxed);
         let clock = {
@@ -1011,7 +1083,8 @@ impl Watcher {
         if self.shared.is_known("") {
             self.shared.mark("", force);
         }
-        self.shared.walks.fetch_add(1, Ordering::Relaxed);
+        *lock(&self.shared.ignore_files) = ignore_files;
+        self.shared.walks.fetch_add(1, Ordering::Release);
         (DirTracker { shared: self.shared.clone(), force }, WalkStamp { clock, lost })
     }
 
@@ -1066,13 +1139,14 @@ impl LinkTimer {
 
 /// The watcher thread.
 fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
-    let mut rules = IgnoreRules::new(&config);
-    let mut walks = shared.walks.load(Ordering::Relaxed);
-    // The rule cache is cleared at every full walk.
+    let mut rules = IgnoreRules::new(&config).telling(Some(shared.on_unfinished()));
+    // The rule cache is cleared at every full walk, and the walk says which ignore files apply. The first one may have
+    // begun already.
+    let mut walks = 0;
     let mut refresh_rules = |rules: &mut IgnoreRules| {
-        let now = shared.walks.load(Ordering::Relaxed);
+        let now = shared.walks.load(Ordering::Acquire);
         if now != walks {
-            rules.clear();
+            rules.use_ignore_files(*lock(&shared.ignore_files));
             walks = now;
         }
     };
@@ -1090,7 +1164,14 @@ fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
                 (shared.sink)(Output::Changes { backend, changes });
             }
         }
-        let received = match (next.take(), links.due) {
+        if shared.is_active() && shared.check_unfinished(begin) {
+            rules.clear();
+            (shared.sink)(Output::Rescan);
+        }
+        let unfinished =
+            if shared.is_active() { lock(&shared.unfinished).values().map(Unfinished::due).min() } else { None };
+        let due = unfinished.into_iter().chain(links.due).min();
+        let received = match (next.take(), due) {
             (Some(msg), _) => Ok(msg),
             (None, None) => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
             (None, Some(due)) => rx.recv_timeout(due.saturating_duration_since(Instant::now())),
@@ -1200,9 +1281,9 @@ pub(crate) trait Fs {
     fn forget_dir(&mut self, rel: &str);
     /// Watches the directory `rel` and the directories below it, and returns the files below it.
     fn add_dir(&mut self, rel: &str) -> Vec<String>;
-    /// A `.git` (or `.git/info`) directory appeared in `owner`: watches `<owner>/.git/info` if `owner` is a known
-    /// directory. Returns whether `<owner>/.git/info/exclude` is a file (whose rules now apply).
-    fn git_dir_created(&mut self, owner: &str) -> bool;
+    /// A `.git` (or `.git/info`) appeared in `owner` or went: watches the present `<owner>/.git/info` if `owner` is a
+    /// known directory. Returns whether `<owner>/.git/info/exclude` is a file (whose rules now apply).
+    fn git_dir_changed(&mut self, owner: &str) -> bool;
 }
 
 struct DiskFs<'a> {
@@ -1261,12 +1342,13 @@ impl Fs for DiskFs<'_> {
         let closed = || self.shared.closed.load(Ordering::Relaxed);
         let on_batch = |paths: Vec<String>| lock(&files).extend(paths);
         // An error here is an invalid extra ignore pattern, which `start` already rejected.
-        let _ = walk::walk_dirs(self.config, Some(Path::new(rel)), &closed, &on_batch, Some(self.shared.visitor(true)));
+        let config = WalkConfig { ignore_files: self.rules.ignore_files(), ..self.config.clone() };
+        let _ = walk::walk_dirs(&config, Some(Path::new(rel)), &closed, &on_batch, Some(self.shared.visitor(true)));
         files.into_inner().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn git_dir_created(&mut self, owner: &str) -> bool {
-        self.shared.git_dir_created(owner);
+    fn git_dir_changed(&mut self, owner: &str) -> bool {
+        self.shared.git_dir_changed(owner);
         let exclude =
             if owner.is_empty() { ".git/info/exclude".to_string() } else { format!("{owner}/.git/info/exclude") };
         self.kind(&exclude) == Kind::File
@@ -1315,13 +1397,19 @@ fn is_structural(event: &DebouncedEvent) -> bool {
     )
 }
 
-/// The outcome for a batch that needs a full walk; its other events are dropped.
-fn rescan(events: &[DebouncedEvent], roots: &[PathBuf], fs: &impl Fs) -> Outcome {
-    let mut paths = events.iter().filter(|e| is_structural(e)).flat_map(|e| &e.paths);
-    let lost = paths.any(|p| {
-        relative(roots, p)
-            .is_some_and(|rel| !rel.is_empty() && git_dir_owner(&rel).is_none() && fs.kind(&rel) == Kind::Dir)
-    });
+/// The outcome for a batch that needs a full walk; its other events are dropped, except that every `.git/info` is
+/// watched again that a `.git` in the batch may have replaced. The walk does not do that for one it finds watched.
+fn rescan(events: &[DebouncedEvent], roots: &[PathBuf], fs: &mut impl Fs) -> Outcome {
+    let mut lost = false;
+    for path in events.iter().filter(|e| is_structural(e)).flat_map(|e| &e.paths) {
+        let Some(rel) = relative(roots, path).filter(|rel| !rel.is_empty()) else { continue };
+        match git_dir_owner(&rel) {
+            Some(owner) => {
+                fs.git_dir_changed(owner);
+            }
+            None => lost |= fs.kind(&rel) == Kind::Dir,
+        }
+    }
     Outcome::Rescan { lost }
 }
 
@@ -1360,9 +1448,8 @@ pub(crate) fn translate(events: &[DebouncedEvent], roots: &[PathBuf], fs: &mut i
             if let Some(owner) = git_dir_owner(&rel)
                 && (owner.is_empty() || !fs.is_ignored(owner, true))
             {
-                let exclude = !removed && fs.git_dir_created(owner);
                 let boundary = !rel.ends_with("/info") && fs.is_known_dir(owner);
-                if exclude || boundary {
+                if boundary || (!removed && fs.git_dir_changed(owner)) {
                     return rescan(events, roots, fs);
                 }
             }
@@ -1678,7 +1765,7 @@ mod tests {
             }
             files
         }
-        fn git_dir_created(&mut self, owner: &str) -> bool {
+        fn git_dir_changed(&mut self, owner: &str) -> bool {
             if self.known.contains(owner) {
                 self.log.push(format!("git {owner}"));
             }
@@ -1997,7 +2084,13 @@ mod tests {
         let mut fs =
             FakeFs::default().known("").with(".git/info/exclude", Kind::File).ignore(".git").ignore(".git/info");
         assert_eq!(run(&[ev(CREATE_DIR, &[".git/info"])], &mut fs), Outcome::Rescan { lost: false });
+        fs.log.dedup(); // watching it twice does no harm
         assert_eq!(fs.log, vec!["git "]);
+        // Whatever starts the walk, every `.git` in the batch counts.
+        let mut fs = FakeFs::default().known("").known("a").known("b").ignore("a/.git").ignore("b/.git");
+        let batch = [ev(DATA, &[".gitignore"]), ev(REMOVE, &["a/.git"]), ev(RENAME_TO, &["b/.git"])];
+        assert_eq!(run(&batch, &mut fs), Outcome::Rescan { lost: false });
+        assert_eq!(fs.log, vec!["git a", "git b"]);
         // `.git/info` itself (seen in recursive mode), and not for removals or `.git` in an ignored directory.
         let mut fs = FakeFs::default().known("a").known("build").ignore("build").ignore("a/.git/info");
         changes(
@@ -2031,8 +2124,12 @@ mod tests {
     }
 
     fn quiet_watcher(root: &Path) -> Watcher {
-        let config =
-            WalkConfig { root: root.to_path_buf(), include_hidden: true, ignores: Vec::new(), use_ignore_files: true };
+        let config = WalkConfig {
+            root: root.to_path_buf(),
+            include_hidden: true,
+            ignores: Vec::new(),
+            ignore_files: IgnoreFiles::All,
+        };
         Watcher::start(Arc::new(config), Arc::new(|_| {})).unwrap()
     }
 
@@ -2041,7 +2138,7 @@ mod tests {
         let t = tempfile::TempDir::new().unwrap();
         let watcher = quiet_watcher(t.path());
         let begin = || {
-            let (tracker, stamp) = watcher.begin_walk();
+            let (tracker, stamp) = watcher.begin_walk(IgnoreFiles::All);
             (tracker.force, stamp)
         };
         assert!(!begin().0);
@@ -2078,7 +2175,7 @@ mod tests {
             root: t.path().to_path_buf(),
             include_hidden: true,
             ignores: Vec::new(),
-            use_ignore_files: true,
+            ignore_files: IgnoreFiles::All,
         };
         let (tx, rx) = channel();
         let tx = Mutex::new(tx);
@@ -2086,7 +2183,7 @@ mod tests {
         let watcher = Watcher::start(Arc::new(config), sink).unwrap();
         // "p" and "p/old" are not watched, so nothing reports the renaming of what is above "sub".
         watcher.shared.mark("p/old/sub", false);
-        let (tracker, stamp) = watcher.begin_walk();
+        let (tracker, stamp) = watcher.begin_walk(IgnoreFiles::All);
         std::fs::rename(t.path().join("p/old"), t.path().join("p/new")).unwrap();
         (tracker.visitor().on_dir)("p/new/sub");
         // The walk did not see the old path.
@@ -2167,7 +2264,7 @@ mod tests {
             root: t.path().to_path_buf(),
             include_hidden: true,
             ignores: Vec::new(),
-            use_ignore_files: true,
+            ignore_files: IgnoreFiles::All,
         };
         let error = Watcher::start(Arc::new(config), Arc::new(|_| {})).err().expect("a set-up error");
         assert!(error.contains("simulated backend failure"), "{error}");

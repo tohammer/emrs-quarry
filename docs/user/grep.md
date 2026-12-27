@@ -185,8 +185,9 @@ With `smart` case, a pattern ignores case unless it has an upper-case
 letter. Ignore files are those of the file commands: in a git repository
 they are read from its top level downwards ([README](../../README.md#what-is-indexed)).
 In a directory whose files are all ignored, such as `dist/` with `dist/`
-or `dist/*` in `.gitignore`, they do not apply, so a search there finds
-something; `quarry-ignores` still applies.
+or `dist/*` in `.gitignore`, those above it do not apply, so a search there
+finds something. Its own do, unless they ignore everything too (`*`).
+Your global excludes and `quarry-ignores` still apply.
 With ignore files off (`ign: off`), everything except version
 control directories is searched, and `quarry-ignores` does not apply.
 

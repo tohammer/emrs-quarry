@@ -69,7 +69,7 @@
 
 use crate::index::Index;
 use crate::matcher::{Matcher, Style};
-use crate::walk::{self, WalkConfig};
+use crate::walk::{self, IgnoreFiles, WalkConfig};
 use crate::watch::{Change, Output, WalkStamp, Watcher};
 use emrs::{Context, Error, Level, Reply, Service};
 use serde::{Deserialize, Serialize};
@@ -102,8 +102,8 @@ pub struct Args {
     #[serde(default)]
     pub ignores: Vec<String>,
     /// Whether to watch the file system. With false no [`Watcher`] is created: the index changes only by walks. That
-    /// is for a directory somebody named, so no ignore files apply if they would hide all of it
-    /// ([`walk::is_left_out`]).
+    /// is for a directory somebody named, so its own ignore files do not apply either if they would hide all of it
+    /// ([`walk::ignore_files_for`]).
     #[serde(default = "default_true")]
     pub watch: bool,
 }
@@ -203,6 +203,8 @@ struct Walk {
 
 pub struct IndexService {
     root: String,
+    /// Somebody named the directory for one prompt (see [`Args::watch`]).
+    named: bool,
     config: Arc<WalkConfig>,
     /// The index of the last finished walk (empty before the first one).
     current: Index,
@@ -309,9 +311,14 @@ impl IndexService {
         self.generation += 1;
         let generation = self.generation;
         let cancel = Arc::new(AtomicBool::new(false));
+        // Looked at for every walk: the ignore files above the root can change.
+        let ignore_files = walk::ignore_files_for(&self.config.root, self.named);
+        if ignore_files != self.config.ignore_files {
+            self.config = Arc::new(WalkConfig { ignore_files, ..(*self.config).clone() });
+        }
         let (visitor, watch_stamp) = match &self.watch {
             Some(watch) => {
-                let (tracker, stamp) = watch.begin_walk();
+                let (tracker, stamp) = watch.begin_walk(ignore_files);
                 (Some(tracker.visitor()), Some(stamp))
             }
             None => (None, None),
@@ -460,8 +467,12 @@ impl Service for IndexService {
             }
             Ok(_) => {}
         }
-        let use_ignore_files = args.watch || !walk::is_left_out(&root);
-        let config = WalkConfig { root, include_hidden: args.include_hidden, ignores: args.ignores, use_ignore_files };
+        let config = WalkConfig {
+            root,
+            include_hidden: args.include_hidden,
+            ignores: args.ignores,
+            ignore_files: IgnoreFiles::All, // decided when a walk starts
+        };
         walk::check_ignores(&config).map_err(Error::new)?;
         let config = Arc::new(config);
         // `Address` is `Send` but not necessarily `Sync`; the watcher sends from several threads.
@@ -489,6 +500,7 @@ impl Service for IndexService {
         };
         let mut service = IndexService {
             root: args.root,
+            named: !args.watch,
             config,
             current: Index::new(),
             has_index: false,
@@ -1706,15 +1718,72 @@ mod tests {
                 indexed_files(&mut host);
                 view_paths(&mut host)
             };
-            assert_eq!(one_shot("dist"), set(&["js/.gitignore", "js/b", "js/c.zz"]), "{rules:?}");
+            assert_eq!(one_shot("dist"), set(&["js/.gitignore", "js/c.zz"]), "{rules:?}");
+            std::fs::write(t.path().join("dist/.gitignore"), "*\n").unwrap();
+            assert_eq!(one_shot("dist"), set(&[".gitignore", "js/.gitignore", "js/b", "js/c.zz"]), "{rules:?}");
             assert_eq!(one_shot("src"), set(&["d"]), "{rules:?}");
         }
     }
 
+    /// In an ignored directory only the ignore files above it are left out, and its own too when they hide the rest:
+    /// for a project whose root it is as for one prompt.
+    #[test]
+    fn roots_in_an_ignored_directory_keep_their_own_ignore_files() {
+        let t = tree(&["build/proj/a", "build/proj/b.log", "build/proj/c.zz", "build/venv/d", "build/empty/x"]);
+        std::fs::write(t.path().join(".gitignore"), "build/\n*.zz\n").unwrap();
+        std::fs::write(t.path().join("build/proj/.gitignore"), "*.log\n").unwrap();
+        std::fs::write(t.path().join("build/venv/.gitignore"), "*\n").unwrap();
+        std::fs::remove_file(t.path().join("build/empty/x")).unwrap();
+        for watch in [true, false] {
+            for (dir, want) in
+                [("proj", &[".gitignore", "a", "c.zz"][..]), ("venv", &[".gitignore", "d"]), ("empty", &[])]
+            {
+                let r = t.path().join("build").join(dir);
+                let mut a = args(&r);
+                a.watch = watch;
+                let mut host = Host::<IndexService>::start(a);
+                indexed_files(&mut host);
+                assert_eq!(view_paths(&mut host), set(want), "{dir}, watch {watch}");
+                if watch && dir != "empty" {
+                    // The watcher has the same rules.
+                    write(&r, "new.log");
+                    write(&r, "new.zz");
+                    let mut want: Vec<&str> = want.iter().copied().chain(["new.zz"]).collect();
+                    want.extend((dir == "venv").then_some("new.log"));
+                    wait_paths(&mut host, &want);
+                }
+                std::fs::remove_file(r.join("new.log")).ok();
+                std::fs::remove_file(r.join("new.zz")).ok();
+            }
+        }
+        // Whether the root is in an ignored directory is looked at for every walk.
+        let r = t.path().join("build/proj");
+        let mut host = started(&r);
+        std::fs::write(t.path().join(".gitignore"), "*.zz\n").unwrap();
+        host.call::<usize>(Request::Rescan).unwrap();
+        assert_eq!(view_paths(&mut host), set(&[".gitignore", "a"]));
+        write(&r, "new.zz");
+        write(&r, "marker");
+        wait_paths(&mut host, &[".gitignore", "a", "marker"]);
+    }
+
+    /// A project that is not in an ignored directory keeps an ignore file that hides everything: it may be `~`.
+    #[test]
+    fn project_with_everything_ignored_is_empty() {
+        let t = tree(&["a", "b/c"]);
+        std::fs::write(t.path().join(".gitignore"), "*\n").unwrap();
+        let mut host = started(t.path());
+        assert_eq!(view_paths(&mut host), set(&[]));
+    }
+
     /// What a fresh walk of `root` lists now.
     fn fresh_walk(root: &Path) -> BTreeSet<String> {
-        let config =
-            WalkConfig { root: root.to_path_buf(), include_hidden: true, ignores: Vec::new(), use_ignore_files: true };
+        let config = WalkConfig {
+            root: root.to_path_buf(),
+            include_hidden: true,
+            ignores: Vec::new(),
+            ignore_files: IgnoreFiles::All,
+        };
         let paths = Mutex::new(BTreeSet::new());
         walk::walk(&config, None, &|| false, &|batch| paths.lock().unwrap().extend(batch)).unwrap();
         paths.into_inner().unwrap()
@@ -1828,6 +1897,100 @@ mod tests {
         wait_paths(&mut host, &[".ignore", "b", "sub/c.yy", "sub/deep/d.yy", "sub/deep/e.yy"]);
         std::fs::remove_dir_all(r.join("sub/.git")).unwrap();
         wait_paths(&mut host, &[".ignore", "b"]);
+    }
+
+    /// A `.git` that takes the place of another one: its `info/exclude` is watched like that of the first.
+    #[test]
+    fn watch_repository_replaced() {
+        repository_replaced(false);
+    }
+
+    #[test]
+    fn watch_repository_replaced_recursive_mode() {
+        repository_replaced(true);
+    }
+
+    fn repository_replaced(recursive: bool) {
+        let t = tree(&["p/a.ex", "p/b", "p/sub/c.ex"]);
+        let r = t.path().join("p");
+        if recursive {
+            watch_hook::recursive(&r);
+        }
+        let mut host = started(&r);
+        for (i, dir) in ["", "sub", "", "sub", "", ""].into_iter().enumerate() {
+            let dot_git = r.join(dir).join(".git");
+            let other = t.path().join(format!("other{i}"));
+            write(&other, "HEAD");
+            write(&other, "info/exclude");
+            if dot_git.exists() {
+                std::fs::rename(&dot_git, t.path().join(format!("away{i}"))).unwrap();
+            }
+            // Another change in the same batch must not get in the way.
+            std::fs::write(r.join(".gitignore"), format!("*.o{i}\n")).unwrap();
+            std::fs::rename(&other, &dot_git).unwrap();
+            eventually("the walk is done", || {
+                let st = status(&mut host);
+                st.walks > i as u64 + 1 && !st.indexing
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            let hidden = if dir.is_empty() { "a.ex" } else { "sub/c.ex" };
+            assert!(view_paths(&mut host).contains(hidden), "round {i}");
+            std::fs::write(dot_git.join("info/exclude"), "*.ex\n").unwrap();
+            eventually(&format!("the rule applies, round {i}"), || !view_paths(&mut host).contains(hidden));
+            std::fs::write(dot_git.join("info/exclude"), "\n").unwrap();
+            eventually(&format!("the rule is gone, round {i}"), || view_paths(&mut host).contains(hidden));
+        }
+    }
+
+    /// A `.git` that is not complete when it appears, as while a repository is copied or git is slow: what makes it a
+    /// repository, and its `info/exclude`, may come much later than the walk that its appearance starts.
+    #[test]
+    fn watch_repository_completed_late() {
+        let late = || std::thread::sleep(Duration::from_millis(700));
+        for (nested, recursive) in [(false, false), (true, false), (false, true), (true, true)] {
+            let t = tree(&["p/a.zz", "p/b", "p/sub/c.zz", "p/sub/d.ex"]);
+            std::fs::write(t.path().join(".gitignore"), "*.zz\n").unwrap();
+            let r = t.path().join("p");
+            if recursive {
+                watch_hook::recursive(&r);
+            }
+            let mut host = started(&r);
+            assert_eq!(view_paths(&mut host), set(&["b", "sub/d.ex"]));
+            let git = if nested { r.join("sub/.git") } else { r.join(".git") };
+            std::fs::create_dir(&git).unwrap();
+            late();
+            assert_eq!(view_paths(&mut host), set(&["b", "sub/d.ex"]));
+            write(&git, "HEAD");
+            let all: &[&str] =
+                if nested { &["b", "sub/c.zz", "sub/d.ex"] } else { &["a.zz", "b", "sub/c.zz", "sub/d.ex"] };
+            wait_paths(&mut host, all);
+            late();
+            std::fs::create_dir(git.join("info")).unwrap();
+            std::fs::write(git.join("info/exclude"), "*.ex\n").unwrap();
+            let without: Vec<&str> = all.iter().copied().filter(|f| *f != "sub/d.ex").collect();
+            wait_paths(&mut host, &without);
+            // It is watched from now on.
+            std::fs::write(git.join("info/exclude"), "\n").unwrap();
+            wait_paths(&mut host, all);
+        }
+    }
+
+    /// The same for a `.git` file: empty at first, and naming a git directory that comes later.
+    #[test]
+    fn watch_linked_worktree_completed_late() {
+        let late = || std::thread::sleep(Duration::from_millis(700));
+        let t = tree(&["p/a.zz", "p/b"]);
+        std::fs::write(t.path().join(".gitignore"), "*.zz\n").unwrap();
+        let r = t.path().join("p");
+        let mut host = started(&r);
+        write(&r, ".git");
+        wait_paths(&mut host, &[".git", "b"]);
+        late();
+        std::fs::write(r.join(".git"), "gitdir: ../main/.git/worktrees/p\n").unwrap();
+        late();
+        assert_eq!(view_paths(&mut host), set(&[".git", "b"]));
+        write(t.path(), "main/.git/worktrees/p/HEAD");
+        wait_paths(&mut host, &[".git", "a.zz", "b"]);
     }
 
     /// The `info/exclude` of the main repository applies in a linked worktree, for the walk and for new files.
