@@ -3917,10 +3917,17 @@ DISPLAY is the text of the `display' property, or nil."
   ;; The equal line is gone: which of the two was it?
   (quarry-test-grep--with-replace (dir '(("a.txt" . "x\nfoo_1\nfoo_1\n")) "foo_([0-9])" "bar_$1")
     (quarry-test-grep--switch "a.txt" 2 "foo_1")
-    (quarry-test-grep--write-bytes dir "a.txt" "x\nfoo_1\n")
+    (quarry-test-grep--write-bytes dir "a.txt" "x\nfoo_1\nfoo_2\n")
     (set-file-times (expand-file-name "a.txt" dir) 1000)
-    (quarry-test-grep--keys "g")
-    (should (string-suffix-p quarry-test-grep--uncertain-1 (quarry-test-grep--status))))
+    ;; No later search settles it, though the line is the only one now.
+    (dolist (keys '("g" "g" "1 C"))
+      (quarry-test-grep--keys keys)
+      (should (equal (list keys (string-suffix-p quarry-test-grep--uncertain-1
+                                                 (quarry-test-grep--status)))
+                     (list keys t))))
+    (should (equal (quarry-test-grep--apply nil)
+                   (list (format "Replace 1 match on 1 line in 1 file (%s)? "
+                                 quarry-test-grep--uncertain-1)))))
   ;; No equal line, and equal lines in a file that did not change.
   (quarry-test-grep--with-replace (dir '(("a.txt" . "foo_1\nfoo_2\n") ("b.txt" . "foo_1\nfoo_1\n"))
                                        "foo_([0-9])" "bar_$1")
@@ -3930,6 +3937,48 @@ DISPLAY is the text of the `display' property, or nil."
     (set-file-times (expand-file-name "a.txt" dir) 1000)
     (quarry-test-grep--keys "g")
     (should (string-suffix-p ", 2 matches switched off as before" (quarry-test-grep--status)))))
+
+(ert-deftest quarry-test-grep-replace-off-equal-lines-beyond-limit ()
+  "Equal lines that the line limit hides make a match uncertain too."
+  (cl-flet ((search (limit)
+              (quarry-grep--change
+               (lambda (search) (setf (quarry-grep--search-max-lines search) limit)))
+              (quarry-test-grep--wait)
+              (should (equal (quarry-test-grep--off-matches) '(("a.txt" 1 "foo_1"))))
+              (string-search "1 match switched off by line number alone"
+                             (quarry-test-grep--status)))
+            (change (dir content)
+              (quarry-test-grep--write-bytes dir "a.txt" content)
+              (set-file-times (expand-file-name "a.txt" dir) 1000)))
+    ;; Hidden before the change.
+    (quarry-test-grep--with-replace (dir '(("a.txt" . "foo_1\nfoo_1\nfoo_2\n"))
+                                         "foo_([0-9])" "bar_$1")
+      (quarry-grep--change
+       (lambda (search) (setf (quarry-grep--search-max-lines search) 1)))
+      (quarry-test-grep--wait)
+      (quarry-test-grep--switch "a.txt" 1 "foo_1")
+      ;; The file did not change: certain.
+      (should-not (search 1))
+      (change dir "foo_1\nfoo_2\n")
+      (should (search 1))
+      (should (search 100))
+      (should (equal (quarry-test-grep--apply nil)
+                     (list (format "Replace 1 match on 1 line in 1 file (%s)? "
+                                   quarry-test-grep--uncertain-1)))))
+    ;; Hidden after it.
+    (quarry-test-grep--with-replace (dir '(("a.txt" . "foo_1\nfoo_2\n")) "foo_([0-9])" "bar_$1")
+      (quarry-test-grep--switch "a.txt" 1 "foo_1")
+      (change dir "foo_1\nfoo_1\nfoo_2\n")
+      (should (search 1))
+      (should (search 100))
+      (quarry-test-grep--switch "a.txt" 1 "foo_1")
+      (should-not (string-search "line number alone" (quarry-test-grep--status))))
+    ;; A complete search shows that there is none.
+    (quarry-test-grep--with-replace (dir '(("a.txt" . "foo_1\nfoo_2\n")) "foo_([0-9])" "bar_$1")
+      (quarry-test-grep--switch "a.txt" 1 "foo_1")
+      (change dir "foo_1\nfoo_3\n")
+      (should-not (search 100))
+      (should-not (search 1)))))
 
 (ert-deftest quarry-test-grep-replace-off-equal-lines-own-write ()
   "Writing a file does not make its matches among equal lines uncertain."

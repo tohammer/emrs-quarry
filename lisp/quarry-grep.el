@@ -401,8 +401,9 @@ Those are the lines shown shortened or with bytes that are not UTF-8.")
 An alist from what a preview is (`quarry-grep--preview') to a hash table
 whose keys are matches (`quarry-grep--match'), and whose values say how
 well the line is known (MTIME . EQUAL): the modification time of the
-file it was seen in, nil when it is uncertain, and whether that file
-shows more lines with its text.  `quarry-grep--run' brings
+file it was seen in, nil when it is uncertain or the time unknown, and
+whether the match is uncertain or that file has, or can have, more lines
+with its text.  `quarry-grep--run' brings
 it up to date before it erases a preview.  A list or a table that is in
 use is never modified: a clone of the buffer shares it.")
 
@@ -460,7 +461,9 @@ The value is a plist of the counts: `:lines' and `:files' replaced,
 ;;                        property tells where one ends.
 ;; `quarry-grep-replace-off' on such a match: t when it is switched off.
 ;; `quarry-grep-replace-uncertain' on a match that a search switched off
-;;                        by its line number alone: t.
+;;                        by its line number alone: t, or `maybe' while
+;;                        the search can still turn out not to show all
+;;                        lines of the file.
 ;;
 ;; The properties of a line cover its newline, so the line at point is
 ;; identified at the beginning of the line.  A match that is switched
@@ -576,9 +579,9 @@ Only `quarry-grep-replace-off' and `display' change, and the count of
 the matches that are on."
   (unless (eq (and on t) (not (get-text-property start 'quarry-grep-replace-off)))
     (with-silent-modifications
-      (when (get-text-property start 'quarry-grep-replace-uncertain)
-        (put-text-property start end 'quarry-grep-replace-uncertain nil)
+      (when (eq (get-text-property start 'quarry-grep-replace-uncertain) t)
         (cl-decf quarry-grep--replace-uncertain))
+      (put-text-property start end 'quarry-grep-replace-uncertain nil)
       (if on
           (progn
             (put-text-property start end 'quarry-grep-replace-off nil)
@@ -611,11 +614,15 @@ and the character offsets START and END in it."
   (cdr (assoc (quarry-grep--preview quarry-grep--current)
               quarry-grep--replace-switched-off)))
 
+(defun quarry-grep--complete-p ()
+  "Return non-nil when the search ran to its end and shows all it found."
+  (and (eq quarry-grep--state 'done)
+       (not (plist-get quarry-grep--summary :truncated))))
+
 (defun quarry-grep--missing-off ()
   "Return how many matches switched off before the search did not find.
 That is 0 for a search that did not run to its end."
-  (let ((table (and (eq quarry-grep--state 'done)
-                    (not (plist-get quarry-grep--summary :truncated))
+  (let ((table (and (quarry-grep--complete-p)
                     (quarry-grep--switched-off))))
     (if table
         (- (hash-table-count table) quarry-grep--replace-restored)
@@ -633,6 +640,22 @@ That is 0 for a search that did not run to its end."
   (and (> quarry-grep--replace-uncertain 0)
        (concat (quarry-grep--matches-text quarry-grep--replace-uncertain)
                " switched off by line number alone: equal lines in a changed file")))
+
+(defun quarry-grep--settle-uncertain ()
+  "Decide on the matches that are `maybe' uncertain, once the search ended.
+An equal line can be among those that the search did not show, unless it
+is complete."
+  (save-restriction
+    (widen)
+    (when (text-property-any (point-min) (point-max) 'quarry-grep-replace-uncertain 'maybe)
+      (let ((uncertain (not (quarry-grep--complete-p))))
+        (with-silent-modifications
+          (pcase-dolist (`(,start . ,end)
+                         (quarry-grep--replacement-spans (point-min) (point-max)))
+            (when (eq (get-text-property start 'quarry-grep-replace-uncertain) 'maybe)
+              (put-text-property start end 'quarry-grep-replace-uncertain uncertain)
+              (when uncertain
+                (cl-incf quarry-grep--replace-uncertain)))))))))
 
 (defun quarry-grep--unmoved-p (file seen now)
   "Return non-nil when only this buffer wrote FILE between SEEN and NOW.
@@ -692,23 +715,30 @@ the matches switched off are remembered where they are now."
                         (to (- end start)))
                     (remhash (quarry-grep--match path line text from to) table)
                     (cond ((get-text-property beg 'quarry-grep-replace-off)
-                           (push (cons (quarry-grep--match path line (or new text)
+                           (push (list (quarry-grep--match path line (or new text)
                                                            (+ from shift) (+ to shift))
-                                       ;; Uncertain until the user switches
-                                       ;; it or writes with it.
-                                       (and (or quarry-grep--replace-applied
-                                                (not (get-text-property
-                                                      beg 'quarry-grep-replace-uncertain)))
-                                            mtime))
+                                       mtime
+                                       ;; Until the user switches it or
+                                       ;; writes with it.
+                                       (and (not quarry-grep--replace-applied)
+                                            (get-text-property
+                                             beg 'quarry-grep-replace-uncertain)))
                                  off))
                           (written
                            (cl-incf shift (- (length (get-text-property
                                                       beg 'quarry-grep-replacement))
                                              (- end beg))))))))))))
-      (pcase-dolist (`(,match . ,mtime) off)
-        (puthash match
-                 (cons mtime (> (gethash (cons (nth 0 match) (nth 2 match)) equal-lines) 1))
-                 table))
+      (let ((complete (quarry-grep--complete-p)))
+        (pcase-dolist (`(,match ,mtime ,uncertain) off)
+          (puthash match
+                   (if uncertain
+                       (cons nil t)
+                     (cons mtime
+                           ;; What the search did not show can be equal.
+                           (or (not complete)
+                               (> (gethash (cons (nth 0 match) (nth 2 match)) equal-lines)
+                                  1))))
+                   table)))
       (setq quarry-grep--replace-switched-off
             (append (and (> (hash-table-count table) 0)
                          (list (cons preview table)))
@@ -807,13 +837,17 @@ replacement, the matches of a line with new texts get them."
                          when known do
                          (quarry-grep--switch-replacement beg end nil)
                          (cl-incf quarry-grep--replace-restored)
-                         (unless (or (quarry-grep--unmoved-p (quarry-grep--result-file path)
-                                                             (car known)
-                                                             (plist-get item :mtime))
-                                     (not (or (cdr known)
-                                              (funcall equal-line-p (plist-get line :text)))))
-                           (put-text-property beg end 'quarry-grep-replace-uncertain t)
-                           (cl-incf quarry-grep--replace-uncertain)))
+                         (cond ((quarry-grep--unmoved-p (quarry-grep--result-file path)
+                                                        (car known)
+                                                        (plist-get item :mtime)))
+                               ((or (cdr known)
+                                    (funcall equal-line-p (plist-get line :text)))
+                                (put-text-property beg end 'quarry-grep-replace-uncertain t)
+                                (cl-incf quarry-grep--replace-uncertain))
+                               (t
+                                ;; See `quarry-grep--settle-uncertain'.
+                                (put-text-property beg end 'quarry-grep-replace-uncertain
+                                                   'maybe))))
               ;; Without its new text: shortened or not UTF-8.
               (cl-incf quarry-grep--replace-inexact))))))
     (put-text-property start (point) 'quarry-grep-file path)
@@ -1041,6 +1075,7 @@ instance that served the search."
     (let ((index (plist-get (plist-get err :data) :filter)))
       (setq quarry-grep--error-filter (and (integerp index)
                                            (nth index quarry-grep--sent)))))
+  (quarry-grep--settle-uncertain)
   (save-restriction
     (widen)
     (quarry-grep--update-status)
@@ -3487,6 +3522,7 @@ here and goes on in the original."
         quarry-grep--return-block nil)
   (when (eq quarry-grep--state 'running)
     (setq quarry-grep--state 'cancelled)
+    (quarry-grep--settle-uncertain)
     (quarry-grep--update-status)))
 
 (define-derived-mode quarry-grep-mode special-mode "quarry-grep"

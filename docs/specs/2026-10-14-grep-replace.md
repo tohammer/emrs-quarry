@@ -139,7 +139,8 @@ place in the line. The status line and the question to replace say how
 many were not found again, since a changed line's match is on; another
 template or pattern starts with all matches on, and a message says so.
 A match in a file that something else changed, whose line text is or was
-on several lines of the file, is switched off by its line number and
+on several lines of the file, or can be because the search did not show
+all lines, is switched off by its line number and
 counted as uncertain in the status line and the question, until the user
 switches it or applies the replacement.
 

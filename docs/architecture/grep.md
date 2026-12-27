@@ -619,19 +619,24 @@ history can go back to another preview. On a line that was written, a
 match that was off is entered with the new text and its new place. The
 value of an entry is (MTIME . EQUAL): the modification time of the file
 it was seen in, and whether other result lines of that file had the same
-text. When the file has another time now and the text was or is on more
+text, or can have had it because the search stopped at its limit or was
+cancelled. When the file has another time now and the text was or is on more
 than one line, the line number does not tell which of them was meant.
 The match is still switched off by it, but marked
 `quarry-grep-replace-uncertain` and counted
 (`quarry-grep--replace-uncertain`); the status line and the question to
-replace name the count. It stays uncertain (MTIME nil) through further
-searches until the user switches the match or applies the replacement.
+replace name the count. It stays uncertain, as (nil . t), through
+further searches until the user switches the match or applies the
+replacement. While the search runs, a match in a changed file without an
+equal line in sight is marked `maybe`; at the end
+`quarry-grep--settle-uncertain` makes it uncertain unless the search is
+complete.
 Our own writes move no line: `quarry-grep--own-writes` maps a file and
 its time before a write to the time after it, taken before the
 `after-save-hook` functions run, and `quarry-grep--unmoved-p` follows
 that chain. The lists and tables of switched-off matches are replaced,
-never modified, since a clone shares them. `quarry-grep--insert-file` switches the matches in the table off
-and counts them (`quarry-grep--replace-restored`); the rest of the table
+never modified, since a clone shares them. `quarry-grep--insert-file`
+switches the matches in the table off and counts them (`quarry-grep--replace-restored`); the rest of the table
 is what a complete search did not find (`quarry-grep--missing-off`),
 which the status line and the question to replace name. A change to a
 preview with no table of its own is told in the echo area when matches
