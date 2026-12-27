@@ -50,13 +50,13 @@ pub struct Visitor {
     pub on_dir: OnPath,
     /// Every symbolic link that is not excluded, before its target is looked at.
     pub on_link: OnPath,
-    /// See [`OnUnfinished`].
-    pub on_unfinished: OnUnfinished,
+    /// See [`OnGit`].
+    pub on_git: OnGit,
 }
 
-/// Called with the root-relative path of a directory whose `.git` lacks something the rules depend on, and with what
-/// was found: a repository that is being created, copied or unpacked can get it later.
-pub type OnUnfinished = Arc<dyn Fn(&str, GitState) + Send + Sync>;
+/// Called with the root-relative path of a directory with a `.git`, and with what was found of it, when the rules of the
+/// directory are about to be read. A repository that is being created, copied or unpacked can get the rest later.
+pub type OnGit = Arc<dyn Fn(&str, GitState) + Send + Sync>;
 
 #[derive(Debug, Clone)]
 pub struct WalkConfig {
@@ -130,6 +130,12 @@ pub struct GitState {
     info: bool,
 }
 
+impl GitState {
+    pub fn is_complete(self) -> bool {
+        self.repository && self.info
+    }
+}
+
 /// The state of `<dir>/.git`; `None` without one.
 pub fn git_state(dir: &Path) -> Option<GitState> {
     git_entry(dir).state
@@ -182,13 +188,13 @@ struct Rules {
     /// Consulted for entries that passed every other rule (not for the walk's start directory).
     filter: Option<EntryFilter>,
     on_dir: Option<OnPath>,
-    on_unfinished: Option<OnUnfinished>,
+    on_git: Option<OnGit>,
 }
 
 /// The configured walk builder: the one implementation of the rules (the index's parallel walk, the test
 /// reference walk and [`walker`]).
 fn make_builder_from(rules: Rules, start: &Path) -> WalkBuilder {
-    let Rules { root, include_hidden, ignore_files, extra, types, filter, on_dir, on_unfinished } = rules;
+    let Rules { root, include_hidden, ignore_files, extra, types, filter, on_dir, on_git } = rules;
     let mut b = WalkBuilder::new(start);
     b.hidden(!include_hidden)
         // The `ignore` crate reads ignore files above a repository too; see [`IgnoreRules`].
@@ -202,8 +208,7 @@ fn make_builder_from(rules: Rules, start: &Path) -> WalkBuilder {
     if let Some(types) = types {
         b.types(types);
     }
-    let ignore_rules =
-        IgnoreRules::with_extra(root.clone(), include_hidden, extra, ignore_files).telling(on_unfinished);
+    let ignore_rules = IgnoreRules::with_extra(root.clone(), include_hidden, extra, ignore_files).telling(on_git);
     // `filter_entry` runs after the `ignore` crate's own rules (hidden, types) and before a
     // directory's contents are read, so `on_dir` sees exactly the directories the walk descends into, before it
     // lists them.
@@ -242,7 +247,7 @@ fn make_builder(
     start: &Path,
     extra: Gitignore,
     on_dir: Option<OnPath>,
-    on_unfinished: Option<OnUnfinished>,
+    on_git: Option<OnGit>,
 ) -> WalkBuilder {
     let rules = Rules {
         root: config.root.clone(),
@@ -252,7 +257,7 @@ fn make_builder(
         types: None,
         filter: None,
         on_dir,
-        on_unfinished,
+        on_git,
     };
     make_builder_from(rules, start)
 }
@@ -296,7 +301,7 @@ pub fn walker(options: &WalkOptions, filter: Option<EntryFilter>) -> Result<igno
         types: options.types.clone(),
         filter,
         on_dir: None,
-        on_unfinished: None,
+        on_git: None,
     };
     Ok(make_builder_from(rules, &options.root).build_parallel())
 }
@@ -380,10 +385,10 @@ pub fn walk_dirs(
     let skipped = AtomicUsize::new(0);
     let cancelled = AtomicBool::new(false);
     let root = config.root.as_path();
-    let (on_dir, on_link, on_unfinished) =
-        visitor.map_or((None, None, None), |v| (Some(v.on_dir), Some(v.on_link), Some(v.on_unfinished)));
+    let (on_dir, on_link, on_git) =
+        visitor.map_or((None, None, None), |v| (Some(v.on_dir), Some(v.on_link), Some(v.on_git)));
 
-    make_builder(config, &start, extra, on_dir, on_unfinished).build_parallel().run(|| {
+    make_builder(config, &start, extra, on_dir, on_git).build_parallel().run(|| {
         let mut batcher = Batcher { buf: Vec::new(), on_batch, cancelled: &cancelled };
         let (files, skipped, cancelled, on_link) = (&files, &skipped, &cancelled, &on_link);
         Box::new(move |res| {
@@ -523,7 +528,7 @@ pub struct IgnoreRules {
     global: OnceLock<Gitignore>,
     /// What applies to the entries of each directory (absolute path, at or below the root).
     dirs: RwLock<HashMap<PathBuf, Levels>>,
-    on_unfinished: Option<OnUnfinished>,
+    on_git: Option<OnGit>,
 }
 
 impl IgnoreRules {
@@ -542,13 +547,13 @@ impl IgnoreRules {
             canonical: OnceLock::new(),
             global: OnceLock::new(),
             dirs: RwLock::default(),
-            on_unfinished: None,
+            on_git: None,
         }
     }
 
-    /// Tells `on_unfinished` of directories when their rules are read.
-    pub fn telling(mut self, on_unfinished: Option<OnUnfinished>) -> Self {
-        self.on_unfinished = on_unfinished;
+    /// Tells `on_git` of directories with a `.git` before their rules are read.
+    pub fn telling(mut self, on_git: Option<OnGit>) -> Self {
+        self.on_git = on_git;
         self
     }
 
@@ -666,8 +671,7 @@ impl IgnoreRules {
             return levels.clone();
         }
         let git = git_entry(dir);
-        if let (Some(tell), Some(state)) = (&self.on_unfinished, git.state)
-            && !(state.repository && state.info)
+        if let (Some(tell), Some(state)) = (&self.on_git, git.state)
             && let Some(rel) = rel_string(&self.root, dir)
         {
             tell(&rel, state);
@@ -1235,7 +1239,7 @@ mod tests {
             let on_dir: OnPath = Arc::new(move |d: &str| {
                 sink.lock().unwrap().insert(d.to_string());
             });
-            let visitor = Visitor { on_dir, on_link: Arc::new(|_: &str| {}), on_unfinished: Arc::new(|_, _| {}) };
+            let visitor = Visitor { on_dir, on_link: Arc::new(|_: &str| {}), on_git: Arc::new(|_, _| {}) };
             walk_dirs(c, dir, &|| false, &|_| {}, Some(visitor)).unwrap();
             dirs.lock().unwrap().clone()
         };
