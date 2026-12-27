@@ -182,7 +182,14 @@ buffer's history; going back or forward runs it again with its filters.
 A new search, or killing the buffer, cancels the running one.
 
 With `smart` case, a pattern ignores case unless it has an upper-case
-letter. With ignore files off (`ign: off`), everything except version
+letter. Ignore files are those of the file commands: in a git repository
+they are read from its top level downwards ([README](../../README.md#what-is-indexed)).
+In a directory whose files are all ignored, such as `dist/` with `dist/`
+or `dist/*` in `.gitignore`, those above it do not apply, so a search there
+finds something. Its own do, unless they ignore everything too (`*`), and
+in a directory further down those from the innermost ignored directory on.
+Your global excludes and `quarry-ignores` still apply.
+With ignore files off (`ign: off`), everything except version
 control directories is searched, and `quarry-ignores` does not apply.
 
 ## Filters
@@ -286,7 +293,8 @@ The other keys of wgrep work too, such as `C-c C-d` to delete a line.
 - Only line text can change. The filter block, headings, line numbers,
   the gap line and the status line are read-only.
 - A line shown cut (longer than `quarry-grep-max-columns`) or holding
-  bytes that are not valid UTF-8 is read-only, since writing it back
+  bytes that are not valid UTF-8 (in a UTF-16 file: malformed
+  characters, shown as `U+FFFD`) is read-only, since writing it back
   would damage the file. To edit a long line, raise
   `quarry-grep-max-columns` and search again.
 - If a file changed since the search, or a buffer visiting it has
@@ -341,6 +349,21 @@ The template syntax is that of `rg -r`:
   the line; on a file heading, all matches of the file (off when any is
   on). Point then moves to the next line with a match.
 - Filter commands keep the template and update the preview.
+- A match you switched off stays off when the preview is searched again:
+  by `g`, a filter, the history, a larger limit, or after `C-c C-c`. It
+  is recognized by its file, line number, line text and place in the
+  line. When the line changed or moved in the file, its match is on
+  again; the status line and the confirmation then say `N matches
+  switched off before not found again` (also when a filter hides them).
+  When the file was changed by something else than the replacement and
+  has, or had, equal lines, the line number may now name another of
+  them. The match on that line is off, and the status line and the
+  confirmation say `N matches switched off by line number alone: equal
+  lines in a changed file`; so they do when the search stopped at its
+  line limit, which can hide equal lines. Check these lines; switching
+  the match with `x` settles it.
+- Another template, directory or primary filter pattern starts with all
+  matches on; the echo area says so when some were off.
 - The preview is an entry in the history: `C-c <` goes back to the
   search without the template.
 - `C-c C-k` leaves the preview. `e` is refused in a preview.
@@ -359,21 +382,28 @@ The template syntax is that of `rg -r`:
   `quarry-grep-max-lines` (see [Large replacements](#large-replacements)).
 
 The confirmation names the files that are folded or outside a
-narrowing: they are written too.
+narrowing: they are written too. While it waits you can leave the
+minibuffer and look around in the results. If you switch matches or
+start another search meanwhile, nothing is written, whatever you answer;
+press `C-c C-c` again.
 
-Each line is checked against the text the search found. A line is
-rejected, and its file left alone, when:
+Each line is checked against the text the search found. A line whose
+text in the file differs is rejected; the file's other lines are
+written. A file is left alone, and all its lines are rejected, when:
 
-- its text in the file differs;
 - the buffer visiting the file is read-only, has unsaved changes or is
   not up to date with the file;
 - the file cannot be read or written;
 - the file's encoding cannot hold the new text;
 - the file is UTF-8 with a stray byte that Emacs reads as Latin-1 or
-  another 8-bit encoding;
+  another 8-bit encoding, also when a buffer visits it;
 - the file, read as Emacs reads it, does not give its bytes back when
   written, such as a file whose coding cookie says CRLF but whose lines
-  end in LF;
+  end in LF, also when a buffer visits it;
+- the file holds bytes that its encoding does not have, such as a Latin-1
+  character in a file whose coding cookie says UTF-8, also when a buffer
+  visits it;
+- a buffer visits the file and the file is write-protected;
 - the buffer visits the file literally (`find-file-literally`,
   `no-conversion`, `raw-text`) and the new text is not ASCII.
 
@@ -386,12 +416,19 @@ the echo area says `Replaced N lines in F files; R rejected`. Until `g`,
 How a file is written:
 
 - **A file an Emacs buffer visits** is changed in that buffer and saved
-  with `save-buffer`. `before-save-hook` (formatters,
+  with `save-buffer`, in the encoding and with the line ends the buffer
+  has, whatever a coding cookie says (UTF-8 for a file that held only
+  ASCII). `before-save-hook` (formatters,
   `delete-trailing-whitespace`) and `require-final-newline` do not run;
   `after-save-hook` runs and a backup may be made. The change is one
   undo step. If saving fails before the file is written, the buffer gets
-  its old text back and the lines are rejected. If a hook fails after
-  the file was written, the lines count as replaced.
+  its old text back and the lines are rejected; so it is when a save hook
+  adds text that the file's encoding cannot hold. If the file was written
+  in part, or a hook made it other text than the buffer holds, the lines
+  are rejected, the buffer keeps its text as unsaved, and a warning names
+  both. If a hook fails after the file was written, the lines count as
+  replaced. A line that a hook, such as a formatter, puts back is
+  rejected.
 - **Other files** are changed as bytes, in their own encoding, line ends
   and byte order mark, with no format conversion and no handler for
   compressed or encrypted files (`.gz`, `.gpg`). There is no undo: use
@@ -402,7 +439,10 @@ How a file is written:
   - A file with several hard links, another owner or group than a new
     file would get, or in a directory you cannot write is written in
     place, so links and owner stay. If that write fails, the old content
-    is written back.
+    is written back. If that fails too, as on a full disk, a warning
+    names the file that is cut and where its old content is: a file
+    `NAME.quarry-old-XXXXXX` next to it or in the directory for temporary
+    files, or a buffer.
   - The file is locked while it is written. When another Emacs holds the
     lock, you are asked; `C-g` there leaves the file as it was.
   - Like any Emacs save, the file is synced to disk only when
@@ -484,6 +524,12 @@ Faces: `quarry-grep-match`, `quarry-grep-match-secondary`,
 - Symbolic links are not followed; a file is found under its real path.
 - `.git`, `.hg`, `.svn` and `.jj` are never searched; files with a NUL
   byte are skipped as binary.
+- A file with a line of more than 64 MiB, such as a database dump on one
+  line, is not searched, since Emacs would run out of memory. The status
+  line counts it: `1 file skipped (could not be read)`.
+- A file whose lines are so long that the context lines asked for take
+  more than 64 MiB (1,000 lines of 100 kB) is shown without context
+  lines.
 - `~/.ripgreprc`, PCRE2 and compressed files are not supported.
 - The result buffer is not a `compilation-mode` buffer: commands such as
   `grep-edit-mode` do not work in it; use `e`.

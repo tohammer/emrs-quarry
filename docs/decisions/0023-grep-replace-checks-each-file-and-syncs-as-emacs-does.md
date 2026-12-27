@@ -35,7 +35,20 @@ commands read properties and never the text.
   decoded text with the coding system it will be written with must give
   the file's bytes. Otherwise its lines are rejected ("the file does
   not read back as it is"). The ambiguity check of ADR 0022 does not
-  apply to UTF-16.
+  apply to UTF-16. Both checks hold for a file that a buffer visits as
+  well (missing there until 2026-12-26). A file with bytes that its
+  encoding does not have is rejected too.
+- A visiting buffer is saved with the coding system that was checked, not
+  with one that `save-buffer` chooses again from a coding cookie or by
+  asking (added on 2026-12-26). `save-buffer-coding-system` is bound for
+  that, not `coding-system-for-write`, which would also change the
+  encoding of files that save hooks write. Hooks can add text after the
+  check, so it is made again just before the writing, and the file is
+  compared with the buffer after it (added on 2026-12-27). On a
+  difference the file is left, since a hook or another program may have
+  written it and its content may exist nowhere else, and the buffer
+  stays modified, with a warning. Old bytes are never written back after
+  a save.
 - Writes inhibit the handlers that `insert-file-contents-literally`
   inhibits (compressed, encrypted, image files).
 - The target is locked with `lock-file` before writing, with `C-g`

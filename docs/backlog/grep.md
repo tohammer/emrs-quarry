@@ -32,6 +32,11 @@ thousands of lines may be slow; not measured. Origin: task 7 of the grep
 spec and its review (2026-10-10). Revisit on the first report, or test
 the three file kinds before announcing quarry-grep to others.
 
+The review of 2026-12-26 tried wgrep commits on CRLF, Latin-1 and UTF-16LE
+(byte order mark) files with wgrep 3.0.0: correct. No test covers them
+yet, and lines ending in CRLF in a file with mixed line ends stay
+unapplied.
+
 ## A file that fills the line cap before its NUL byte counts as text
 
 A binary file gives no lines, but when its first lines fill the rest of
@@ -292,3 +297,40 @@ The replace spec (2026-10-14) left these out on purpose. Origin: spec
   set `quarry-grep-max-lines`); counting for searches without a template
   and in the live grep (ADR 0025). Origin: spec
   2026-10-17-replace-over-the-limit, "Scope". Revisit if one is missed.
+
+## Review of 2026-12-26: open points
+
+Origin: full review of emrs, quarry and emrs-dirdiff, 2026-12-26. Its other
+findings are fixed on the branch `fix/review-2026-12-26`; these were found
+while fixing.
+
+- **A file with a line over 64 MiB gives no hits at all,** also not those
+  before that line; it counts as skipped.
+- **Hooks that a replace in an open buffer cannot guard against.** A
+  `first-change-hook` or `before-change-functions` function that leaves
+  another buffer current makes Emacs edit that buffer, as with any
+  command. An `after-change-functions` function that writes the file and
+  then kills the buffer or signals gets the lines rejected without the
+  warning that the file was changed.
+
+## Extensions weighed on 2026-12-26: grep
+
+Origin: comparison with deadgrep, rg.el, consult-ripgrep and VS Code during
+the review of 2026-12-26. Ranked by value for daily use. Pick when a need
+shows up.
+
+- **Results as xref:** `project-find-regexp` and the dired searches answered
+  by the module. Only file listing goes through quarry today. Open: the xref
+  extension point, Emacs against Rust regexp syntax, the synchronous wait,
+  file lists against `:dir`.
+- **Search a set of files:** dired marks, files changed in git, or the files
+  of the current result. The service has only `:dir`, types and globs. Open:
+  how the set shows in the buffer, searching again, replace over a set. Base
+  for "grep the differing files" from emrs-dirdiff, which also needs two
+  roots in one buffer.
+- **Act on the files of a result:** open them in Dired, copy the list, a
+  view with files and counts. Nearest: the export to a grep-mode buffer,
+  which is per line. Open: truncated results.
+- **A whole-word switch in the results buffer.** Extends the live grep's
+  "`-w` not supported". Most useful before a replace. Open: literal filters
+  and templates.

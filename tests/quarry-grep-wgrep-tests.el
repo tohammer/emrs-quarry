@@ -745,5 +745,51 @@ The tree is `quarry-test-grep--context-files': ctx.txt has a gap."
                            'quarry-grep-mtime 1))
       (should (equal (quarry-grep--stale-files) '("bytes.txt"))))))
 
+(ert-deftest quarry-test-grep-wgrep-search-during-question ()
+  "e does not edit the results of a search started while it asks."
+  (skip-unless (quarry-test-grep-wgrep--p))
+  (dolist (answer '(nil t))
+    (quarry-test-grep-wgrep--with-results dir
+      (let ((one (expand-file-name "one.txt" dir)))
+        (set-file-times one (time-add (file-attribute-modification-time (file-attributes one))
+                                      3)))
+      (let ((sent nil))
+        (cl-letf (((symbol-function 'y-or-n-p)
+                   (lambda (_prompt)
+                     (quarry-grep-rerun)
+                     (setq sent (length quarry-test-grep--requests))
+                     answer)))
+          (should (string-match-p "changed while the question was open"
+                                  (cadr (should-error (quarry-grep-edit) :type 'user-error)))))
+        (quarry-test-grep--wait)
+        (should-not quarry-grep--editing)
+        (should (eq (current-local-map) quarry-grep-mode-map))
+        (should (= (length quarry-test-grep--requests) sent))))))
+
+(ert-deftest quarry-test-grep-wgrep-edit-during-question ()
+  "Results that are being edited when e's question is answered stay as they are."
+  (skip-unless (quarry-test-grep-wgrep--p))
+  (dolist (answer '(nil t))
+    (quarry-test-grep-wgrep--with-results dir
+      (let ((one (expand-file-name "one.txt" dir)))
+        (set-file-times one (time-add (file-attribute-modification-time (file-attributes one))
+                                      3)))
+      (let ((sent (length quarry-test-grep--requests))
+            (text nil))
+        (cl-letf (((symbol-function 'y-or-n-p)
+                   (lambda (_prompt)
+                     (cl-letf (((symbol-function 'y-or-n-p) #'ignore))
+                       (quarry-grep-edit))
+                     (quarry-test-grep-wgrep--replace "one.txt" 2 "apple" "plum")
+                     (setq text (buffer-string))
+                     answer)))
+          (should (string-match-p "results are being edited"
+                                  (cadr (should-error (quarry-grep-edit) :type 'user-error)))))
+        (should quarry-grep--editing)
+        (should (eq (current-local-map) wgrep-mode-map))
+        (should (equal (buffer-string) text))
+        (should (= (length quarry-test-grep--requests) sent))
+        (wgrep-abort-changes)))))
+
 (provide 'quarry-grep-wgrep-tests)
 ;;; quarry-grep-wgrep-tests.el ends here

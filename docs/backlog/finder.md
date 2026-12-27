@@ -128,3 +128,45 @@ the slots below the dir first and score those as `Candidates::Slots`.
 Origin: review of the find-below-directory change (Rust), 2026-10-14;
 not measured. Revisit if a large subdirectory's first keystroke is
 noticeably slower than `quarry-find-file`'s.
+
+## Review of 2026-12-26: open points
+
+Origin: full review of emrs, quarry and emrs-dirdiff, 2026-12-26. Its other
+findings are fixed on the branch `fix/review-2026-12-26`; these were
+found while fixing.
+
+- **A symlink's target outside the watched directories** is noticed only at
+  the next change inside the project.
+- **The exclude file of a linked worktree or submodule is not watched**
+  (`quarry-rescan` applies a change; README).
+- **A hanging file system can still block the service** when a walk starts
+  or watches are added. The check of the root at every request no longer
+  does (ADR 0028).
+- **embark, marginalia and vertico are not installed in CI;** the ERT tests
+  imitate embark's transformers. Adding embark to
+  `tests/install-test-packages.sh` would allow a real test.
+- **`*` plus `!.gitignore` in a directory that is not ignored:** there the
+  project's index offers only that file, but grep searches everything.
+- **`actions/checkout` in `ci.yml` is not pinned to a commit.**
+
+## Extensions weighed on 2026-12-26: finder
+
+Origin: comparison with project.el, projectile, consult-fd, fzf and VS Code
+during the review of 2026-12-26. Ranked by value for daily use. Pick when a
+need shows up.
+
+- **`path:line[:col]` and the file at point as default.** Paste a location
+  from a compiler or stack trace; offer the name at point through `M-n`,
+  which `project-find-file` has and the remapped command loses. Extends the
+  survey's fourth item (grep backlog). Open: a literal `:` in names, the
+  column base, the substring style.
+- **Toggle ignored and hidden files inside the prompt.** Today `C-u` leaves
+  quarry for `project-find-file`, and the directory commands cannot reach
+  ignored files. Revisits a choice of the v1 spec. Open: a second one-shot
+  index, the key, large ignored trees.
+- **Other window and other frame,** as `C-x 4 p f`. Today always
+  `find-file`. Open: separate commands or a consult `:state` (file preview
+  is out by spec).
+- **Jump between finder and grep:** grep the typed directory or the
+  candidates from the file prompt; pick a file of a result by name. Embark
+  covers part of it. Open: the key.

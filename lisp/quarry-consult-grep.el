@@ -33,7 +33,7 @@
 ;; `*quarry-grep*' buffer of `quarry-grep', with the terms as its
 ;; filters.
 ;;
-;; The commands need consult; they were tested with consult 3.7.
+;; The commands need consult 2.0 or later (tested with 2.0 to 3.10).
 ;; This file loads and byte-compiles without it; the commands then
 ;; signal a `user-error'.  They use consult's internal async pipeline
 ;; (ADR 0008), so a consult upgrade can break them.  The package binds
@@ -62,7 +62,6 @@
 (declare-function consult--async-indicator "consult" ())
 (declare-function consult--async-refresh "consult" (&optional delay))
 (declare-function consult--grep-state "consult" ())
-(declare-function consult--prefix-group "consult" (cand transform))
 (declare-function consult--lookup-member "consult" (selected candidates &rest _))
 
 (defvar quarry-include-hidden)
@@ -326,9 +325,9 @@ split style becomes `\\xNN' so that it does not end the search part."
 (defun quarry-consult-grep--candidates (item)
   "Return the candidates of ITEM, a file item of the grep service.
 There is one per kept line, a string PATH:LINE:TEXT in the shape of
-`consult-grep' (ADR 0018): `consult-file' and the group on PATH,
-`consult-line-number' on LINE, `consult-highlight-match' on the matches
-of the primary filter.  With `quarry-grep-highlight-include-filters'
+`consult-grep' (ADR 0018): `consult-file' on PATH, which is also kept
+in a property for `quarry-consult-grep--group', `consult-line-number'
+on LINE, `consult-highlight-match' on the matches of the primary filter.  With `quarry-grep-highlight-include-filters'
 the matches of the other include filters get
 `quarry-grep-match-secondary'.  The colons and the rest of TEXT have no
 face: `consult--grep-position' finds the parts by the changes of `face'."
@@ -343,7 +342,7 @@ face: `consult--grep-position' finds the parts by the changes of `face'."
                (start (+ path-len (length number) 2))
                (cand (concat path ":" number ":" (plist-get line :text))))
           (add-text-properties
-           0 path-len `(face consult-file consult--prefix-group ,path) cand)
+           0 path-len `(face consult-file quarry-consult-grep--path ,path) cand)
           (put-text-property (1+ path-len) (1- start)
                              'face 'consult-line-number cand)
           (pcase-dolist (`(,from ,to) (plist-get line :spans))
@@ -358,6 +357,16 @@ face: `consult--grep-position' finds the parts by the changes of `face'."
                '(quarry-grep-match-secondary consult-grep-context) cand)))
           (push cand candidates))))
     (nreverse candidates)))
+
+(defun quarry-consult-grep--group (cand transform)
+  "Return the file of CAND, or with TRANSFORM what follows it in CAND.
+A group function for the candidates of `quarry-consult-grep--candidates'.
+It does not use consult's own, whose text property has changed its name
+\(`consult--prefix-group' until 3.8, `consult--group' since 3.9)."
+  (let ((path (get-text-property 0 'quarry-consult-grep--path cand)))
+    (if transform
+        (substring cand (1+ (length path)))
+      path)))
 
 ;;;; The note
 
@@ -523,7 +532,7 @@ input, not with `message', which would hide the input."
   '(consult--read consult--async-pipeline consult--async-split
     consult--async-min-input consult--async-throttle
     consult--async-indicator consult--async-refresh consult--grep-state
-    consult--prefix-group consult--lookup-member)
+    consult--lookup-member)
   "The functions of consult that the live grep calls.")
 
 (defun quarry-consult-grep--available-p ()
@@ -534,7 +543,7 @@ input, not with `message', which would hide the input."
 (defun quarry-consult-grep--check-consult ()
   "Signal a `user-error' when consult cannot be used."
   (unless (quarry-consult-grep--available-p)
-    (user-error "quarry-consult-grep needs consult (tested with 3.7)")))
+    (user-error "quarry-consult-grep needs consult 2.0 or later")))
 
 (defvar-local quarry-consult-grep--prompt nil
   "In the minibuffer of a live grep, the cons (DIR . TAG); else nil.
@@ -636,7 +645,7 @@ over with `quarry-consult-grep-to-buffer' is run in the result buffer."
                   (consult--async-refresh))
                  :prompt (format "Grep in %s: " (abbreviate-file-name dir))
                  :category 'consult-grep
-                 :group #'consult--prefix-group
+                 :group #'quarry-consult-grep--group
                  :state (consult--grep-state)
                  :lookup #'consult--lookup-member
                  :require-match t
@@ -687,7 +696,7 @@ With the default `consult-async-split-style' the input reads
 
 RET visits the hit.  In the prompt, `quarry-consult-grep-to-buffer'
 runs the search in the result buffer of `quarry-grep'; it is bound in
-`quarry-consult-grep-map'.  Needs consult; tested with 3.7."
+`quarry-consult-grep-map'.  Needs consult 2.0 or later."
   (interactive
    (progn
      (quarry-consult-grep--check-consult)

@@ -21,7 +21,7 @@
 //! | `:case` | `:smart`, `:sensitive` or `:insensitive`: the case rule of the line filters | `:smart` |
 //! | `:file-types` | list of strings: names from `(:types)`, each optionally with `!` in front to exclude it; for each file the last listed type it is of decides; a file of no listed type is searched only when no type is included (`("cpp" "!c")`, `("!json")`); may be combined with `:globs`, a file must pass both (ADR 0024) | nil: all files |
 //! | `:globs` | list of strings: gitignore-style path globs relative to `:dir`, like `rg -g`: `("*.el" "src/**" "!*.min.js")`. A glob without `/` matches a name at any depth, one with a `/` at its start or inside a path below `:dir` (a `/` at the end only says "a directory": `!vendor/` is every directory `vendor`), `**` crosses directories, a leading `!` excludes, the last glob that matches decides; with a glob that has no `!`, a file must match one, so name files, not their directory (`src/**`, not `src/`). An excluding glob that matches a directory keeps the walk out of it (`!gen/`; `!gen/**` drops the files one by one). Case-sensitive. A file must also be of one of the `:file-types` if any are given. Globs only restrict: they never bring back a file that an ignore file names or that is hidden (ADR 0017) | nil: all files |
-//! | `:no-ignore` | non-nil: `.gitignore`, `.ignore` and the git exclude files are not applied | nil |
+//! | `:no-ignore` | non-nil: `.gitignore`, `.ignore` and the git exclude files are not applied; when they would hide all of `:dir`, those above it are neither, nor its own if they hide all of it too | nil |
 //! | `:hidden` | search hidden files; say `:hidden nil` to leave out every file and directory whose name starts with a dot, whatever the file types or globs (a glob cannot bring a hidden file back) | t |
 //! | `:ignores` | list of strings: extra gitignore lines relative to `:dir` | nil |
 //! | `:max-lines` | integer: the search stops when this many kept lines are collected (with `:count-up-to`, see that key) | 50000 |
@@ -79,8 +79,8 @@
 //!   character offsets into `:text` counted from 0, `END` exclusive, ascending and not overlapping; nil when
 //!   empty.
 //! - `:inexact` is t when `:text` is not exactly the file's line: it was cut after `:max-columns` characters, or
-//!   the line held bytes that are not valid UTF-8 (each shown as U+FFFD). The matches are found on the whole
-//!   line and listed as positions in `:text` as sent: a match that crosses the cut ends at the cut, a match
+//!   the line held bytes that are not valid UTF-8 (each shown as U+FFFD), or it is a line of a UTF-16 file with
+//!   U+FFFD in it, which malformed UTF-16 becomes. The matches are found on the whole line and listed as positions in `:text` as sent: a match that crosses the cut ends at the cut, a match
 //!   beyond it is not listed.
 //! - `:replacements` only with `:replace`, and only on a kept line whose `:inexact` is nil: a list of strings,
 //!   one per entry of `:spans` and in the same order, each the template interpolated for that match, on the
@@ -107,7 +107,9 @@
 //! - `:sorted`: every file item came in order of its path (byte order). That is so when the search ended within
 //!   `:sort-budget-ms`. Otherwise the items found until then are sent sorted and the rest as they are found.
 //! - `:millis`: from the arrival of the request to the summary. `:skipped`: files that could not be opened or
-//!   read, walk errors such as unreadable directories, and paths that are not valid UTF-8.
+//!   read, files with a line of more than 64 MiB (none of their lines is sent), walk errors such as unreadable
+//!   directories, and paths that are not valid UTF-8. A file whose lines only exceed that together with the
+//!   context lines before them is no such file; it is sent without context lines.
 //!
 //! A cancelled search (`emrs-cancel`, or the instance stops) sends nothing more, also no summary.
 //!
@@ -115,7 +117,8 @@
 //! is described in `src/grep/search.rs`.
 
 use crate::grep::filter::{Case, FilterSpec, Filters};
-use crate::grep::search::{Config, Item, Output, Search};
+use crate::grep::search::{Config, Item, MAX_BUFFER, Output, Search};
+use crate::walk::{self, IgnoreFiles};
 use emrs::{CancelToken, Context, Error, Reply, Service, StreamSender};
 use ignore::overrides::{Override, OverrideBuilder};
 use ignore::types::{Types, TypesBuilder};
@@ -353,12 +356,14 @@ impl Service for GrepService {
                     Ok(globs) => globs,
                     Err(message) => return reply.err(Error::new(message)),
                 };
+                // Ignore files that would hide all of the directory do not apply, as for the file commands.
+                let ignore_files = if no_ignore { IgnoreFiles::None } else { walk::ignore_files_for(&dir, true) };
                 let config = Config {
                     dir,
                     filters,
                     types,
                     globs,
-                    use_ignore_files: !no_ignore,
+                    ignore_files,
                     include_hidden: hidden,
                     ignores,
                     max_lines,
@@ -369,6 +374,7 @@ impl Service for GrepService {
                     started,
                     replace,
                     count_up_to,
+                    max_buffer: MAX_BUFFER,
                 };
                 let search = match Search::new(config) {
                     Ok(search) => search,
@@ -817,6 +823,43 @@ mod tests {
         assert_eq!(search(false, false, &["*.txt", "ignored.txt", ".hidden.txt", ".hd/**"]), ["seen.txt"]);
         assert_eq!(search(true, false, &["*.txt", "ignored.txt"]), [".hd/x.txt", ".hidden.txt", "seen.txt"]);
         assert_eq!(search(true, true, &["*.txt"]), [".hd/x.txt", ".hidden.txt", "ignored.txt", "seen.txt"]);
+    }
+
+    #[test]
+    fn an_ignored_directory_is_searched_without_ignore_files() {
+        for rules in ["dist/*\n*.zz\n", "dist/\n*.zz\n"] {
+            let t = tree(&[
+                (".gitignore", rules),
+                ("dist/a.txt", "needle\n"),
+                ("dist/b.zz", "needle\n"),
+                ("src/a.txt", "needle\n"),
+                ("src/b.zz", "needle\n"),
+            ]);
+            let search = |dir: &str| {
+                let q = Query::new(&t.path().join(dir), vec![line("needle")]);
+                run(q).paths().into_iter().map(String::from).collect::<Vec<_>>()
+            };
+            assert_eq!(search("dist"), ["a.txt", "b.zz"], "{rules:?}");
+            assert_eq!(search("src"), ["a.txt"], "{rules:?}");
+            assert_eq!(search(""), ["src/a.txt"], "{rules:?}");
+            // Its own ignore files apply, unless they hide everything too.
+            std::fs::write(t.path().join("dist/.gitignore"), "a.*\n").unwrap();
+            assert_eq!(search("dist"), ["b.zz"], "{rules:?}");
+            std::fs::write(t.path().join("dist/.gitignore"), "*\n").unwrap();
+            assert_eq!(search("dist"), ["a.txt", "b.zz"], "{rules:?}");
+            // Those between the ignored directory and the searched one apply too.
+            std::fs::create_dir_all(t.path().join("dist/js/sub")).unwrap();
+            std::fs::write(t.path().join("dist/.gitignore"), "a.*\n").unwrap();
+            std::fs::write(t.path().join("dist/js/.gitignore"), "c.*\n").unwrap();
+            for name in ["a.txt", "b.zz", "c.txt"] {
+                std::fs::write(t.path().join("dist/js/sub").join(name), "needle\n").unwrap();
+            }
+            assert_eq!(search("dist/js/sub"), ["b.zz"], "{rules:?}");
+            // An ignored directory in there has its own.
+            std::fs::write(t.path().join("dist/js/.gitignore"), "c.*\nsub/\n").unwrap();
+            std::fs::write(t.path().join("dist/js/sub/.gitignore"), "b.*\n").unwrap();
+            assert_eq!(search("dist/js/sub"), ["a.txt", "c.txt"], "{rules:?}");
+        }
     }
 
     #[test]

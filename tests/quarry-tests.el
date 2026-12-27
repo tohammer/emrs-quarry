@@ -224,7 +224,7 @@ Without FACE, any face of `quarry-match-faces'."
   (quarry-test--with-index dir
     (let ((table (quarry--table dir)))
       (should (equal (funcall table "" nil 'metadata)
-                     '(metadata (category . project-file)
+                     '(metadata (category . multi-category)
                                 (display-sort-function . identity)
                                 (cycle-sort-function . identity))))
       (should (equal (funcall table "main" nil t) '("src/main.rs")))
@@ -255,7 +255,7 @@ Without FACE, any face of `quarry-match-faces'."
   (quarry-test--with-index dir
     (let* ((completion-styles '(quarry))
            ;; The table's category has its own default styles.
-           (completion-category-overrides '((project-file (styles quarry))))
+           (completion-category-overrides '((multi-category (styles quarry))))
            (table (quarry--table dir))
            (expected (plist-get (quarry-query dir "foobar" 200) :paths))
            (all (completion-all-completions "foobar" table nil 6)))
@@ -390,13 +390,15 @@ Without FACE, any face of `quarry-match-faces'."
               ;; In batch mode the minibuffer would read stdin, but not
               ;; while a keyboard macro runs, so drive the command with one.
               (let ((seen nil))
-                (let ((minibuffer-setup-hook
-                       (cons (lambda ()
-                               (push (list (minibuffer-prompt)
-                                           (cadr (assq 'styles (assq 'project-file
-                                                                     completion-category-overrides))))
-                                     seen))
-                             minibuffer-setup-hook)))
+                (let ((minibuffer-setup-hook minibuffer-setup-hook))
+                  ;; After our own setup.
+                  (add-hook 'minibuffer-setup-hook
+                            (lambda ()
+                              (push (list (minibuffer-prompt)
+                                          (cadr (assq 'styles (assq 'multi-category
+                                                                    completion-category-overrides))))
+                                    seen))
+                            95)
                   (execute-kbd-macro (kbd "M-x quarry-find-file RET src/main.rs RET")))
                 (should (equal (car seen) (list (format "Find file in %s: "
                                                   (project-name (project-current)))
@@ -486,6 +488,53 @@ UIs ask for the empty input once and do not refresh while indexing runs."
       (should (equal (quarry-test--find-file-with-keys dir "rs$ RET RET")
                      (concat dir "rs$")))))))
 
+(ert-deftest quarry-test-ui-existing-file-wins ()
+  "Input that names a file visits it, though it matches another one only.
+In a query `$', `^', `!' and \=' are syntax: `cost$' finds `xcost'."
+  (let ((dir (quarry-test--make-tree '("cost$" "xcost" "^top" "top" "src/main.rs"))))
+    (unwind-protect
+        (progn
+          (emrs-call-sync (quarry--rec-instance (quarry--ensure dir)) '(:rescan) 10)
+          (should (equal (plist-get (quarry-query dir "cost$" 10) :paths) '("xcost")))
+          (should (equal (quarry-test--find-file-with-keys dir "cost$ RET RET")
+                         (concat dir "cost$")))
+          (should (equal (plist-get (quarry-query dir "^top" 10) :paths) '("top")))
+          (should (equal (quarry-test--find-file-with-keys dir "^top RET RET")
+                         (concat dir "^top")))
+          ;; A directory is no answer: `src' still visits the only match.
+          (should (equal (quarry-test--find-file-with-keys dir "src RET RET")
+                         (concat dir "src/main.rs"))))
+      (quarry-stop-all)
+      (quarry-test--wait (lambda () (zerop (hash-table-count quarry--instances))) 3)
+      (delete-directory dir t))))
+
+(ert-deftest quarry-test-ui-space-inserts-itself ()
+  "SPC separates terms in the default UI, also when one file matches."
+  (quarry-test--with-index dir
+    (let* ((contents nil)
+           (orig (symbol-function 'completing-read)))
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (&rest args)
+                   (setq contents (apply orig args)))))
+        (should (equal (quarry-test--find-file-with-keys dir "main SPC src RET RET")
+                       (concat dir "src/main.rs")))
+        (should (equal contents "main src"))))))
+
+(ert-deftest quarry-test-ui-space-keeps-own-binding ()
+  "A binding of SPC other than Emacs's word completion is kept."
+  (quarry-test--with-index dir
+    (let* ((minibuffer-local-must-match-map
+            (make-composed-keymap
+             (define-keymap "SPC" (lambda () (interactive) (insert "main")))
+             minibuffer-local-must-match-map))
+           (contents nil)
+           (orig (symbol-function 'completing-read)))
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (&rest args)
+                   (setq contents (apply orig args)))))
+        (quarry-test--find-file-with-keys dir "src/ SPC .rs RET")
+        (should (equal contents "src/main.rs"))))))
+
 ;; A style like orderless: asks the table for all candidates of the
 ;; empty prefix and relies on `completion-regexp-list' to filter them.
 (defun quarry-test--greedy-all (_string table pred _point)
@@ -524,23 +573,160 @@ UIs ask for the empty input once and do not refresh while indexing runs."
       ;; Other prompts keep the user's styles.
       (should (equal completion-styles '(quarry-test-greedy))))))
 
+(defvar icomplete-overlay)
+
+(defun quarry-test--fido-shows (dir keys)
+  "Run `quarry-find-file' in DIR typing KEYS with fido-mode.
+Return (FILE STYLES SHOWN ERRORS): the visited file, the styles of the
+prompt, an alist from each input to the text icomplete showed for it, a
+later one for the same input first, and the errors logged for hooks."
+  (let ((styles nil) (shown nil) (file nil)
+        (fido fido-mode)
+        (minibuffer-setup-hook minibuffer-setup-hook)
+        (start (with-current-buffer (messages-buffer) (point-max-marker))))
+    (unwind-protect
+        (progn
+          (fido-mode 1)
+          ;; fido skips its setup while a keyboard macro runs.
+          (cl-letf (((symbol-function 'icomplete-simple-completing-p) (lambda () t)))
+            (add-hook 'minibuffer-setup-hook
+                      (lambda ()
+                        (setq styles completion-styles)
+                        (add-hook 'post-command-hook
+                                  (lambda ()
+                                    (push (cons (minibuffer-contents-no-properties)
+                                                (substring-no-properties
+                                                 (or (overlay-get icomplete-overlay
+                                                                  'after-string)
+                                                     "")))
+                                          shown))
+                                  95 t))
+                      95)
+            (setq file (quarry-test--find-file-with-keys dir keys))))
+      (fido-mode (if fido 1 -1)))
+    (list file styles shown
+          (with-current-buffer (messages-buffer)
+            (save-excursion
+              (goto-char start)
+              (let ((errors nil))
+                (while (re-search-forward "^Error in .*-hook.*" nil t)
+                  (push (match-string 0) errors))
+                errors))))))
+
 (ert-deftest quarry-test-ui-fido-keeps-quarry-style ()
   "fido-mode's setup does not replace the quarry style."
   (quarry-test--with-index dir
-    (let ((seen nil)
-          (fido fido-mode)
-          (minibuffer-setup-hook minibuffer-setup-hook))
+    (pcase-let ((`(,_ ,styles ,_ ,errors)
+                 (quarry-test--fido-shows dir "src/main.rs RET")))
+      (should (equal styles '(quarry)))
+      (should-not errors))))
+
+(ert-deftest quarry-test-ui-fido-single-match ()
+  "fido shows the only match, and goes on showing matches after it.
+For it, icomplete completes the input against the list of matches."
+  (quarry-test--with-index dir
+    (pcase-let ((`(,file ,_ ,shown ,errors)
+                 (quarry-test--fido-shows dir "main DEL DEL DEL DEL rs$ DEL DEL DEL main RET")))
+      (should-not errors)
+      (should (equal (cdr (assoc "main" shown)) "[src/main.rs] [Matched]"))
+      (should (string-match-p "src/lib\\.rs.*src/main\\.rs" (cdr (assoc "rs$" shown))))
+      (should (equal file (concat dir "src/main.rs"))))))
+
+(ert-deftest quarry-test-style-other-tables ()
+  "The style completes with tables that are no functions, or not quarry's."
+  (let* ((completion-styles '(quarry))
+         (words '("bar" "foobar" "foobaz"))
+         (symbols (obarray-make))
+         (hash (make-hash-table :test #'equal)))
+    (dolist (word words)
+      (intern word symbols)
+      (puthash word t hash))
+    (dolist (table (list words (mapcar #'list words) symbols hash
+                         (completion-table-dynamic (lambda (_) words))))
+      (should (equal (completion-try-completion "f" table nil 1) '("fooba" . 5)))
+      (should (equal (completion-try-completion "b" table nil 1) '("bar" . 3)))
+      (should (eq (completion-try-completion "bar" table nil 3) t))
+      (should-not (completion-try-completion "x" table nil 1))
+      (let ((all (completion-all-completions "f" table nil 1)))
+        (should (= (cdr (last all)) 0))
+        (setcdr (last all) nil)
+        (should (equal (sort all #'string<) '("foobar" "foobaz"))))
+      (should-not (completion-all-completions "x" table nil 1)))
+    ;; The table itself is left alone.
+    (should (equal words '("bar" "foobar" "foobaz")))
+    ;; A table with boundaries returns the last part only.
+    (let* ((dir (quarry-test--make-tree '("sub/one.txt" "sub/other.txt")))
+           (input (concat dir "sub/o")))
       (unwind-protect
-          (progn
-            (fido-mode 1)
-            ;; fido skips its setup while a keyboard macro runs.
-            (cl-letf (((symbol-function 'icomplete-simple-completing-p) (lambda () t)))
-              (add-hook 'minibuffer-setup-hook
-                        (lambda () (push completion-styles seen))
-                        95)
-              (quarry-test--find-file-with-keys dir "src/main.rs RET")))
-        (fido-mode (if fido 1 -1)))
-      (should (equal (car seen) '(quarry))))))
+          (let ((all (completion-all-completions
+                      input #'completion-file-name-table nil (length input))))
+            (should (= (cdr (last all)) (length (concat dir "sub/"))))
+            (setcdr (last all) nil)
+            (should (equal (sort all #'string<) '("one.txt" "other.txt"))))
+        (delete-directory dir t)))))
+
+(ert-deftest quarry-test-style-completes-its-own-matches ()
+  "A list of matches for the input gives what the table gives."
+  (quarry-test--with-index dir
+    (let ((completion-styles '(quarry))
+          (completion-category-overrides '((multi-category (styles quarry))))
+          (table (quarry--table dir)))
+      (dolist (input '("main" "rs$" "src/main.rs"))
+        (let ((matches (completion-all-completions input table nil (length input))))
+          (setcdr (last matches) nil)
+          (should (equal (completion-try-completion input matches nil (length input))
+                         (completion-try-completion input table nil (length input))))
+          (should (equal (completion-all-completions input matches nil (length input))
+                         (append matches 0)))
+          ;; They are matches for that input only.
+          (should-not (completion-try-completion "zzz" matches nil 3)))))))
+
+(defun quarry-test--nested-prompt-overrides (dir)
+  "Return the category overrides in our prompt and in one opened from it.
+The prompt is that of `quarry-find-file' in DIR."
+  (let* ((minibuffer-setup-hook minibuffer-setup-hook)
+         (enable-recursive-minibuffers t)
+         (seen nil)
+         (map (define-keymap
+                "C-c n" (lambda ()
+                          (interactive)
+                          (push completion-category-overrides seen)
+                          (completing-read
+                           "Nested: "
+                           (lambda (string pred action)
+                             (if (eq action 'metadata)
+                                 '(metadata (category . multi-category))
+                               (complete-with-action action '("one" "two") string pred))))))))
+    (add-hook 'minibuffer-setup-hook
+              (lambda ()
+                (use-local-map (make-composed-keymap map (current-local-map)))
+                (when (equal (minibuffer-prompt) "Nested: ")
+                  (push completion-category-overrides seen)))
+              95)
+    (should (equal (quarry-test--find-file-with-keys
+                    dir "C-c n one RET src/main.rs RET")
+                   (concat dir "src/main.rs")))
+    (nreverse seen)))
+
+(ert-deftest quarry-test-ui-nested-prompt-keeps-styles ()
+  "A prompt opened from ours has the user's completion styles."
+  (quarry-test--with-index dir
+    (let* ((completion-category-overrides '((multi-category (styles basic)) (file (styles flex))))
+           (user completion-category-overrides)
+           (ours (cons '(multi-category (styles quarry)) user)))
+      (should (equal (quarry-test--nested-prompt-overrides dir) (list ours user)))
+      (should (equal completion-category-overrides user))
+      ;; With fido, whose setup sets styles too.
+      (let ((fido fido-mode))
+        (unwind-protect
+            (progn
+              (fido-mode 1)
+              (cl-letf (((symbol-function 'icomplete-simple-completing-p) (lambda () t)))
+                (pcase-let ((`(,in-ours ,in-nested) (quarry-test--nested-prompt-overrides dir)))
+                  (should (equal (assq 'multi-category in-ours)
+                                 '(multi-category (styles quarry))))
+                  (should-not (rassoc '((styles quarry)) in-nested)))))
+          (fido-mode (if fido 1 -1)))))))
 
 (ert-deftest quarry-test-ui-multiple-matches-keep-input ()
   (quarry-test--with-index dir
@@ -862,6 +1048,26 @@ UIs ask for the empty input once and do not refresh while indexing runs."
             (quarry-mode -1)))
       (delete-directory dir t))))
 
+(ert-deftest quarry-test-project-files-not-watching ()
+  "An index that is not watching can be stale: use the next method."
+  (let ((dir (quarry-test--files-tree)))
+    (unwind-protect
+        (let ((quarry-provide-project-files t)
+              (project (cons 'quarry-test dir))
+              (rec (quarry--ensure dir)))
+          (emrs-call-sync (quarry--rec-instance rec) '(:rescan) 10)
+          (unwind-protect
+              (progn
+                (quarry-mode 1)
+                (should-not (equal (project-files project) '("NEXT-METHOD")))
+                (cl-letf (((symbol-function 'display-warning) #'ignore))
+                  (quarry--on-event rec '(:watch-failed :message "limit")))
+                (should (equal (project-files project) '("NEXT-METHOD"))))
+            (quarry-mode -1)))
+      (quarry-stop-all)
+      (quarry-test--wait (lambda () (zerop (hash-table-count quarry--instances))) 3)
+      (delete-directory dir t))))
+
 (ert-deftest quarry-test-project-files-timeout ()
   "A timeout cancels the call and falls back to the next method.
 The wait reads only the module, so another process's filter does not
@@ -986,6 +1192,25 @@ It is the current project of the directories below it, and of no others."
               (let ((err (should-error (quarry--target-rec rec) :type 'user-error)))
                 (should (string-match-p "the walk of .* has ended" (cadr err))))))
         (delete-directory outside t)))))
+
+(ert-deftest quarry-test-dir-target-ignored-directory ()
+  "All files of a directory the project's ignore files hide are offered."
+  (quarry-test--with-dir-project dir
+    (dolist (rule '("dist/*" "dist/"))
+      (make-directory (concat dir "dist/js") t)
+      (write-region (concat rule "\n*.zz\n") nil (concat dir ".gitignore") nil 'silent)
+      (write-region "" nil (concat dir "dist/a.txt") nil 'silent)
+      (write-region "" nil (concat dir "dist/js/b.zz") nil 'silent)
+      (emrs-call-sync (quarry--rec-instance (quarry--ensure dir)) '(:rescan) 10)
+      (let ((rec (car (quarry--dir-target (concat dir "dist/")))))
+        (unwind-protect
+            (progn
+              (should (quarry--rec-one-shot rec))
+              (emrs-call-sync (quarry--rec-instance rec) '(:rescan) 10)
+              (should (equal (sort (all-completions "" (quarry--table rec)) #'string<)
+                             '("a.txt" "js/b.zz"))))
+          (when (quarry--rec-p rec)
+            (emrs-stop (quarry--rec-instance rec))))))))
 
 (ert-deftest quarry-test-dir-target-indexing-without-files ()
   "A probe with :indexing t but no files below the directory gets a one-shot record."
@@ -1158,6 +1383,111 @@ visited file name, or the error the command signalled."
           (should (equal visited (concat dir "o1.txt"))))
       (quarry-stop-all)
       (delete-directory dir t))))
+
+;;;; What embark and marginalia take a candidate for
+
+(defun quarry-test--acted-file (category candidate)
+  "Return the file embark acts on for CANDIDATE of CATEGORY.
+This does what the transformers of embark do in the minibuffer, for the
+categories a file prompt can have: a `multi-category' candidate names
+its file in a text property, a `project-file' is expanded against the
+root of the current project, any other one against `default-directory'."
+  (file-name-unquote
+   (pcase category
+     ('multi-category
+      (pcase (get-text-property 0 'multi-category candidate)
+        (`(file . ,file) (substitute-in-file-name file))
+        (_ (ert-fail (list "No file on the candidate" candidate)))))
+     ('project-file
+      (expand-file-name candidate (if-let* ((project (project-current)))
+                                      (project-root project)
+                                    default-directory)))
+     (_ (expand-file-name (substitute-in-file-name candidate))))))
+
+(defun quarry-test--acted-files (command dir)
+  "Run the plain file COMMAND in DIR and return what embark acts on.
+That is an alist from each candidate of the empty input to the pair of
+the file embark acts on and the file the command visits for it."
+  (let ((acted nil) (visited nil) (names nil))
+    (cl-letf (((symbol-function 'completing-read)
+               (lambda (_prompt table &rest _)
+                 (let ((category (completion-metadata-get
+                                  (completion-metadata "" table nil) 'category)))
+                   (unless names
+                     (setq names (all-completions "" table)
+                           acted (mapcar (lambda (c)
+                                           (quarry-test--acted-file category c))
+                                         names))))
+                 (substring-no-properties (nth (length visited) names))))
+              ((symbol-function 'find-file)
+               (lambda (file &rest _) (push file visited))))
+      (let ((default-directory dir))
+        (funcall command)
+        (while (< (length visited) (length names))
+          (funcall command))))
+    (cl-mapcar #'list (mapcar #'substring-no-properties names)
+               acted (reverse visited))))
+
+(defun quarry-test--check-acted-files (command dir expected)
+  "Check that embark acts on the file COMMAND visits, for each file of DIR.
+EXPECTED lists the candidates, sorted."
+  (let ((result (quarry-test--acted-files command dir)))
+    (should (equal (sort (mapcar #'car result) #'string<) expected))
+    (pcase-dolist (`(,name ,acted ,visited) result)
+      (should (equal (list name visited) (list name (concat dir name))))
+      (should (equal (list name acted) (list name visited))))))
+
+(defun quarry-test--same-names-tree ()
+  "Create a tree whose `sub/' repeats names of the root; return the root.
+Some names are special in a file name prompt: `~' starts over at the
+home directory, `$HOME' is a variable."
+  (let ((dir (quarry-test--make-tree '("README.md" "sub/README.md" "sub/b.txt"))))
+    (dolist (sub '("" "sub/"))
+      (make-directory (concat dir sub "~") t)
+      (write-region "" nil (concat dir sub "~/x") nil 'silent)
+      (write-region "" nil (concat dir sub "cost$HOME") nil 'silent))
+    dir))
+
+(ert-deftest quarry-test-embark-target-is-visited-file ()
+  "embark acts on the file RET visits, in both commands and any directory."
+  (let* ((dir (quarry-test--same-names-tree))
+         (in-sub '("README.md" "b.txt" "cost$HOME" "~/x"))
+         (project-find-functions (list (quarry-test--project-finder dir))))
+    (unwind-protect
+        (progn
+          (emrs-call-sync (quarry--rec-instance (quarry--ensure dir)) '(:rescan) 10)
+          ;; From the project's index.
+          (quarry-test--check-acted-files
+           #'quarry-find-file-in-directory (concat dir "sub/") in-sub)
+          ;; The whole project.
+          (quarry-test--check-acted-files
+           #'quarry-find-file dir
+           '("README.md" "cost$HOME" "sub/README.md" "sub/b.txt"
+             "sub/cost$HOME" "sub/~/x" "~/x"))
+          ;; From a one-shot walk, outside any project.
+          (let ((project-find-functions nil))
+            (quarry-test--check-acted-files
+             #'quarry-find-file-in-directory (concat dir "sub/") in-sub)))
+      (quarry-stop-all)
+      (quarry-test--wait (lambda () (zerop (hash-table-count quarry--instances))) 3)
+      (delete-directory dir t))))
+
+(ert-deftest quarry-test-prompt-directory ()
+  "The prompt's `default-directory' is the one the candidates are relative to.
+embark runs its default action, the command itself, from there."
+  (quarry-test--with-dir-project dir
+    (let ((seen nil))
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (&rest _) (push default-directory seen) "a.txt"))
+                ((symbol-function 'read-directory-name)
+                 (lambda (&rest _) (concat dir "sub/")))
+                ((symbol-function 'find-file) #'ignore))
+        (let ((default-directory temporary-file-directory)
+              (current-prefix-arg '(4)))
+          (call-interactively #'quarry-find-file-in-directory))
+        (let ((default-directory (concat dir "sub/deep/")))
+          (quarry-find-file)))
+      (should (equal seen (list dir (concat dir "sub/")))))))
 
 (ert-deftest quarry-test-core-loads-alone ()
   "quarry-core.el loads without quarry.el and defines `quarry--load-module'."

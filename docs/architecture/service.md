@@ -11,14 +11,16 @@ The Rust side: threads, messages, rescans, queries and watching. Part of
 | walk task (`ctx.spawn`) | `walk::walk_dirs`, which uses the `ignore` crate's parallel walker with one thread per core | `WalkBatch`, `WalkDone` self-messages |
 | `:files` stream task (`ctx.spawn`) | Sends a snapshot of the index to the stream (capacity 4096), stops when the stream's token is cancelled | stream |
 | `notify` backend thread, debouncer thread (100 ms window) | Collect and debounce file-system events | channel to `quarry-watch` |
-| `quarry-watch` | Translates debounced events into changes, walking new directories itself | `FsChanges`, `FsRescan`, `WatchFailed` self-messages |
+| `quarry-root` | Looks at the root's path (one `stat`) when a request asks for it | channels |
+| `quarry-watch` | Translates debounced events into changes, walking new directories itself | `FsChanges`, `FsRescan`, `RootLost`, `WatchFailed` self-messages |
 | scoring threads (`std::thread::scope`) | Score chunks of the index when more than 10,000 paths are to be scored | joined before the query returns |
 
 ## Message flow
 
 Requests from Emacs: `:query`, `:files` (stream), `:rescan`, `:status`.
 Internal requests, `#[serde(skip_deserializing)]` so Emacs cannot send
-them: `WalkBatch`, `WalkDone`, `FsChanges`, `FsRescan`, `WatchFailed`.
+them: `WalkBatch`, `WalkDone`, `FsChanges`, `FsRescan`, `RootLost`,
+`WatchFailed`.
 Events to Emacs: `:indexed`, `:changed`, `:watch-failed`. The exact shapes
 are in the module docs of `src/service.rs`.
 
@@ -38,7 +40,7 @@ lost.
 
 Rescans coalesce: a `:rescan` or watcher `FsRescan` while a walk runs only
 sets "walk again", and one follow-up walk starts when the running walk
-ends. Only `stop()` cancels a walk. `:rescan` replies are answered by the
+ends. Only `stop()` and a replaced root (see "Watching") cancel a walk. `:rescan` replies are answered by the
 first walk that started after the request; `:files` streams wait only for
 the running walk. A walk that fails keeps the old index (or makes the
 partial one current when there was none); the `:rescan` calls waiting for
@@ -46,6 +48,9 @@ it fail with the message. The exact rules are in the spec, section
 "Rescans".
 
 ## Queries, narrowing and scoring
+
+Emacs cancels the query of an earlier input; one that is cancelled while
+it waits for its turn is not scored.
 
 A query parses the text with nucleo's `Pattern` (smart case, smart
 normalization) and ranks by score descending, then path length, then path.
@@ -87,7 +92,13 @@ Rust test checks it.
 
 With the start argument `:watch nil` no `Watcher` is created: `(:status)`
 reports `:watching nil`, no `(:watch-failed)` event is emitted, and the
-walks report their directories to nobody. Everything else is as with a
+walks report their directories to nobody. Such a root is a directory that
+somebody named, so its own ignore files do not apply when they hide all of
+it. When files above the root hide it, only those from the topmost ignored
+directory downwards apply, and so on while these hide it too, at last only
+its own, then none, with and without a watcher
+(`walk::ignore_files_for`, asked when a full walk starts; the
+watcher keeps the answer until the next one). Everything else is as with a
 watcher: walks, generations, `(:rescan)`, queries. The index then changes
 only by walks. The Elisp side starts a one-shot instance this way
 ([elisp.md](elisp.md), "Targets and one-shot records").
@@ -108,13 +119,64 @@ Events are translated by comparing each affected path with the disk, which
 makes paired and unpaired rename halves behave the same: a file that exists
 and is not ignored is added, a missing path is removed (a missing known
 directory removes everything below it), a new directory is walked and its
-directories watched. `notify-debouncer-full` drops a create and remove
+directories watched, and the entry of a file it replaced is removed. `notify-debouncer-full` drops a create and remove
 within its window, so raw remove and rename-away events also go straight
 to the translating thread. A changed ignore file in a non-ignored
-directory, a new `.git` that already has `info/exclude`, or lost events
-produce a full rescan instead; after lost events, full walks re-add every
-directory watch until a walk that began after the loss has become
-current. When the inotify limit is reached or the backend fails,
+directory, a `.git` that appears or goes (ignore files apply from the top
+level of a repository downwards, ADR 0029), or lost events produce a full
+rescan instead.
+
+What makes a `.git` a repository can come after the rescan: `git init` on
+a busy disk, a copy, an archive being unpacked, or the git directory that
+the `.git` file of a worktree or submodule names. A directory whose
+`.git` has no `HEAD` or no `info` directory is therefore looked at again,
+at first every 100 ms, then after a quarter of the time that has passed,
+at least every 30 seconds, and a change starts a rescan. This is a timer
+and not a watch, because the git directory can be anywhere and need not
+exist yet. A repository that never gets an `info` directory costs a few
+`stat` calls every 30 seconds.
+
+A symbolic link to a file is an entry, but a change of its target makes no
+event at the link. The watcher keeps the set of links and looks at all of
+them 100 ms after any change. After a look it rests 20 times as long as
+the look took, so that a tree with many links costs at most a twentieth
+of a core while files keep changing. A target that is not
+watched is therefore noticed only with the next change below the root, or
+the next walk.
+
+A known directory can have lost its watch without the watcher knowing:
+the directory was replaced, and the events were lost, or dropped with
+the batch of an ignore-file change (a `git checkout` does both at once).
+After lost events, after a batch that reported a directory and was
+dropped, and for `(:rescan)`, full walks therefore re-add every directory
+watch, until a walk that began after that has become current. Other
+rescans do not, because it makes them two to three times slower (20,000
+directories: 3.1 s instead of 1.1 s on a busy laptop, 2026-12-26).
+inotify has one watch per directory, not per path, so the watcher also
+remembers each directory's device and inode number: when it drops the old
+path of a renamed directory that a walk has already watched under the new
+path, it watches the new one again.
+
+The root's path can lead to another directory than before: the project
+was deleted and cloned again, or renamed and created anew. The watcher
+reports the removal or renaming of the root itself (`RootLost`); of a
+directory renamed above it there is no event, so every request from Emacs
+also compares the directory at the path with the watched one, at the cost
+of one `stat`. When they differ the service starts over: a new `notify`
+backend watches the new root, the index is emptied, a running walk is
+abandoned, and a new walk answers the waiting replies. While there is no
+directory at the path, nothing is watched and `:watching` is nil. The `stat` is
+made by a thread of its own, one at a time, because it hangs when the
+file system does not answer (a network one whose server is gone). A
+request waits for it for 200 ms at most, and not at all after one was
+slower than that, until one was fast again; a late answer is used by the
+next request. Only "no such directory" or another identity counts: other
+errors, such as those of a lost server or of a directory above that
+cannot be searched, leave the index as it is. The
+backends are numbered, and events and changes that come from an earlier
+one are dropped (ADR 0028).
+
+When the inotify limit is reached or the backend fails,
 the watcher is dropped and `WatchFailed` is sent once; the instance keeps
 answering from the index it has, and `quarry-find-file` sends `:rescan`
 before each prompt.

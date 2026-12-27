@@ -55,8 +55,16 @@ LOG is a symbol; its value lists the actions, newest first."
         ;; The same strings as `quarry--table' returns, faces included.
         (should (equal-including-properties
                  (nth 2 log)
-                 (cl-mapcar #'quarry--highlight (plist-get reply :paths)
+                 (cl-mapcar (lambda (path positions groups)
+                              (let ((s (quarry--highlight path positions groups)))
+                                (put-text-property
+                                 0 1 'multi-category
+                                 (cons 'file (concat dir path)) s)
+                                s))
+                            (plist-get reply :paths)
                             (plist-get reply :positions) (plist-get reply :groups))))
+        (should (equal-including-properties
+                 (nth 2 log) (funcall (quarry--table dir) "rs" nil t)))
         (should (member "src/main.rs" (nth 2 log)))
         (should (quarry-test--faces-at (car (nth 2 log)))))
       ;; The same input again sends nothing; other actions pass on.
@@ -67,14 +75,17 @@ LOG is a symbol; its value lists the actions, newest first."
       (should (equal quarry-test-consult--log '(nil refresh))))))
 
 (ert-deftest quarry-test-consult-step-plain-candidates ()
-  "Without highlighting the candidates are plain copies of the paths."
+  "Without highlighting the candidates have no face, only their file."
   (quarry-test--with-index dir
     (let ((quarry-highlight nil)
           (step (quarry-test-consult--step dir 'quarry-test-consult--log)))
       (funcall step "main")
       (should (quarry-test--wait #'quarry-test-consult--finished-p))
       (let ((cands (nth 1 quarry-test-consult--log)))
-        (should (equal-including-properties cands '("src/main.rs")))))))
+        (should (equal cands '("src/main.rs")))
+        (should-not (quarry-test--faces-at (car cands)))
+        (should (equal (get-text-property 0 'multi-category (car cands))
+                       (cons 'file (concat dir "src/main.rs"))))))))
 
 (ert-deftest quarry-test-consult-step-supersede ()
   "A superseded input is cancelled and shows nothing; destroy cancels."
@@ -550,6 +561,67 @@ Return the visited file."
       (advice-remove 'quarry-query-async #'quarry-test-consult--collect)
       (when (and buf (buffer-file-name buf))
         (kill-buffer buf)))))
+
+(ert-deftest quarry-test-consult-embark-target-is-visited-file ()
+  "embark acts on the file RET visits, in both consult commands."
+  (skip-unless (quarry-test-consult--consult-p))
+  (let* ((dir (quarry-test--same-names-tree))
+         (sub (concat dir "sub/"))
+         (project-find-functions (list (quarry-test--project-finder dir)))
+         (in-sub '("README.md" "b.txt" "cost$HOME" "~/x"))
+         (log nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'consult--async-pipeline)
+                   ;; The quarry step alone; the others are nil here.
+                   (lambda (&rest steps) (seq-find #'functionp steps)))
+                  ((symbol-function 'consult--async-split) #'ignore)
+                  ((symbol-function 'consult--async-throttle) #'ignore)
+                  ((symbol-function 'consult--async-indicator) #'ignore)
+                  ((symbol-function 'consult--async-refresh) #'ignore)
+                  ((symbol-function 'find-file)
+                   (lambda (file &rest _) (push file log)))
+                  ((symbol-function 'consult--read)
+                   (lambda (step &rest options)
+                     (let* ((cands nil)
+                            (fun (funcall step (lambda (action)
+                                                 (when (consp action)
+                                                   (setq cands action))
+                                                 nil))))
+                       ;; Until the walk is through.
+                       (should (quarry-test--wait
+                                (lambda ()
+                                  (setq cands nil)
+                                  (funcall fun 'cancel)
+                                  (funcall fun "")
+                                  (quarry-test--wait (lambda () cands) 2)
+                                  (>= (length cands) 4))))
+                       (funcall fun 'destroy)
+                       (setq log nil)
+                       (dolist (cand cands)
+                         (push (cons (substring-no-properties cand)
+                                     (quarry-test--acted-file
+                                      (plist-get options :category) cand))
+                               log))
+                       "b.txt"))))
+          (cl-flet ((check (command directory base expected)
+                      (let ((default-directory directory))
+                        (funcall command))
+                      ;; The file visited, then the candidates.
+                      (should (equal (pop log) (concat base "b.txt")))
+                      (should (equal (sort (mapcar #'car log) #'string<) expected))
+                      (pcase-dolist (`(,name . ,acted) log)
+                        (should (equal (cons name acted)
+                                       (cons name (concat base name)))))))
+            (emrs-call-sync (quarry--rec-instance (quarry--ensure dir)) '(:rescan) 10)
+            (check #'quarry-consult-find-file-in-directory sub sub in-sub)
+            (check #'quarry-consult-find-file sub dir
+                   '("README.md" "cost$HOME" "sub/README.md" "sub/b.txt"
+                     "sub/cost$HOME" "sub/~/x" "~/x"))
+            (let ((project-find-functions nil))
+              (check #'quarry-consult-find-file-in-directory sub sub in-sub))))
+      (quarry-stop-all)
+      (quarry-test--wait (lambda () (zerop (hash-table-count quarry--instances))) 3)
+      (delete-directory dir t))))
 
 (ert-deftest quarry-test-consult-find-file-in-directory-index ()
   "A project subdirectory: relative candidates, visited below it."

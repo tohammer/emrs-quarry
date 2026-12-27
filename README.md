@@ -20,7 +20,8 @@ outside the Emacs thread.
 
 ## Status
 
-Version 0.1.0, built and used on Linux with Emacs 31.1 in Doom Emacs.
+The latest release is 0.2.0; `master` is on the way to 0.3.0. Built and
+used on Linux with Emacs 31.1 in Doom Emacs.
 Each release has a prebuilt module for Linux and Apple-silicon Macs,
 which emrs's installer downloads; elsewhere, and for `master`, it builds
 the module with cargo.
@@ -38,7 +39,7 @@ the module with cargo.
 | Grep in a terminal frame | tested |
 | Grep in a GUI frame, its faces in any theme | untested |
 | Replace (`R`) | ERT suite and benchmark only |
-| Live grep | consult 3.7 only |
+| Live grep | ERT suite with consult 2.0 to 3.10; used by hand with 3.7 only |
 
 ## Quick start
 
@@ -297,7 +298,8 @@ characters get a face of their own (`quarry-match-0` to
 Your `completion-styles` (orderless, flex, ...) do not apply inside
 quarry's prompts; other prompts are unaffected. In the default
 completion UI, `TAB` completes the input when exactly one file matches,
-and `RET` on input that matches exactly one file visits it.
+and `RET` on input that matches exactly one file visits it, unless the
+input itself names a file.
 
 ### consult prompt
 
@@ -331,6 +333,14 @@ Candidates are relative to the directory; the query syntax is the same.
   project, is walked once for the prompt, following the rules of
   [What is indexed](#what-is-indexed). Large directories such as `~` take
   seconds. `C-g` ends the walk.
+- In a directory whose files are all ignored, such as `dist/` with `dist/`
+  or `dist/*` in `.gitignore`, the ignore files above it do not apply; its
+  own do, unless they ignore everything too (`*`). Further down, those
+  from the ignored directory on apply: in `build/proj/src` that of
+  `build/proj`, and in `build/proj/target`, if that is ignored in turn,
+  only its own. Your global excludes and `quarry-ignores` still apply. The
+  rules stay when something in the directory is not ignored
+  (`!dist/.gitkeep`).
 
 The plain prompt waits up to a second for the first files and then shows
 what was found by then. The consult prompt fills as the walk goes on.
@@ -360,7 +370,7 @@ With `(setq quarry-provide-project-files t)` and `quarry-mode` on,
 `project-files` is answered from the index instead of `git ls-files` or
 `find`. This speeds up commands built on it, such as
 `project-find-regexp`. It applies to local projects whose index is
-running, for the whole project root; otherwise, and after
+running and watched, for the whole project root; otherwise, and after
 `quarry-files-timeout` seconds, the normal method runs.
 
 For your own front end, `quarry-query` and `quarry-query-async` return a
@@ -375,17 +385,29 @@ Compared with `project-files`:
   `project-vc-include-untracked`.
 - `project-vc-ignores` does not apply; use `quarry-ignores`.
 - `.gitignore`, `.ignore`, `.git/info/exclude` and your global git
-  excludes apply, also outside git repositories and from directories
-  above the root.
+  excludes apply. In a git repository they are read from its top level
+  downwards, as git does: a `~/.gitignore` does not affect the projects
+  below your home directory, and a repository inside the project has
+  rules of its own. Without a repository those of all directories above
+  the root apply (above its target, if the root is a symbolic link).
+  For a project that they ignore completely, such as one in `build/`,
+  those above the (innermost) ignored directory do not apply.
+- In a linked worktree or a submodule the `info/exclude` of its git
+  directory applies. That file is not watched: after changing it, or an
+  ignore file above the root, run `quarry-rescan`.
 - `.git`, `.hg`, `.svn` and `.jj` are never walked.
-- Symbolic links to directories are not followed.
-- Hidden files are included unless `quarry-include-hidden` is nil.
+- Symbolic links to directories are not followed. A link to a file
+  outside the project or in an ignored directory notices that the file
+  appeared or went at the next change inside the project.
+- Hidden files are included unless `quarry-include-hidden` is nil; then a
+  line such as `!.github` in an ignore file does not bring one back.
 - File names that are not valid UTF-8 and unreadable directories are
   skipped; `quarry-status` counts them.
 
 Created, deleted and renamed files show up in the next query, about
 100 ms after the change. A changed ignore file makes quarry walk the
-project again in the background.
+project again in the background, and so do `git init` and a project
+directory that was deleted or renamed and then created anew.
 
 ### Speed
 
