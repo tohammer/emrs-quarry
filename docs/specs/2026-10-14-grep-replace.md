@@ -344,6 +344,7 @@ about 13 s without; the backlog records it.)
 | A save hook adds a character that the encoding of the visiting buffer cannot hold (added on 2026-12-27) | nothing is written, the buffer is as before; its lines are rejected: "a save hook added a character that CODING cannot encode: C" |
 | After saving, a visiting buffer's file holds other text than the buffer (added on 2026-12-27) | its lines are rejected with that reason; the file is left, and the buffer keeps the changes, modified, with a warning |
 | A save hook kills the visiting buffer or leaves another buffer current (added on 2026-12-27) | no other buffer changes; the saving goes on in the visiting buffer, or ends when that was killed: the lines then count as applied when the file has the new text, else they are rejected with "a hook killed the buffer" or the hook's error, with a warning when the file has neither the old nor the new text |
+| A save hook puts the old text of a line back (added on 2026-12-27) | that line is rejected: "a save hook put the old text back"; not told when the hooks changed the number of lines |
 | Another Emacs holds the file's lock (added after the second review) | `ask-user-about-lock` asks once; an answer that refuses rejects the file's lines, `C-g` stops; nothing is written either way |
 | A module older than this feature | it ignores `:replace`; the rebuild message below |
 

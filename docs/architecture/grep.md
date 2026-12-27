@@ -796,7 +796,10 @@ the same helper.
   group is accepted and the lines count as applied, whatever a hook did
   to the buffer after that; an error is only shown as a message, a
   `quit` is put back into `quit-flag` so the loop stops after this
-  file.
+  file. Last, `quarry-grep--without-put-back` looks at the lines in the
+  written file: one that has its old text, since a hook such as a
+  formatter put it back, is rejected. When the hooks changed the number
+  of lines, the line numbers do not tell, and all count as applied.
 - A temporary buffer gets the coding system it was read with.
   `undecided` (a file with ASCII only) is changed to UTF-8 with the same
   line ends (`quarry-grep--write-coding`), since the new text can hold
