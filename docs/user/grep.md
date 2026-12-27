@@ -422,9 +422,11 @@ How a file is written:
   undo step. If saving fails before the file is written, the buffer gets
   its old text back and the lines are rejected; so it is when a save hook
   adds text that the file's encoding cannot hold. If the file was written
-  in part, or a hook made it other text than the buffer holds, the lines are rejected, the buffer keeps its text as
-  unsaved, and a warning names both. If a hook fails after
-  the file was written, the lines count as replaced.
+  in part, or a hook made it other text than the buffer holds, the lines
+  are rejected, the buffer keeps its text as unsaved, and a warning names
+  both. If a hook fails after the file was written, the lines count as
+  replaced. A line that a hook, such as a formatter, puts back is
+  rejected.
 - **Other files** are changed as bytes, in their own encoding, line ends
   and byte order mark, with no format conversion and no handler for
   compressed or encrypted files (`.gz`, `.gpg`). There is no undo: use

@@ -5477,6 +5477,44 @@ text, stays as it was."
         (should (equal (buffer-string) "other"))
         (should-not (local-variable-p 'quarry-grep--current))))))
 
+(ert-deftest quarry-test-grep-replace-apply-hook-puts-text-back ()
+  "A line that a save hook puts back in the file does not count as replaced."
+  (let ((old "foo 1\r\nkeep\r\nfoo 2\r\n")
+        (lines '((nil 1 "foo 1" "b\u00e4r 1") (nil 2 "keep" "keep") (nil 3 "foo 2" "b\u00e4r 2")))
+        (back "a save hook put the old text back"))
+    (cl-flet ((put-back (count)
+                (lambda ()
+                  (goto-char (point-min))
+                  (while (and (> count 0) (search-forward "b\u00e4r" nil t))
+                    (cl-decf count)
+                    (replace-match "foo" t t))
+                  nil)))
+      (pcase-dolist
+          (`(,name ,hook ,function ,result ,bytes)
+           `(("all" write-file-functions ,(put-back 2) (,back nil ,back) ,old)
+             ("one" write-file-functions ,(put-back 1) (,back nil nil)
+              "foo 1\r\nkeep\r\nb\xc3\xa4r 2\r\n")
+             ;; With another line count the numbers mean nothing.
+             ("header" write-file-functions
+              ,(lambda () (goto-char (point-min)) (insert "foo 1\n") nil)
+              (nil nil nil) "foo 1\r\nb\xc3\xa4r 1\r\nkeep\r\nb\xc3\xa4r 2\r\n")
+             ;; After the save, in the file alone.
+             ("after" after-save-hook
+              ,(lambda ()
+                 (let ((coding-system-for-write 'no-conversion))
+                   (write-region old nil buffer-file-name nil 'silent)))
+              (,back nil ,back) ,old)))
+        (quarry-test-grep--with-tree (dir '(("x.txt" . "")))
+          (quarry-test-grep--write-bytes dir "x.txt" old)
+          (let ((make-backup-files nil))
+            (with-current-buffer (find-file-noselect (expand-file-name "x.txt" dir))
+              (add-hook hook function nil t)
+              (should (equal (list name (quarry-grep--replace-in-file buffer-file-name lines))
+                             (list name result)))
+              (should (equal (list name (quarry-test-grep--bytes dir "x.txt"))
+                             (list name bytes)))
+              (should-not (buffer-modified-p)))))))))
+
 (ert-deftest quarry-test-grep-replace-apply-disk-full-with-backup ()
   "After a failed save whose backup by renaming was undone, the buffer is up to date."
   (quarry-test-grep--with-tree (dir '(("x.txt" . "foo\ny\n")))

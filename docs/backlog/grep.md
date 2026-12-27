@@ -306,6 +306,12 @@ while fixing.
 
 - **A file with a line over 64 MiB gives no hits at all,** also not those
   before that line; it counts as skipped.
+- **Hooks that a replace in an open buffer cannot guard against.** A
+  `first-change-hook` or `before-change-functions` function that leaves
+  another buffer current makes Emacs edit that buffer, as with any
+  command. An `after-change-functions` function that writes the file and
+  then kills the buffer or signals gets the lines rejected without the
+  warning that the file was changed.
 
 ## Extensions weighed on 2026-12-26: grep
 

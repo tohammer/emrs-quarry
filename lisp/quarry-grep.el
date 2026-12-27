@@ -3062,6 +3062,24 @@ did not, which also makes it as before."
     (set (make-local-variable hook) (list guard))
     restore))
 
+(defun quarry-grep--without-put-back (lines results text)
+  "Return RESULTS of replacing LINES, corrected by the current buffer.
+It holds the file after the save, TEXT is what the file was before.  A
+line that is as before was put back by a save hook, such as a formatter.
+With another number of lines, the numbers of LINES do not tell."
+  (if (/= (cl-count ?\n text) (cl-count ?\n (buffer-string)))
+      results
+    (cl-mapcar (lambda (line result changed)
+                 (pcase-let ((`(,_ ,_ ,old ,new) line))
+                   (or result
+                       (and (not changed)
+                            (not (string= old new))
+                            "a save hook put the old text back"))))
+               lines results
+               ;; Replacing a line with itself only tells whether it is there.
+               (quarry-grep--replace-lines
+                (mapcar (pcase-lambda (`(,bol ,n ,old ,_)) (list bol n old old)) lines)))))
+
 (defun quarry-grep--replace-in-buffer (lines)
   "Replace LINES in the current buffer, which visits a file, and save it.
 LINES and the result are as for `quarry-grep--replace-lines'.  The
@@ -3080,6 +3098,8 @@ not hold the buffer, an error is signalled too, but the file is left as
 it is, and the buffer keeps the changes, modified, with a warning.
 When a hook killed the buffer, the content of the file alone decides.
 No other buffer changes, whichever a hook leaves current.
+A line that a save hook put back in the file is not replaced
+\(`quarry-grep--without-put-back').
 Once the file was written with the text of the buffer, the changes
 stay: an error after it, as in `after-save-hook', is shown as a
 message, and a `quit' is kept in `quit-flag' for the caller."
@@ -3220,7 +3240,13 @@ message, and a `quit' is kept in `quit-flag' for the caller."
                   (_ (message "Error after saving %s: %s"
                               name (error-message-string failure)))))
               (setq done t)
-              results))
+              (if (memq nil results)
+                  (with-temp-buffer
+                    (set-buffer-multibyte multibyte)
+                    (ignore-errors
+                      (insert (decode-coding-string (quarry-grep--file-bytes file) coding)))
+                    (quarry-grep--without-put-back lines results text))
+                results)))
         (when (buffer-live-p buffer)
           (with-current-buffer buffer
             (mapc #'funcall restore-hooks)
