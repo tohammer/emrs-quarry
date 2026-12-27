@@ -72,7 +72,7 @@ Spelled as in rg. A value is the next word, or attached (`-trust`,
 | `-i`, `--ignore-case` | Case rule `insensitive` |
 | `-s`, `--case-sensitive` | Case rule `sensitive` |
 | `-S`, `--smart-case` | Case rule `smart` |
-| `-u`, `--no-ignore` | Do not use ignore files (in a directory whose files are all ignored, those above it are not used either) |
+| `-u`, `--no-ignore` | Do not use ignore files (in a directory whose files are all ignored, those above the innermost ignored directory are not used either) |
 | `-.`, `--hidden` | Search hidden files |
 | `--no-hidden` | Do not search hidden files |
 | `-uu` | `-u` and `-.` |

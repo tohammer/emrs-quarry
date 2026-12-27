@@ -91,7 +91,7 @@
 //! debouncer is therefore only used for debouncing: it is built over [`SharedWatcher`], whose backend watcher
 //! is shared with this module, and every watch is added and removed on the backend directly.
 
-use crate::walk::{self, GitState, IgnoreFiles, IgnoreRules, OnUnfinished, Visitor, WalkConfig};
+use crate::walk::{self, GitState, IgnoreFiles, IgnoreRules, OnGit, Visitor, WalkConfig};
 use notify::event::{EventKind, ModifyKind, RenameMode};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
 use notify_debouncer_full::{DebounceEventResult, DebouncedEvent, Debouncer, NoCache, new_debouncer_opt};
@@ -746,15 +746,25 @@ impl Shared {
         Visitor {
             on_dir: Arc::new(move |rel: &str| dirs.mark(rel, force)),
             on_link: Arc::new(move |rel: &str| links.meet_link(rel)),
-            on_unfinished: self.on_unfinished(),
+            on_git: self.on_git(),
         }
     }
 
-    /// Remembers the directories with an incomplete `.git`. The watcher thread looks at them from its next message
-    /// on; one follows every walk.
-    fn on_unfinished(self: &Arc<Self>) -> OnUnfinished {
+    /// Watches the `.git/info` of a directory whose rules are about to be read, in case it came after the directory was
+    /// marked: a later change to its `exclude` makes an event then. Remembers the directory when its `.git` is not
+    /// complete. The watcher thread looks at those from its next message on; one follows every walk.
+    fn on_git(self: &Arc<Self>) -> OnGit {
         let shared = self.clone();
         Arc::new(move |rel: &str, state: GitState| {
+            if shared.mode == Mode::PerDir {
+                shared.with_state(|st| {
+                    // Another directory is marked later, and its rules are read again by a walk after that.
+                    if st.dirs.contains_key(rel) { shared.watch_git_info(st, rel, false) } else { Ok(()) }
+                });
+            }
+            if state.is_complete() {
+                return;
+            }
             let mut unfinished = lock(&shared.unfinished);
             if unfinished.get(rel).is_none_or(|u| u.state != state) {
                 let now = Instant::now();
@@ -1139,7 +1149,7 @@ impl LinkTimer {
 
 /// The watcher thread.
 fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
-    let mut rules = IgnoreRules::new(&config).telling(Some(shared.on_unfinished()));
+    let mut rules = IgnoreRules::new(&config).telling(Some(shared.on_git()));
     // The rule cache is cleared at every full walk, and the walk says which ignore files apply. The first one may have
     // begun already.
     let mut walks = 0;
@@ -2196,6 +2206,48 @@ mod tests {
         std::fs::write(t.path().join("p/new/sub/file"), "").unwrap();
         let output = rx.recv_timeout(Duration::from_secs(10)).expect("the new path is watched");
         assert_eq!(output, Output::Changes { backend: 0, changes: vec![add("p/new/sub/file")] });
+    }
+
+    /// A `.git/info` that is created between the walk's look for it and the reading of the directory's rules, which
+    /// find it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn git_info_created_while_the_walk_passes_is_watched() {
+        for owner in ["", "p"] {
+            let t = tempfile::TempDir::new().unwrap();
+            let git = t.path().join(owner).join(".git");
+            std::fs::create_dir_all(&git).unwrap();
+            std::fs::write(git.join("HEAD"), "").unwrap();
+            std::fs::create_dir(t.path().join("p")).ok();
+            std::fs::write(t.path().join("p/file"), "").unwrap();
+            let config = WalkConfig {
+                root: t.path().to_path_buf(),
+                include_hidden: true,
+                ignores: Vec::new(),
+                ignore_files: IgnoreFiles::All,
+            };
+            let (tx, rx) = channel();
+            let tx = Mutex::new(tx);
+            let sink: Sink = Arc::new(move |output| drop(lock(&tx).send(output)));
+            let watcher = Watcher::start(Arc::new(config.clone()), sink).unwrap();
+            let (tracker, stamp) = watcher.begin_walk(IgnoreFiles::All);
+            let mut visitor = tracker.visitor();
+            let info = git.join("info");
+            if owner.is_empty() {
+                std::fs::create_dir(&info).unwrap();
+            } else {
+                let (mark, info) = (visitor.on_dir.clone(), info.clone());
+                visitor.on_dir = Arc::new(move |rel: &str| {
+                    mark(rel);
+                    std::fs::create_dir(&info).unwrap();
+                });
+            }
+            walk::walk_dirs(&config, None, &|| false, &|_| {}, Some(visitor)).unwrap();
+            watcher.walk_done(stamp);
+            std::fs::write(info.join("exclude"), "file\n").unwrap();
+            let output = rx.recv_timeout(Duration::from_secs(5));
+            assert_eq!(output, Ok(Output::Rescan), "{owner:?}");
+        }
     }
 
     #[test]
