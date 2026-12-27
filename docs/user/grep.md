@@ -416,9 +416,8 @@ How a file is written:
   `after-save-hook` runs and a backup may be made. The change is one
   undo step. If saving fails before the file is written, the buffer gets
   its old text back and the lines are rejected; so it is when a save hook
-  adds text that the file's encoding cannot hold. If a hook wrote the
-  file itself with other text than the buffer holds, or the file was
-  written in part, the lines are rejected, the buffer keeps its text as
+  adds text that the file's encoding cannot hold. If the file was written
+  in part, or a hook made it other text than the buffer holds, the lines are rejected, the buffer keeps its text as
   unsaved, and a warning names both. If a hook fails after
   the file was written, the lines count as replaced.
 - **Other files** are changed as bytes, in their own encoding, line ends

@@ -45,9 +45,10 @@ commands read properties and never the text.
   encoding of files that save hooks write. Hooks can add text after the
   check, so it is made again just before the writing, and the file is
   compared with the buffer after it (added on 2026-12-27). On a
-  difference a file that `save-buffer` wrote gets its old content back;
-  one that a hook or another program wrote is left, since its content
-  may exist nowhere else, and the buffer stays modified.
+  difference the file is left, since a hook or another program may have
+  written it and its content may exist nowhere else, and the buffer
+  stays modified, with a warning. Old bytes are never written back after
+  a save.
 - Writes inhibit the handlers that `insert-file-contents-literally`
   inhibits (compressed, encrypted, image files).
 - The target is locked with `lock-file` before writing, with `C-g`

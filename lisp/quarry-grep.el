@@ -3006,25 +3006,21 @@ Setting the flag locks the file, which asks when the file was changed."
   (let ((buffer-file-truename nil))
     (set-buffer-modified-p t)))
 
-(defun quarry-grep--restore-file (file bytes)
-  "Write BYTES, its old content, back to FILE, which the current buffer visits.
-Return non-nil when that worked, else warn."
-  (condition-case err
-      (progn
-        (with-temp-buffer
-          (set-buffer-multibyte nil)
-          (insert bytes)
-          (quarry-grep--write-file file))
-        (set-visited-file-modtime)
-        (setq buffer-file-number (file-attribute-file-identifier (file-attributes file)))
-        t)
-    (error
-     (display-warning
-      'quarry
-      (format "The old content of %s could not be written back (%s); the buffer %s has it, unsaved"
-              file (error-message-string err) (buffer-name))
-      :error)
-     nil)))
+(defun quarry-grep--roll-back (group text undo)
+  "Undo the change group GROUP; the current buffer then holds TEXT, unmodified.
+UNDO is the value `buffer-undo-list' had before GROUP.  What was changed
+without undo, as a hook can, is reset from TEXT."
+  (let ((inhibit-read-only t))
+    (ignore-errors (cancel-change-group group))
+    (save-restriction
+      (widen)
+      (unless (string= (buffer-substring-no-properties (point-min) (point-max)) text)
+        (save-excursion
+          (let ((buffer-undo-list t))
+            (quarry-grep--replace-text
+             (point-min) (buffer-substring-no-properties (point-min) (point-max)) text)))))
+    (setq buffer-undo-list undo)
+    (restore-buffer-modified-p nil)))
 
 (defun quarry-grep--replace-in-buffer (lines)
   "Replace LINES in the current buffer, which visits a file, and save it.
@@ -3039,10 +3035,9 @@ is not changed.
 When the changes or the saving fail or are interrupted before the file
 is written, they are undone and the buffer is unmodified again; the
 error or `quit' is signalled.  So is an error when a save hook added
-text that the encoding cannot hold, or when the file does not hold the
-buffer after the saving; `save-buffer' may have written it, and it gets
-its old content back then.  A file that something else wrote is left, and
-the buffer keeps the changes, modified, with a warning.
+text that the encoding cannot hold.  When the file was written but does
+not hold the buffer, an error is signalled too, but the file is left as
+it is, and the buffer keeps the changes, modified, with a warning.
 Once the file was written with the text of the buffer, the changes
 stay: an error after it, as in `after-save-hook', is shown as a
 message, and a `quit' is kept in `quit-flag' for the caller."
@@ -3071,6 +3066,10 @@ message, and a `quit' is kept in `quit-flag' for the caller."
       (make-list (length lines) reason)))
    (t
     (let* ((coding (quarry-grep--save-coding))
+           (undo buffer-undo-list)
+           (text (save-restriction
+                   (widen)
+                   (buffer-substring-no-properties (point-min) (point-max))))
            (group (prepare-change-group))
            ;; As `with-undo-amalgamate': the undo list is not truncated
            ;; in the middle, so the group can be undone.
@@ -3098,7 +3097,6 @@ message, and a `quit' is kept in `quit-flag' for the caller."
                             (if (quarry-grep--saved-p file coding)
                                 (funcall note-saved)
                               (error "%s" quarry-grep--saved-other)))))
-           (unrestored nil)
            (done nil))
       (unwind-protect
           (progn
@@ -3135,22 +3133,19 @@ message, and a `quit' is kept in `quit-flag' for the caller."
                  (t
                   (unless failure
                     (setq failure (list 'error quarry-grep--saved-other)))
-                  (cond
-                   ;; Not written.
-                   ((equal (ignore-errors (quarry-grep--file-bytes file)) old))
-                   ;; By `save-buffer'.
-                   ((verify-visited-file-modtime)
-                    (setq unrestored (not (quarry-grep--restore-file file old))))
-                   (t
-                    ;; By a hook, or by another program, whose content
-                    ;; must not be overwritten; or only in part.
+                  (if (equal (ignore-errors (quarry-grep--file-bytes file)) old)
+                      ;; Not written, or a backup by renaming was undone
+                      ;; after `save-buffer' noted another time.
+                      (set-visited-file-modtime)
+                    ;; Written in part, or with other text by a hook or
+                    ;; another program.  That may exist nowhere else.
                     (setq done t)
                     (quarry-grep--set-modified)
                     (display-warning
                      'quarry
                      (format "Saving %s failed (%s): the file was changed, and the buffer %s keeps its text, unsaved"
                              file (error-message-string failure) (buffer-name))
-                     :error)))
+                     :error))
                   (signal (car failure) (cdr failure))))
                 (pcase (car failure)
                   ('nil)
@@ -3165,10 +3160,7 @@ message, and a `quit' is kept in `quit-flag' for the caller."
             (progn
               (accept-change-group group)
               (undo-amalgamate-change-group group))
-          (cancel-change-group group)
-          (if unrestored
-              (quarry-grep--set-modified)
-            (restore-buffer-modified-p nil))))))))
+          (quarry-grep--roll-back group text undo)))))))
 
 (defun quarry-grep--replace-in-file (file lines)
   "Replace LINES in FILE; return the result of each line.
