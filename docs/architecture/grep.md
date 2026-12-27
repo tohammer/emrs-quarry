@@ -627,10 +627,11 @@ The match is still switched off by it, but marked
 (`quarry-grep--replace-uncertain`); the status line and the question to
 replace name the count. It stays uncertain, as (nil . t), through
 further searches until the user switches the match or applies the
-replacement. While the search runs, a match in a changed file without an
-equal line in sight is marked `maybe`; at the end
-`quarry-grep--settle-uncertain` makes it uncertain unless the search is
-complete.
+replacement. A match in a changed file without an equal line in sight is
+marked `maybe` and counts as uncertain, until
+`quarry-grep--settle-uncertain` finds the ended search complete. Its
+entry is kept as it was, so a search that was cancelled, repeated while
+it ran or cut off at the limit leaves the decision to the next one.
 Our own writes move no line: `quarry-grep--own-writes` maps a file and
 its time before a write to the time after it, taken before the
 `after-save-hook` functions run, and `quarry-grep--unmoved-p` follows

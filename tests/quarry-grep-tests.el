@@ -3980,6 +3980,34 @@ DISPLAY is the text of the `display' property, or nil."
       (should-not (search 100))
       (should-not (search 1)))))
 
+(ert-deftest quarry-test-grep-replace-off-equal-lines-while-running ()
+  "Searching again before the end does not make a match uncertain for good."
+  (dolist (stop '(rerun cancel limit))
+    (quarry-test-grep--with-replace (dir '(("a.txt" . "foo_1\nfoo_2\n")) "foo_([0-9])" "bar_$1")
+      (quarry-test-grep--switch "a.txt" 1 "foo_1")
+      (quarry-test-grep--write-bytes dir "a.txt" "foo_1\nfoo_3\n")
+      (set-file-times (expand-file-name "a.txt" dir) 1000)
+      (quarry-test-grep--with-fake-stream
+        (quarry-grep-rerun)
+        (pcase-let ((`(,_ ,batch ,end) (car quarry-test-grep--fake)))
+          (funcall batch
+                   (list (list :file :path "a.txt" :mtime 1000000
+                               :lines (list (list :n 1 :text "foo_1" :spans '((0 5))
+                                                  :replacements '("bar_1"))))))
+          (should (equal (quarry-test-grep--off-matches) '(("a.txt" 1 "foo_1"))))
+          (pcase stop
+            ('cancel (funcall end 'cancelled nil))
+            ('limit (funcall batch (list (list :summary :truncated t)))
+                    (funcall end 'done nil)))
+          (unless (eq stop 'rerun)
+            (should (string-search "1 match switched off by line number alone"
+                                   (quarry-test-grep--status))))))
+      (quarry-grep-rerun)
+      (quarry-test-grep--wait)
+      (should (equal (quarry-test-grep--off-matches) '(("a.txt" 1 "foo_1"))))
+      (should (string-suffix-p ", 1 match switched off as before"
+                               (quarry-test-grep--status))))))
+
 (ert-deftest quarry-test-grep-replace-off-equal-lines-own-write ()
   "Writing a file does not make its matches among equal lines uncertain."
   (dolist (visit '(nil t hook))
