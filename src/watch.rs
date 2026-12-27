@@ -100,6 +100,10 @@ const DEBOUNCE: Duration = Duration::from_millis(100);
 /// How long after a change the symbolic links are looked at, together for all changes in between.
 const LINK_DELAY: Duration = Duration::from_millis(100);
 
+/// How often and how far apart [`Watcher::renew`] tries to create a new backend.
+const RENEW_TRIES: u32 = 20;
+const RENEW_PAUSE: Duration = Duration::from_millis(10);
+
 /// One change to the index, with a root-relative path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
@@ -233,6 +237,16 @@ fn create_backend(_root: &Path, number: u64, tx: Sender<Msg>, slot: Slot) -> not
     }
     let handler = move |result| deliver(&slot, number, &tx, result);
     RecommendedWatcher::new(handler, notify::Config::default())
+}
+
+/// Does an error from adding a watch say that nothing is at the path?
+fn is_not_found(e: &notify::Error) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    match &e.kind {
+        notify::ErrorKind::PathNotFound => true,
+        notify::ErrorKind::Io(e) => matches!(e.kind(), NotFound | NotADirectory),
+        _ => false,
+    }
 }
 
 /// Is an error from adding a watch fatal for the whole watcher (rather than for one directory)?
@@ -405,9 +419,13 @@ impl Shared {
 
     /// Watches the root and records what is watched. The identity is taken before the watch is added: a root
     /// replaced in between then counts as changed at the next look instead of never. It is also recorded before
-    /// that, since a removal can be reported as soon as there is a watch, and must find a watched root then.
+    /// that, since a removal can be reported as soon as there is a watch, and must find a watched root then. When
+    /// nothing is at the path the root is missing, which is no error, even if there is a directory again by now.
     fn watch_root(&self, st: &mut DirState) -> Result<(), String> {
-        let id = dir_id(&self.root).unwrap_or_default();
+        let Some(id) = dir_id(&self.root) else {
+            lock(&self.root_watch).state = RootState::Missing;
+            return Ok(());
+        };
         let recursive = match self.mode {
             Mode::PerDir => RecursiveMode::NonRecursive,
             Mode::Recursive => RecursiveMode::Recursive,
@@ -422,6 +440,9 @@ impl Shared {
             let mut root = lock(&self.root_watch);
             if root.state == RootState::Watched(id) {
                 root.state = RootState::Missing;
+            }
+            if is_not_found(&e) {
+                return Ok(());
             }
             return Err(format!("cannot watch {}: {}", self.root.display(), describe(&e)));
         }
@@ -848,14 +869,19 @@ impl Watcher {
         if dir_id(&shared.root).is_none() {
             return Ok(());
         }
-        let backend = create_backend(&shared.root, number, self.tx.clone(), self.slot.clone())
-            .map_err(|e| format!("cannot start the file watcher: {}", describe(&e)))?;
+        // The old backend's thread closes its inotify instance some time after the drop, and until then the new one
+        // can be one too many for the limit.
+        let mut tries = 0;
+        let backend = loop {
+            tries += 1;
+            match create_backend(&shared.root, number, self.tx.clone(), self.slot.clone()) {
+                Ok(backend) => break backend,
+                Err(_) if tries < RENEW_TRIES => std::thread::sleep(RENEW_PAUSE),
+                Err(e) => return Err(format!("cannot start the file watcher: {}", describe(&e))),
+            }
+        };
         *lock(&shared.backend) = Some(backend);
-        match shared.watch_root(&mut st) {
-            // Gone again.
-            Err(_) if dir_id(&shared.root).is_none() => Ok(()),
-            result => result,
-        }
+        shared.watch_root(&mut st)
     }
 
     /// Called when a full walk starts; returns its directory tracker and the stamp to pass to
@@ -1290,7 +1316,8 @@ pub(crate) mod hook {
     type Step = Box<dyn FnOnce() + Send>;
 
     static FAIL_SETUP: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
-    static FAIL_BACKEND: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+    /// How many more times.
+    static FAIL_BACKEND: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
     static DEBOUNCERS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
     static RECURSIVE: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
     static SAME_IDENTITY: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
@@ -1304,11 +1331,21 @@ pub(crate) mod hook {
 
     /// Creating the backend watcher for `root` fails from now on.
     pub fn fail_backend(root: &Path) {
-        FAIL_BACKEND.lock().unwrap().insert(root.to_path_buf());
+        fail_backends(root, usize::MAX);
+    }
+
+    /// Creating the backend watcher for `root` fails the next `times` times.
+    pub fn fail_backends(root: &Path, times: usize) {
+        FAIL_BACKEND.lock().unwrap().insert(root.to_path_buf(), times);
     }
 
     pub(super) fn backend_fails(root: &Path) -> bool {
-        FAIL_BACKEND.lock().unwrap().contains(root)
+        let mut left = FAIL_BACKEND.lock().unwrap();
+        left.get_mut(root).is_some_and(|left| {
+            let fails = *left > 0;
+            *left = left.saturating_sub(1);
+            fails
+        })
     }
 
     /// Every directory at the path `root` has the same identity from now on, as when a file system gives a new
@@ -1894,6 +1931,17 @@ mod tests {
         assert!(!watcher.shared.root_lost(before) && watcher.is_watching() && !watcher.root_changed());
         watcher.shared.forget("d", watcher.backend());
         assert!(!watcher.shared.is_known("d"));
+    }
+
+    /// At the limit of inotify instances the old backend, which its own thread closes, is in the way of the new one
+    /// for a moment.
+    #[test]
+    fn new_backend_waits_for_the_old_one_to_close() {
+        let t = tempfile::TempDir::new().unwrap();
+        let watcher = quiet_watcher(t.path());
+        hook::fail_backends(t.path(), 3);
+        watcher.renew().unwrap();
+        assert!(watcher.is_watching());
     }
 
     #[test]

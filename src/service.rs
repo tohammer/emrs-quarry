@@ -2108,6 +2108,25 @@ mod tests {
         assert_new_root(&mut host, &r, &[""], "replaced twice");
     }
 
+    /// The new root is gone when it is to be watched, and there again right after: watching does not end.
+    #[test]
+    fn watch_root_gone_for_a_moment_when_it_is_watched() {
+        let (t, r) = project(&["a"]);
+        let mut host = started(&r);
+        let (gone, back) = (r.clone(), r.clone());
+        watch_hook::around_root_watch(
+            &r,
+            move || std::fs::remove_dir(&gone).unwrap(),
+            move || std::fs::create_dir(&back).unwrap(),
+        );
+        std::fs::rename(&r, t.path().join("old")).unwrap();
+        std::fs::create_dir(&r).unwrap();
+        eventually("the old files are gone", || view_paths(&mut host).is_empty());
+        eventually("the root is watched", || status(&mut host).watching);
+        write(&r, "x");
+        assert_new_root(&mut host, &r, &[""], "replaced twice");
+    }
+
     /// Changes the watcher found in the old tree arrive after the new root's walk has started.
     #[test]
     fn watch_late_changes_of_replaced_root_are_dropped() {
