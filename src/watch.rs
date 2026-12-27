@@ -269,6 +269,8 @@ fn dir_id(path: &Path) -> Option<DirId> {
         use std::os::unix::fs::MetadataExt;
         (meta.dev(), meta.ino())
     };
+    #[cfg(test)]
+    let id = if hook::has_same_identity(path) { (0, 1) } else { id };
     // The creation time stands in for the file index, which the standard library does not offer.
     #[cfg(not(unix))]
     let id = {
@@ -402,17 +404,26 @@ impl Shared {
     }
 
     /// Watches the root and records what is watched. The identity is taken before the watch is added: a root
-    /// replaced in between then counts as changed at the next look instead of never.
+    /// replaced in between then counts as changed at the next look instead of never. It is also recorded before
+    /// that, since a removal can be reported as soon as there is a watch, and must find a watched root then.
     fn watch_root(&self, st: &mut DirState) -> Result<(), String> {
         let id = dir_id(&self.root).unwrap_or_default();
         let recursive = match self.mode {
             Mode::PerDir => RecursiveMode::NonRecursive,
             Mode::Recursive => RecursiveMode::Recursive,
         };
-        if let Some(watcher) = lock(&self.backend).as_mut() {
-            watcher
-                .watch(&self.root, recursive)
-                .map_err(|e| format!("cannot watch {}: {}", self.root.display(), describe(&e)))?;
+        lock(&self.root_watch).state = RootState::Watched(id);
+        #[cfg(test)]
+        hook::root_watch_step(&self.root);
+        let result = lock(&self.backend).as_mut().map_or(Ok(()), |watcher| watcher.watch(&self.root, recursive));
+        #[cfg(test)]
+        hook::root_watch_step(&self.root);
+        if let Err(e) = result {
+            let mut root = lock(&self.root_watch);
+            if root.state == RootState::Watched(id) {
+                root.state = RootState::Missing;
+            }
+            return Err(format!("cannot watch {}: {}", self.root.display(), describe(&e)));
         }
         let stamp = st.clock;
         match self.mode {
@@ -425,7 +436,6 @@ impl Shared {
                 st.dirs.insert(String::new(), Known { stamp, id: None });
             }
         }
-        lock(&self.root_watch).state = RootState::Watched(id);
         Ok(())
     }
 
@@ -1269,18 +1279,22 @@ pub(crate) fn translate_removed(paths: &[PathBuf], roots: &[PathBuf], fs: &mut i
 }
 
 /// Test hooks keyed by the project root: make set-up or the backend fail, force [`Mode::Recursive`], inspect the
-/// known (watched) directories, and simulate lost events and lost watches.
+/// known (watched) directories, simulate lost events and lost watches, and act while the root is being watched.
 #[cfg(test)]
 pub(crate) mod hook {
     use super::Shared;
-    use std::collections::{BTreeSet, HashMap, HashSet};
+    use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, LazyLock, Mutex, Weak};
+
+    type Step = Box<dyn FnOnce() + Send>;
 
     static FAIL_SETUP: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
     static FAIL_BACKEND: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
     static DEBOUNCERS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
     static RECURSIVE: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+    static SAME_IDENTITY: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+    static ROOT_WATCH_STEPS: LazyLock<Mutex<HashMap<PathBuf, VecDeque<Step>>>> = LazyLock::new(Default::default);
     static WATCHERS: LazyLock<Mutex<HashMap<PathBuf, Weak<Shared>>>> = LazyLock::new(Default::default);
 
     /// Watcher set-up for `root` fails from now on.
@@ -1295,6 +1309,33 @@ pub(crate) mod hook {
 
     pub(super) fn backend_fails(root: &Path) -> bool {
         FAIL_BACKEND.lock().unwrap().contains(root)
+    }
+
+    /// Every directory at the path `root` has the same identity from now on, as when a file system gives a new
+    /// directory the inode number of the removed one.
+    pub fn same_identity(root: &Path) {
+        SAME_IDENTITY.lock().unwrap().insert(root.to_path_buf());
+    }
+
+    pub(super) fn has_same_identity(path: &Path) -> bool {
+        SAME_IDENTITY.lock().unwrap().contains(path)
+    }
+
+    /// The next time the watch of `root` is added, `before` runs just before and `after` just after that.
+    pub fn around_root_watch(
+        root: &Path,
+        before: impl FnOnce() + Send + 'static,
+        after: impl FnOnce() + Send + 'static,
+    ) {
+        let steps: [Step; 2] = [Box::new(before), Box::new(after)];
+        ROOT_WATCH_STEPS.lock().unwrap().entry(root.to_path_buf()).or_default().extend(steps);
+    }
+
+    pub(super) fn root_watch_step(root: &Path) {
+        let step = ROOT_WATCH_STEPS.lock().unwrap().get_mut(root).and_then(VecDeque::pop_front);
+        if let Some(step) = step {
+            step();
+        }
     }
 
     pub(super) fn debouncer_started(root: &Path) {
