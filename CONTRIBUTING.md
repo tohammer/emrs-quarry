@@ -22,7 +22,7 @@ clones or pulls it. `:build (:not compile)` leaves no `.elc` that would
 shadow edits. The checkout is a `-snapshot` version, so the first command
 asks to build the module with cargo, and the installer puts it in
 `emrs-install-directory` (by default `emrs/modules/` in
-`user-emacs-directory`) under `quarry/0.3.0-snapshot/`, not in `lisp/`.
+`user-emacs-directory`) under `quarry/0.4.0-snapshot/`, not in `lisp/`.
 It also needs the `emrs` recipe with `:files ("elisp/*.el")` (see the
 README). A new Emacs offers a rebuild by itself when `src/`, `build.rs`,
 `Cargo.toml` or `Cargo.lock` is newer than the installed module.
@@ -154,7 +154,7 @@ The test `quarry-test-module-versions-agree` checks that they agree.
    `v<version>/` (ADR 0027).
 3. Check the release: three module files and `SHA256SUMS`.
 4. On a branch, set all three versions to the next snapshot, for example
-   `0.3.0-snapshot`, and merge it.
+   `0.4.0-snapshot`, and merge it.
 
 If a platform's tests fail, nothing is published. Fix the cause, delete
 the tag (`git push origin :v0.2.0`, `git tag -d v0.2.0`) and tag again.
