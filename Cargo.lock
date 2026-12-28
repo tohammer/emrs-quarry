@@ -67,8 +67,8 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "emrs"
-version = "0.2.0"
-source = "git+https://github.com/tohammer/emrs.git?rev=8a3fa355b3cf4d4bea7e73042f8255f0fc9e5307#8a3fa355b3cf4d4bea7e73042f8255f0fc9e5307"
+version = "0.3.1"
+source = "git+https://github.com/tohammer/emrs.git?rev=9b104e0c441c64c6e5812fae209f776653653fad#9b104e0c441c64c6e5812fae209f776653653fad"
 dependencies = [
  "libc",
  "serde",
@@ -250,9 +250,9 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.190"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce5d3ddc6d3fa000eb1536d85e147bfe31aacaba692ed6a876f95cb7c855be78"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "linux-raw-sys"
@@ -365,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "quarry"
-version = "0.3.0-snapshot"
+version = "0.3.0"
 dependencies = [
  "emrs",
  "grep-matcher",

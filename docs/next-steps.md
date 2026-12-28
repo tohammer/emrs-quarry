@@ -5,7 +5,7 @@ architecture.md or an ADR.
 
 ## Next
 
-- v0.2.0 is released, and its download through `emrs-install` was
+- v0.3.0 is released; the download of v0.2.0 through `emrs-install` was
   checked in batch Emacs without cargo. Not yet tried: Doom with quarry
   pinned to the tag (README, Installation, "Without Rust"), which is the path a user
   of the release takes.

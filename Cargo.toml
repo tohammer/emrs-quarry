@@ -1,6 +1,6 @@
 [package]
 name = "quarry"
-version = "0.3.0-snapshot"
+version = "0.3.0"
 publish = false
 edition = "2024"
 rust-version = "1.88"
@@ -11,7 +11,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 # Pinned to a commit; bump deliberately (docs/next-steps.md).
-emrs = { git = "https://github.com/tohammer/emrs.git", rev = "8a3fa355b3cf4d4bea7e73042f8255f0fc9e5307" }
+emrs = { git = "https://github.com/tohammer/emrs.git", rev = "9b104e0c441c64c6e5812fae209f776653653fad" }
 serde = { version = "1", features = ["derive"] }
 ignore = "0.4"
 nucleo-matcher = { git = "https://github.com/helix-editor/nucleo.git", rev = "8c16d47cdfa9607d3e44df5f81c635c6f43c65ee" }

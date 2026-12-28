@@ -940,12 +940,16 @@ The prompt is that of `quarry-find-file' in DIR."
   '("NEXT-METHOD"))
 
 (defmacro quarry-test--counting-streams (var &rest body)
-  "Run BODY with VAR counting the calls to `emrs-call-stream'."
+  "Run BODY with VAR counting the requests for a stream.
+They are counted in the internal function that `emrs-call-stream' and
+`emrs-call-stream-sync' both send with."
   (declare (indent 1))
   `(let ((,var 0)
-         (orig (symbol-function 'emrs-call-stream)))
-     (cl-letf (((symbol-function 'emrs-call-stream)
-                (lambda (&rest args) (cl-incf ,var) (apply orig args))))
+         (orig (symbol-function 'emrs--request)))
+     (cl-letf (((symbol-function 'emrs--request)
+                (lambda (instance request mode &rest slots)
+                  (when (eq mode 'stream) (cl-incf ,var))
+                  (apply orig instance request mode slots))))
        ,@body)))
 
 (defun quarry-test--files-tree ()
@@ -1085,13 +1089,15 @@ run inside `project-files'."
               (progn
                 (quarry-mode 1)
                 ;; A stream whose batches and end reach nobody, so the
-                ;; wait can only time out.
-                (cl-letf* ((stream (symbol-function 'emrs-call-stream))
+                ;; wait can only time out.  `emrs-call-stream-sync' sends
+                ;; with this internal function; the first of duplicate
+                ;; keys counts.
+                (cl-letf* ((send (symbol-function 'emrs--request))
                            (cancel (symbol-function 'emrs-cancel))
-                           ((symbol-function 'emrs-call-stream)
-                            (lambda (instance request &rest _)
-                              (funcall stream instance request
-                                       :on-batch #'ignore :on-end #'ignore)))
+                           ((symbol-function 'emrs--request)
+                            (lambda (instance request mode &rest slots)
+                              (apply send instance request mode
+                                     :on-batch #'ignore :on-end #'ignore slots)))
                            ((symbol-function 'emrs-cancel)
                             (lambda (call)
                               (push call cancelled)
