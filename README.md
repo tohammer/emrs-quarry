@@ -20,7 +20,7 @@ outside the Emacs thread.
 
 ## Status
 
-The latest release is 0.2.0; `master` is on the way to 0.3.0. Built and
+The latest release is 0.3.0; `master` is on the way to 0.4.0. Built and
 used on Linux with Emacs 31.1 in Doom Emacs.
 Each release has a prebuilt module for Linux and Apple-silicon Macs,
 which emrs's installer downloads; elsewhere, and for `master`, it builds

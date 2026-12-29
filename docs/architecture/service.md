@@ -146,6 +146,14 @@ directory, a `.git` that appears or goes (ignore files apply from the top
 level of a repository downwards, ADR 0029), a `.git` file that is edited, or
 lost events produce a full rescan instead.
 
+An ignore file or a `.git` that is there for less than the debouncer's window
+can be read by a walk all the same, and its removal is then told by the raw
+event only. Such a removal in a known directory starts a full rescan half a
+second later, unless something else has started one since: of a file that was
+there for longer the debouncer tells too, so removing or saving it is one walk.
+What remains is one walk for every ignore file or `.git` that comes and goes at
+once, also when nobody has read it.
+
 What makes a `.git` a repository can come after the rescan: `git init` on
 a busy disk, a copy, an archive being unpacked, or the git directory that
 the `.git` file of a worktree or submodule names. A directory whose
@@ -173,9 +181,12 @@ directory, not recursively, and nothing else of the git directory (ADR 0032):
   in the project, a directory that is indexed, everything below the root in
   recursive mode) gets no second watch; its events come through `quarry-watch`.
   When that ends, `quarry-git` watches it.
-- When the set of watches has changed, the content of each `exclude` is
-  compared with the recorded one. So a change between the walk and the watch
-  is not missed.
+- When a watch was added or removed, or the project's watches cover others than
+  before, the content of each `exclude` is compared with the recorded one. So a
+  change between the walk and the watch is not missed, nor one while FSEvents
+  starts again on macOS, which it does for every watch that is added or removed.
+- A watch belongs to a directory and its path: when the repository is renamed
+  and the `.git` file repaired, the `info` is watched anew at its new path.
 - An event at the `exclude` starts a rescan 100 ms later. An `info` that goes
   does too; the walk then finds the `.git` incomplete, which is looked at
   again as above.
@@ -183,12 +194,16 @@ directory, not recursively, and nothing else of the git directory (ADR 0032):
   projects need no second inotify instance. Its thread hangs when it adds a
   watch on a disk that does not answer; that of the project's backend does not.
 - `quarry-watch` does not follow a `.git` file that is on record. Until a walk
-  has read the new `exclude` it goes by the old one; when the walk finds
-  that this made a difference, another walk follows.
+  has read the new `exclude` it goes by the old one, or by what it read itself
+  when it met the file first; when the walk finds something else, another walk
+  follows.
 
 What is left: `quarry-watch` follows a `.git` file that it meets for the first
 time, such as one in a directory moved into the project, and one above the
-root, and does not handle events while the disk there hangs. A full walk reads
+root, and does not handle events while the disk there hangs. While
+`quarry-git` hangs with one git directory, it notices nothing about the others
+either, whatever disk they are on: no edit of their `exclude`, and no `.git`
+that becomes complete. It catches up when the disk answers. A full walk reads
 every `exclude`, and hangs with it (a slow walk, ADR 0030). A git
 directory that is not below a watched one and is replaced by renaming it, or a
 directory above it, makes no event; the next full walk notices.

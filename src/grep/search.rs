@@ -2058,8 +2058,8 @@ mod tests {
     struct CancelAfterFirstItem {
         sent: Mutex<Vec<Item>>,
         cancelled: AtomicBool,
-        /// Walk entries visited after the cancellation.
-        entries_after: AtomicUsize,
+        /// How often the search asked after the cancellation.
+        asked_after: AtomicUsize,
     }
 
     impl Output for CancelAfterFirstItem {
@@ -2072,7 +2072,7 @@ mod tests {
         fn is_cancelled(&self) -> bool {
             let cancelled = self.cancelled.load(Ordering::SeqCst);
             if cancelled {
-                self.entries_after.fetch_add(1, Ordering::SeqCst);
+                self.asked_after.fetch_add(1, Ordering::SeqCst);
             }
             cancelled
         }
@@ -2411,8 +2411,8 @@ mod tests {
         let ended = hook::wait(t.path(), 1, Duration::from_secs(10));
         let [hook::Ended::Cancelled(searched)] = ended[..] else { panic!("{ended:?}") };
         assert!(searched < 2000, "the walk stops: {searched}");
-        // Each thread quits at its next entry.
-        assert!(out.entries_after.load(Ordering::SeqCst) <= threads(), "{:?}", out.entries_after);
+        // Each thread quits at its next entry, and the search asks once more at the end.
+        assert!(out.asked_after.load(Ordering::SeqCst) <= threads() + 1, "{:?}", out.asked_after);
     }
 
     #[test]

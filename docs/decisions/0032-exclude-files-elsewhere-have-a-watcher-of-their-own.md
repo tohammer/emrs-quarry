@@ -33,8 +33,8 @@ The last.
 
 - The thread `quarry-git` follows the `.git` files that walks and the watcher
   met, and watches their `info` directories: each once, by device and inode
-  number, and not those that the project's watches cover. The backend exists
-  only while it watches something.
+  number, at the path that it has now, and not those that the project's
+  watches cover. The backend exists only while it watches something.
 - Watches are added after the walk has read the files, so that no walk waits
   for them. The rules keep the text they were made of, and after a change of
   the watches it is compared with the file.
@@ -60,6 +60,10 @@ The last.
   watcher thread meets for the first time, or one above the root, still holds
   up the events, because the rules are needed to go on. A full walk hangs as
   before.
+- One thread serves all git directories. While it hangs with one, edits of the
+  other `exclude` files that it watches are not noticed, and neither are
+  incomplete `.git`s that become complete, those in the project included. It
+  catches up when the disk answers.
 - A git directory outside the project or in `.git/modules` that is replaced as a
   whole, by renaming it or a directory above it, is noticed at the next full
   walk.

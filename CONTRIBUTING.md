@@ -153,14 +153,14 @@ Versions follow ADR 0026: between releases three places carry the same
 The test `quarry-test-module-versions-agree` checks that they agree.
 
 1. On a branch, set all three to the release version, for example
-   `0.2.0`, run `cargo build` to update `Cargo.lock`, and merge the pull
-   request.
+   `0.3.0`, run `cargo build` to update `Cargo.lock`, update the versions
+   in the README ("Status" and the pinned tag), and merge the pull request.
 2. Tag the merge commit and push the tag:
 
    ```sh
    git switch master && git pull --ff-only
-   git tag v0.2.0
-   git push origin v0.2.0
+   git tag v0.3.0
+   git push origin v0.3.0
    ```
 
    Use a lightweight tag: the README tells Doom users to pin the commit
@@ -172,7 +172,7 @@ The test `quarry-test-module-versions-agree` checks that they agree.
    `0.4.0-snapshot`, and merge it.
 
 If a platform's tests fail, nothing is published. Fix the cause, delete
-the tag (`git push origin :v0.2.0`, `git tag -d v0.2.0`) and tag again.
+the tag (`git push origin :v0.3.0`, `git tag -d v0.3.0`) and tag again.
 
 ## CI
 

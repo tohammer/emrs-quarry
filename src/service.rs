@@ -2629,6 +2629,217 @@ mod tests {
         }
     }
 
+    /// The path that a watched `info` has in the end.
+    fn wait_watched_infos(root: &Path, infos: &[&Path], what: &str) {
+        let want: BTreeSet<PathBuf> = infos.iter().map(|info| info.canonicalize().unwrap()).collect();
+        eventually(&format!("{what}: only {want:?} is watched"), || watch_hook::watched_infos(root) == want);
+    }
+
+    /// The main repository is renamed and the worktree repaired, and another repository takes its old place. Whether the
+    /// new name sorts before the old one must not matter.
+    #[test]
+    fn watch_exclude_of_a_renamed_repository() {
+        for name in ["alpha", "zeta"] {
+            let (t, r) = project(&["one/a.ex", "two/b.ex"]);
+            let (main, renamed) = (t.path().join("main"), t.path().join(name));
+            let info = link_worktree(&main, &r.join("one"));
+            let mut host = started(&r);
+            assert_exclude_followed(&mut host, &info, "one/a.ex", name);
+            // Else a walk can find the worktree without a repository, which ends the watch.
+            settle(&mut host);
+            std::fs::rename(&main, &renamed).unwrap();
+            // As `git worktree repair`.
+            let info = link_worktree(&renamed, &r.join("one"));
+            settle(&mut host);
+            // By its present path, which is what counts on macOS.
+            assert_eq!(watch_hook::watched_infos(&r), BTreeSet::from([info.canonicalize().unwrap()]));
+            assert_exclude_followed(&mut host, &info, "one/a.ex", &format!("{name}, repaired"));
+            let other = link_worktree(&main, &r.join("two"));
+            settle(&mut host);
+            assert_exclude_followed(&mut host, &info, "one/a.ex", &format!("{name}, beside another one"));
+            assert_exclude_followed(&mut host, &other, "two/b.ex", &format!("{name}, the other one"));
+            wait_watched_infos(&r, &[&info, &other], name);
+        }
+    }
+
+    /// The watcher thread reads the rules of a new worktree first, while a walk runs that finds others.
+    #[test]
+    fn watch_exclude_changed_after_the_watcher_read_it() {
+        let (t, r) = project(&["keep"]);
+        let r = r.canonicalize().unwrap();
+        write(t.path(), "wt/a/x.ex");
+        let info = link_worktree(&t.path().join("main"), &t.path().join("wt"));
+        let mut host = started(&r);
+        // Not watched before the end, so no event tells of the change.
+        watch_hook::hang(&r, Point::GitInfo);
+        watch_hook::hang(&r, Point::IgnoreFiles);
+        let rescan = host.begin_stream(Request::Rescan).unwrap();
+        watch_hook::wait_hung(&r, Point::IgnoreFiles);
+        std::fs::rename(t.path().join("wt"), r.join("wt")).unwrap();
+        wait_paths(&mut host, &["keep", "wt/.git", "wt/a/x.ex"]);
+        std::fs::write(info.join("exclude"), "*.ex\n").unwrap();
+        watch_hook::answer(&r, Point::IgnoreFiles);
+        assert_eq!(host.finish_stream::<usize>(rescan).status, StreamEnd::Done);
+        watch_hook::answer(&r, Point::GitInfo);
+        wait_paths(&mut host, &["keep", "wt/.git"]);
+    }
+
+    /// Starts an instance on a project with the linked worktrees `one` and `two` of different repositories. The second
+    /// `exclude` can also be written at the returned path, a hard link, of which there is no event.
+    #[cfg(target_os = "linux")]
+    fn started_with_a_silent_exclude() -> (TempDir, PathBuf, Host<IndexService>, PathBuf) {
+        let (t, r) = project(&["one/a.ex", "two/b.ex"]);
+        let one = link_worktree(&t.path().join("main1"), &r.join("one"));
+        let two = link_worktree(&t.path().join("main2"), &r.join("two"));
+        std::fs::write(two.join("exclude"), "").unwrap();
+        let silent = t.path().join("silent");
+        std::fs::hard_link(two.join("exclude"), &silent).unwrap();
+        let mut host = started(&r);
+        wait_watched_infos(&r, &[&one, &two], "at first");
+        std::fs::write(&silent, "*.ex\n").unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(view_paths(&mut host).contains("two/b.ex"));
+        assert_eq!(status(&mut host).walks, 1);
+        (t, r, host, silent)
+    }
+
+    /// Lost events of the backend for the `info` directories: they are watched again and compared with the rules.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn watch_exclude_after_lost_events() {
+        let (t, r, mut host, _) = started_with_a_silent_exclude();
+        watch_hook::lose_git_events(&r);
+        wait_listed(&mut host, "two/b.ex", false, "lost events");
+        let two = t.path().join("main2/.git/info");
+        assert_exclude_followed_from_hidden(&mut host, &two, "two/b.ex", "lost events");
+    }
+
+    /// As [`assert_exclude_followed`], when the rule is there already.
+    #[cfg(target_os = "linux")]
+    fn assert_exclude_followed_from_hidden(host: &mut Host<IndexService>, info: &Path, path: &str, what: &str) {
+        std::fs::remove_file(info.join("exclude")).unwrap();
+        assert_exclude_followed(host, info, path, what);
+    }
+
+    /// On macOS the end of one watch interrupts the others, so they are compared with the rules then.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn watch_exclude_when_another_watch_ends() {
+        let (t, r, mut host, _) = started_with_a_silent_exclude();
+        // No walk follows from this.
+        std::fs::rename(r.join("one"), t.path().join("one")).unwrap();
+        wait_listed(&mut host, "two/b.ex", false, "another watch ended");
+        // The `info` itself goes.
+        let (t, r, mut host, _) = started_with_a_silent_exclude();
+        std::fs::remove_dir_all(t.path().join("main1/.git/info")).unwrap();
+        wait_listed(&mut host, "two/b.ex", false, "another info is gone");
+        drop((r, host));
+    }
+
+    /// A directory with a `.git` file leaves the project, and another one takes its name; no walk follows from either.
+    #[test]
+    fn watch_exclude_of_a_directory_that_leaves() {
+        let (t, r) = project(&["sub/x.ex"]);
+        let one = link_worktree(&t.path().join("main1"), &r.join("sub"));
+        write(&t.path().join("next"), "y.ex");
+        let two = link_worktree(&t.path().join("main2"), &t.path().join("next"));
+        std::fs::write(two.join("exclude"), "*.ex\n").unwrap();
+        let mut host = started(&r);
+        wait_watched_infos(&r, &[&one], "at first");
+        std::fs::rename(r.join("sub"), t.path().join("away")).unwrap();
+        wait_paths(&mut host, &[]);
+        wait_watched_infos(&r, &[], "gone");
+        std::fs::rename(t.path().join("next"), r.join("sub")).unwrap();
+        wait_paths(&mut host, &["sub/.git"]);
+        wait_watched_infos(&r, &[&two], "another one");
+        assert_eq!(status(&mut host).walks, 1);
+    }
+
+    /// Waits until what happened before is likely to have been handled, whatever is put off included.
+    fn settle(host: &mut Host<IndexService>) {
+        std::thread::sleep(Duration::from_millis(1200));
+        wait_idle(host);
+    }
+
+    /// Runs `change` and checks how many walks follow, also later.
+    fn assert_walks(host: &mut Host<IndexService>, walks: u64, what: &str, change: impl FnOnce()) {
+        wait_idle(host);
+        let before = status(host).walks;
+        change();
+        if walks > 0 {
+            eventually(&format!("{what}: a walk"), || status(host).walks > before);
+        }
+        settle(host);
+        assert_eq!(status(host).walks, before + walks, "{what}");
+    }
+
+    /// A change of the rules is one walk, also when the watcher thread has used the old ones.
+    #[test]
+    fn watch_exclude_changed_walks_once() {
+        let (_t, r, info) = worktree_project(&["a.ex"]);
+        let mut host = started(&r);
+        wait_watched_infos(&r, &[&info], "at first");
+        for (i, text) in ["*.ex\n", "*.zz\n"].into_iter().enumerate() {
+            write(&r, &format!("new{i}"));
+            wait_listed(&mut host, &format!("new{i}"), true, "before");
+            std::fs::write(info.join("exclude.new"), text).unwrap();
+            assert_walks(&mut host, 1, text, || {
+                std::fs::rename(info.join("exclude.new"), info.join("exclude")).unwrap();
+            });
+        }
+    }
+
+    /// An ignore file or a `.git` that goes at once, after a walk has read it: the debouncer drops both events.
+    #[test]
+    fn watch_short_lived_rules_during_walk() {
+        for (recursive, git) in [(false, false), (false, true), (true, false), (true, true)] {
+            let what = format!("recursive {recursive}, git {git}");
+            let (t, r) = project(&["sub/a.ex", "b"]);
+            let main = t.path().join("main");
+            // Prepared, since it has to be quick.
+            let info = link_worktree(&main, &t.path().join("prepared/sub"));
+            std::fs::write(info.join("exclude"), "*.ex\n").unwrap();
+            std::fs::write(t.path().join("ignore"), "*.ex\n").unwrap();
+            let (from, name) = if git { ("prepared/sub/.git", "sub/.git") } else { ("ignore", "sub/.gitignore") };
+            let probe = hook::install(&r);
+            let mut host = started_in_mode(&r, recursive);
+            probe.hold();
+            std::fs::copy(t.path().join(from), r.join(name)).unwrap();
+            let rescan = host.begin_stream(Request::Rescan).unwrap();
+            assert!(probe.wait_reached(2));
+            std::fs::remove_file(r.join(name)).unwrap();
+            probe.release();
+            assert_eq!(host.finish_stream::<usize>(rescan).status, StreamEnd::Done);
+            eventually(&what, || view_paths(&mut host) == set(&["b", "sub/a.ex"]) && !status(&mut host).indexing);
+            settle(&mut host);
+            assert_eq!(view_paths(&mut host), set(&["b", "sub/a.ex"]), "{what}");
+        }
+    }
+
+    /// The removal of an ignore file is one walk, though it is told twice; a save by rename too; and git's lock files and
+    /// the removal of a directory that was never listed are none.
+    #[test]
+    fn watch_removed_rules_walk_once() {
+        for recursive in [false, true] {
+            let t = tree(&["a", "sub/b", ".git/HEAD", ".git/info/exclude", "build/c"]);
+            let r = t.path();
+            std::fs::write(r.join(".gitignore"), "build/\n").unwrap();
+            write(r, "sub/.gitignore");
+            let mut host = started_in_mode(r, recursive);
+            let what = |step: &str| format!("{step}, recursive {recursive}");
+            assert_walks(&mut host, 1, &what("removed"), || std::fs::remove_file(r.join("sub/.gitignore")).unwrap());
+            std::fs::write(r.join("new"), "*.zz\nbuild/\n").unwrap();
+            assert_walks(&mut host, 1, &what("saved"), || rename(r, "new", ".gitignore"));
+            assert_walks(&mut host, 1, &what("exclude"), || std::fs::remove_file(r.join(".git/info/exclude")).unwrap());
+            assert_walks(&mut host, 0, &what("locks"), || {
+                for lock in [".git/index.lock", ".git/HEAD.lock", ".git/info/exclude.lock", "build/.gitignore"] {
+                    write(r, lock);
+                    std::fs::remove_file(r.join(lock)).unwrap();
+                }
+            });
+        }
+    }
+
     /// The root is replaced by another worktree.
     #[test]
     fn watch_exclude_of_a_replaced_root() {
