@@ -36,8 +36,12 @@ The second, with one thread per instance.
   known directories only, it looks at itself, after changes as before. It
   finds out by reading the links one after another, which touches only the
   project's disk. All others *lead outside* and are left to the thread
-  `quarry-links`. The sorting is redone when a known directory was forgotten
-  or a link was met.
+  `quarry-links`. Every such look sorts all links anew: a link can have been
+  replaced by one that leads outside, or to one, before the event comes, so
+  what it was does not say that it can be followed. After a full walk there is
+  a look too, because the walk can end the watching of a directory. Between two
+  looks requests go by the last sorting. Links that a walk met for the first
+  time are not looked at for requests before the look after that walk.
 - A request asks for a look at the links that lead outside. There is one at
   most every 500 ms, and after each the thread rests 20 times as long as it
   was busy. A request that is too early makes a look due, so the last change
@@ -50,7 +54,10 @@ The second, with one thread per instance.
   the link was met again since, the finding is dropped.
 - The changes reach the service as messages, like all others. They are behind
   the request that waited, so the service puts the request behind them instead
-  of applying them out of order.
+  of applying them out of order. Each such request has a message of its own,
+  because other changes can come between two of them.
+- While the thread hangs, at most one message about changes in the project and
+  one about new links wait for it, however much changes.
 - Targets that the thread waited for more than 200 ms come last in the next
   look, and that time does not count for the rest.
 
@@ -66,6 +73,10 @@ The second, with one thread per instance.
   index of 10,000 files and 0, 1,000 or 10,000 links has the same p50, p95 and
   p99 as before, within the noise. From about 7,000 links on, requests do not
   wait for the look, and a change is in the answer to a later one.
+- To sort 10,000 links and look at the targets inside takes the watcher thread
+  60 to 80 ms (busy laptop), after which it rests 20 times as long. Requests do
+  not wait for it: with 10,000 links that all stay inside, the slowest request
+  in the 1.7 seconds after a new link took 0.5 to 2 ms (medians of 12 links).
 - While a target hangs, one thread does, however many requests come, and the
   first request waits 200 ms. No link that leads outside is followed until the
   disk answers, also none to another disk: the thread that would look at them

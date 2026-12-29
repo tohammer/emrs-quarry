@@ -156,15 +156,17 @@ exist yet. A repository that never gets an `info` directory costs a few
 
 A symbolic link to a file is an entry, but a change of its target makes no
 event at the link. The watcher keeps the set of links and looks at them
-100 ms after any change. After a look it rests 20 times as long as
+100 ms after any change or full walk. After a look it rests 20 times as long as
 the look took, so that a tree with many links costs at most a twentieth
 of a core while files keep changing.
 
 A target that is not watched (outside the root, in an ignored directory,
 or behind a linked one) makes no event at all, and its disk can be another
-one, which can hang. Such links "lead outside"; the watcher finds out which
-do by following each link itself, through known directories only. The rest
-is left to `quarry-links` (ADR 0031):
+one, which can hang. Such links "lead outside". At every look the
+watcher finds out anew which do, by reading each link itself and going on
+through known directories only. It never follows a link blindly: the link can
+have been replaced, and the event of that not have come yet. Those that lead
+outside are left to `quarry-links` (ADR 0031):
 
 - It looks at these links after a change too, and when a request from Emacs
   asks for it, but for requests at most every 500 ms and with the same rest.
@@ -180,7 +182,8 @@ is left to `quarry-links` (ADR 0031):
   while the root is pending), and drops those about a link that an event or
   a walk met again meanwhile. So all changes to the index have one order.
 - The changes are messages behind the request in the mailbox. The request is
-  therefore put behind them (`AnswerLate`), with those that came after it.
+  therefore put behind them (`AnswerLate`), and so are those that came after
+  it, each with a message of its own.
 - While a target hangs, `quarry-links` hangs, and links that lead outside are
   not followed, on whatever disk. What it found before that is used at the
   next request. Links that took more than 200 ms are looked at last the next

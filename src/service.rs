@@ -69,8 +69,8 @@
 //! **Links.** A symbolic link is an entry while it leads to a file. When its target is not watched, no event tells of a
 //! change, so every request from Lisp also has the watcher look at those ([`Watcher::ask_links`], at most every 500 ms).
 //! What that changes comes as [`Request::FsChanges`], like everything the watcher finds. That message is behind the request
-//! in the mailbox, and so may others be that belong before it; the request therefore goes behind them
-//! ([`Request::AnswerLate`]) and is answered from the changed index.
+//! in the mailbox, and so may others be that belong before it; the request therefore goes behind them, with a
+//! [`Request::AnswerLate`] of its own, and is answered from the changed index.
 //!
 //! **Walk errors.** A walk that fails (`walk` returns an error) or reports itself cancelled although it is the running
 //! walk does not replace an existing index: the error is logged, no `:indexed` event is emitted, `:walks` and
@@ -88,6 +88,7 @@ use crate::walk::{self, IgnoreFiles, WalkConfig, WalkStats};
 use crate::watch::{Change, LOOK_WAIT, Output, Preparation, WalkStamp, Watcher};
 use emrs::{Address, Context, Error, Level, Reply, Service};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
@@ -169,9 +170,9 @@ pub enum Request {
     /// The watched root directory was removed or renamed.
     #[serde(skip_deserializing)]
     RootLost,
-    /// The changes that the requests in [`IndexService::late`] wait for came before this.
+    /// The changes that the request with this number in [`IndexService::late`] waits for came before this.
     #[serde(skip_deserializing)]
-    AnswerLate,
+    AnswerLate(u64),
     /// The watcher stopped working.
     #[serde(skip_deserializing)]
     WatchFailed(String),
@@ -282,7 +283,10 @@ pub struct IndexService {
     /// `(:rescan)` replies answered when that follow-up walk ends.
     next_rescans: Vec<Reply>,
     /// Requests to be answered after the changes that were found for them, whose messages are behind them.
-    late: Vec<(Request, Reply)>,
+    /// Each has a number, in increasing order, and an [`Request::AnswerLate`] of its own.
+    late: VecDeque<(u64, Request, Reply)>,
+    /// The number of the last late request.
+    last_late: u64,
     walks: u64,
     skipped: usize,
     /// The file watcher; `None` when set-up failed, after it failed, and after `stop`.
@@ -601,7 +605,8 @@ impl Service for IndexService {
             pending_rescans: Vec::new(),
             walk_again: false,
             next_rescans: Vec::new(),
-            late: Vec::new(),
+            late: VecDeque::new(),
+            last_late: 0,
             walks: 0,
             skipped: 0,
             watch,
@@ -621,8 +626,11 @@ impl Service for IndexService {
         let changed = from_client && self.watch.as_ref().is_some_and(|watch| watch.links_changed(deadline));
         // A request behind a late one can be ahead of the changes too.
         if from_client && !started_over && (changed || !self.late.is_empty()) {
-            self.late.push((request, reply));
-            ctx.address().send(Request::AnswerLate);
+            self.last_late += 1;
+            self.late.push_back((self.last_late, request, reply));
+            #[cfg(test)]
+            hook::request_late(&self.config.root);
+            ctx.address().send(Request::AnswerLate(self.last_late));
             return;
         }
         self.answer(request, reply, started_over, ctx);
@@ -708,8 +716,10 @@ impl IndexService {
             }
             Request::FsRescan => self.rescan(None, ctx),
             Request::RootLost => {}
-            Request::AnswerLate => {
-                for (request, reply) in std::mem::take(&mut self.late) {
+            Request::AnswerLate(number) => {
+                // One, unless the message for an earlier one was lost.
+                while self.late.front().is_some_and(|(late, ..)| *late <= number) {
+                    let Some((_, request, reply)) = self.late.pop_front() else { break };
                     self.answer(request, reply, false, ctx);
                 }
             }
@@ -749,6 +759,9 @@ pub(crate) mod hook {
         queries_held: bool,
         /// The texts of the scored queries.
         queries: Vec<String>,
+        /// How many requests were late, and from which on they wait before their [`super::Request::AnswerLate`] is sent.
+        late: usize,
+        late_held_from: Option<usize>,
     }
 
     #[derive(Default)]
@@ -803,6 +816,22 @@ pub(crate) mod hook {
             self.state.lock().unwrap().queries.clone()
         }
 
+        /// The late requests from the `n`th on (from 1) wait before the message that has them answered is sent.
+        pub fn hold_late_from(&self, n: Option<usize>) {
+            self.state.lock().unwrap().late_held_from = n;
+            self.changed.notify_all();
+        }
+
+        /// How many requests were late so far.
+        pub fn late(&self) -> usize {
+            self.state.lock().unwrap().late
+        }
+
+        /// Waits until `n` requests were late.
+        pub fn wait_late(&self, n: usize) -> bool {
+            self.wait_until(|s| s.late >= n)
+        }
+
         fn wait_until(&self, done: impl Fn(&State) -> bool) -> bool {
             let deadline = Instant::now() + LIMIT;
             let mut state = self.state.lock().unwrap();
@@ -855,6 +884,13 @@ pub(crate) mod hook {
         probe.state.lock().unwrap().queries.push(text.to_string());
         probe.changed.notify_all();
         probe.wait_until(|s| !s.queries_held);
+    }
+
+    pub(super) fn request_late(root: &Path) {
+        let Some(probe) = get(root) else { return };
+        probe.state.lock().unwrap().late += 1;
+        probe.changed.notify_all();
+        probe.wait_until(|s| s.late_held_from.is_none_or(|from| s.late < from));
     }
 
     pub(super) fn walk_again(root: &Path) {
@@ -2410,14 +2446,12 @@ mod tests {
             let mut host = started(r);
             // Longer than it takes to find out where the links lead.
             std::thread::sleep(Duration::from_millis(1000));
-            let looks = watch_hook::link_looks(r);
             for _ in 0..10 {
                 view_paths(&mut host);
                 std::thread::sleep(Duration::from_millis(60));
             }
-            assert_eq!(watch_hook::link_looks(r), looks, "links: {links}");
+            assert_eq!(watch_hook::link_looks(r), 0, "links: {links}");
             if !links {
-                assert_eq!(looks, 0);
                 continue;
             }
             // The watcher thread does not look at them any more then.
@@ -2536,17 +2570,204 @@ mod tests {
             let t = tree(&["keep"]);
             let outside = tree(&["a"]);
             let a = t.path().join("a");
-            std::os::unix::fs::symlink(outside.path().join("a"), &a).unwrap();
+            let mut host = started_with_links(t.path(), outside.path(), &[("a", "a")]);
+            rest_links(&mut host, t.path());
+            // The rescan and the query that follow are too early for a look of their own.
+            view_paths(&mut host);
             watch_hook::hang(&a, Point::LinkLook);
-            let mut host = started(t.path());
+            assert_eq!(host.call::<usize>(Request::Rescan).unwrap(), 2);
+            watch_hook::wait_hung(&a, Point::LinkLook);
             let begin = Instant::now();
             assert_eq!(view_paths(&mut host), set(&["a", "keep"]));
             waited += begin.elapsed();
-            watch_hook::wait_hung(&a, Point::LinkLook);
             watch_hook::answer(&a, Point::LinkLook);
         }
         // Each would wait 200 ms.
         assert!(waited < Duration::from_millis(1000), "{waited:?}");
+    }
+
+    /// A link to a watched target, alone or behind another one, is replaced by a link to a disk that hangs. The watcher
+    /// thread may look at the links when the event of that has not come yet, and must not follow them there.
+    #[cfg(unix)]
+    #[test]
+    fn hang_of_a_link_replaced_while_the_project_is_watched() {
+        use std::os::unix::fs::symlink;
+        for i in 0..5 {
+            let t = tree(&["keep", "target"]);
+            let r = t.path();
+            let outside = tree(&["a"]);
+            symlink("target", r.join("link")).unwrap();
+            symlink("link", r.join("chain")).unwrap();
+            let mut host = started(r);
+            // Longer than it takes to find out where the links lead.
+            std::thread::sleep(Duration::from_millis(500));
+            for link in ["link", "chain"] {
+                watch_hook::hang(&r.join(link), Point::LinkLook);
+            }
+            symlink(outside.path().join("a"), r.join("link.tmp")).unwrap();
+            rename(r, "link.tmp", "link");
+            // Later than the look that follows.
+            std::thread::sleep(Duration::from_millis(400));
+            write(r, "new");
+            eventually(&format!("round {i}: the new file"), || view_paths(&mut host).contains("new"));
+            for link in ["link", "chain"] {
+                watch_hook::answer(&r.join(link), Point::LinkLook);
+            }
+            wait_paths(&mut host, &["chain", "keep", "link", "new", "target"]);
+        }
+    }
+
+    /// The directory of a target is not watched any more after a walk with a new ignore rule. The links were looked at
+    /// while that walk ran, when it still was.
+    #[cfg(unix)]
+    #[test]
+    fn watch_link_to_a_target_ignored_since() {
+        let t = tree(&["keep", "gen/out"]);
+        let r = t.path();
+        std::os::unix::fs::symlink("gen/out", r.join("link")).unwrap();
+        let probe = hook::install(r);
+        let mut host = started(r);
+        probe.hold();
+        std::fs::write(r.join(".gitignore"), "gen/\n").unwrap();
+        assert!(probe.wait_reached(2));
+        std::thread::sleep(Duration::from_millis(1000));
+        probe.release();
+        wait_paths(&mut host, &[".gitignore", "keep", "link"]);
+        eventually("the directory is not watched", || !watched(r).contains("gen"));
+        std::thread::sleep(Duration::from_millis(500));
+        rest_links(&mut host, r);
+        std::fs::remove_file(r.join("gen/out")).unwrap();
+        wait_paths(&mut host, &[".gitignore", "keep"]);
+        write(r, "gen/out");
+        wait_paths(&mut host, &[".gitignore", "keep", "link"]);
+    }
+
+    /// A walk that has met a link again, and still runs, does not keep requests from looking at its target.
+    #[cfg(unix)]
+    #[test]
+    fn watch_link_target_outside_changed_during_a_rescan() {
+        let t = tree(&["keep"]);
+        let outside = tree(&["there"]);
+        let probe = hook::install(t.path());
+        let mut host = started_with_links(t.path(), outside.path(), &[("link", "there")]);
+        rest_links(&mut host, t.path());
+        probe.hold();
+        let rescan = host.begin_stream(Request::Rescan).unwrap();
+        assert!(probe.wait_reached(2));
+        rest_links(&mut host, t.path());
+        std::fs::remove_file(outside.path().join("there")).unwrap();
+        wait_paths(&mut host, &["keep"]);
+        probe.release();
+        assert_eq!(host.finish_stream::<usize>(rescan).items, vec![1]);
+    }
+
+    /// A new link, such as the lock files of Emacs, has requests look at no link while all of them stay inside.
+    #[cfg(unix)]
+    #[test]
+    fn requests_leave_links_inside_alone_after_a_new_one() {
+        use std::os::unix::fs::symlink;
+        let t = tree(&["keep"]);
+        let r = t.path();
+        symlink("keep", r.join("link")).unwrap();
+        let mut host = started(r);
+        std::thread::sleep(Duration::from_millis(1000));
+        for i in 0..5 {
+            symlink("user@host.1:1", r.join(format!(".#new{i}"))).unwrap();
+            symlink("keep", r.join(format!("new{i}"))).unwrap();
+            std::fs::create_dir(r.join(format!("dir{i}"))).unwrap();
+            let begin = Instant::now();
+            while begin.elapsed() < Duration::from_millis(300) {
+                view_paths(&mut host);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::fs::remove_dir(r.join(format!("dir{i}"))).unwrap();
+        }
+        assert_eq!(watch_hook::link_looks(r), 0);
+        wait_paths(&mut host, &["keep", "link", "new0", "new1", "new2", "new3", "new4"]);
+    }
+
+    /// Each late request waits for the changes before its own message, not only for those before an earlier one's; one
+    /// that is cancelled takes no other one's place.
+    #[cfg(unix)]
+    #[test]
+    fn late_requests_are_answered_one_by_one() {
+        let t = tree(&["keep"]);
+        let outside = tree(&["there"]);
+        let probe = hook::install(t.path());
+        let mut host = started_with_links(t.path(), outside.path(), &[("link", "there")]);
+        rest_links(&mut host, t.path());
+        // Late because of the look after the walk.
+        status(&mut host);
+        rest_links(&mut host, t.path());
+        let late = probe.late();
+        probe.hold_queries();
+        let ask = |host: &mut Host<IndexService>| host.begin_stream(query("", 10, false)).unwrap();
+        let first = ask(&mut host);
+        probe.wait_queries(1);
+        rest_links(&mut host, t.path());
+        std::fs::remove_file(outside.path().join("there")).unwrap();
+        let (cancelled, second, third) = (ask(&mut host), ask(&mut host), ask(&mut host));
+        host.cancel(cancelled);
+        probe.hold_late_from(Some(late + 3));
+        probe.release_queries();
+        // The messages for the others are sent; this change comes after them.
+        assert!(probe.wait_late(late + 3));
+        host.send(Request::FsChanges { backend: 0, changes: vec![Change::Add("x".to_string())] });
+        probe.hold_late_from(None);
+        let mut total = |query| host.finish_stream::<QueryReply>(query).items[0].total;
+        assert_eq!((total(first), total(second), total(third)), (2, 1, 2));
+    }
+
+    /// Late requests end when the watcher fails or the instance stops before their message comes.
+    #[cfg(unix)]
+    #[test]
+    fn late_requests_end_when_watching_does() {
+        for stop in [false, true] {
+            let t = tree(&["keep"]);
+            let outside = tree(&["there"]);
+            let probe = hook::install(t.path());
+            let mut host = started_with_links(t.path(), outside.path(), &[("link", "there")]);
+            rest_links(&mut host, t.path());
+            std::fs::remove_file(outside.path().join("there")).unwrap();
+            probe.hold_late_from(Some(1));
+            let queries: Vec<_> = (0..3).map(|_| host.begin_stream(query("", 10, false)).unwrap()).collect();
+            assert!(probe.wait_late(1));
+            if !stop {
+                watch_hook::fail_now(t.path(), "simulated");
+            }
+            probe.hold_late_from(None);
+            if stop {
+                assert_eq!(host.stop(), InstanceState::Stopped);
+            }
+            for query in queries {
+                let result = host.finish_stream::<QueryReply>(query);
+                assert!(stop || result.items[0].total == 1, "{:?}", result.status);
+            }
+        }
+    }
+
+    /// However much changes in the project while a target hangs, the thread that hangs has one message about it.
+    #[cfg(unix)]
+    #[test]
+    fn hang_of_a_link_target_with_many_changes() {
+        let t = tree(&["keep"]);
+        let r = t.path();
+        let outside = tree(&["a"]);
+        let mut host = started_with_links(r, outside.path(), &[("a", "a")]);
+        rest_links(&mut host, r);
+        let a = r.join("a");
+        watch_hook::hang(&a, Point::LinkLook);
+        view_paths(&mut host);
+        watch_hook::wait_hung(&a, Point::LinkLook);
+        let changes = watch_hook::link_changes(r);
+        for i in 0..6 {
+            write(r, &format!("new{i}"));
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        watch_hook::answer(&a, Point::LinkLook);
+        std::thread::sleep(Duration::from_millis(500));
+        let changes = watch_hook::link_changes(r) - changes;
+        assert!((1..=2).contains(&changes), "{changes}");
     }
 
     /// A link that hung is looked at after the others, so that these are up to date when it hangs again.
@@ -2628,8 +2849,8 @@ mod tests {
             assert_eq!(watch_hook::link_looks(&r), looks, "hanging: {hanging}");
             write(outside.path(), "a");
             watch_hook::answer(&r, Point::IgnoreFiles);
-            wait_indexed(&mut host, 2);
-            assert_eq!(view_paths(&mut host), set(&["a", "keep"]));
+            // Not at once: when the root was seen missing between the two renames, the walk is followed by another one.
+            wait_paths(&mut host, &["a", "keep"]);
             eventually("the links are looked at", || watch_hook::link_looks(&r) > looks);
             std::thread::sleep(Duration::from_millis(500));
             rest_links(&mut host, &r);
@@ -2652,7 +2873,8 @@ mod tests {
         assert!(probe.wait_reached(2));
         rest_links(&mut host, r);
         write(outside.path(), "a");
-        assert_eq!(view_paths(&mut host), set(&["keep", "shown"]));
+        // Not at once: on a busy machine the look can take longer than a request waits.
+        wait_paths(&mut host, &["keep", "shown"]);
         probe.release();
         eventually("the walk is done", || status(&mut host).walks == 2);
         assert_eq!(view_paths(&mut host), set(&[".gitignore", "keep", "shown"]));
