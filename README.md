@@ -395,8 +395,9 @@ Compared with `project-files`:
   For a project that they ignore completely, such as one in `build/`,
   those above the (innermost) ignored directory do not apply.
 - In a linked worktree or a submodule the `info/exclude` of its git
-  directory applies. That file is not watched: after changing it, or an
-  ignore file above the root, run `quarry-rescan`.
+  directory applies, and a change to it too.
+- Ignore files above the root are not watched: after changing one, run
+  `quarry-rescan`.
 - `.git`, `.hg`, `.svn` and `.jj` are never walked.
 - Symbolic links to directories are not followed. When the file that a link
   leads to appears or goes, the link does too, also when the file is outside

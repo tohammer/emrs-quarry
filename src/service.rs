@@ -2207,10 +2207,446 @@ mod tests {
         // Events are handled in order.
         write(&r, "d/marker");
         wait_paths(&mut host, &[".git", "a", "d/marker"]);
-        // The file lies outside the root, so its change takes effect at the next walk.
+        // The file lies outside the root, but is watched too.
         std::fs::write(main.join(".git/info/exclude"), "a\n").unwrap();
-        assert_eq!(host.call::<usize>(Request::Rescan).unwrap(), 5);
-        assert_eq!(view_paths(&mut host), set(&[".git", "d/marker", "d/new.ex", "new.ex", "old.ex"]));
+        wait_paths(&mut host, &[".git", "d/marker", "d/new.ex", "new.ex", "old.ex"]);
+    }
+
+    /// Makes `dir` a linked worktree of the repository `main`, as `git worktree add` does; returns the `info` that applies.
+    fn link_worktree(main: &Path, dir: &Path) -> PathBuf {
+        let git = main.join(".git");
+        let own = git.join("worktrees").join(dir.file_name().unwrap());
+        for file in [git.join("HEAD"), own.join("HEAD"), git.join("info/attributes")] {
+            write(file.parent().unwrap(), file.file_name().unwrap().to_str().unwrap());
+        }
+        std::fs::write(own.join("commondir"), "../..\n").unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(".git"), format!("gitdir: {}\n", own.display())).unwrap();
+        git.join("info")
+    }
+
+    /// Makes `<top>/<name>` a submodule of the repository `top`, as git does; returns the `info` that applies.
+    fn add_submodule(top: &Path, name: &str) -> PathBuf {
+        let own = top.join(".git/modules").join(name);
+        for file in [".git/HEAD".to_string(), format!(".git/modules/{name}/HEAD")] {
+            write(top, &file);
+        }
+        std::fs::create_dir_all(own.join("info")).unwrap();
+        std::fs::create_dir_all(top.join(name)).unwrap();
+        std::fs::write(top.join(name).join(".git"), format!("gitdir: ../.git/modules/{name}\n")).unwrap();
+        own.join("info")
+    }
+
+    /// The file `path` is listed, or no longer.
+    fn wait_listed(host: &mut Host<IndexService>, path: &str, listed: bool, what: &str) {
+        eventually(&format!("{what}: {path} listed: {listed}"), || view_paths(host).contains(path) == listed);
+    }
+
+    /// A rule for `*.ex` in `<info>/exclude` hides `path` while it is there, however the file is written.
+    fn assert_exclude_followed(host: &mut Host<IndexService>, info: &Path, path: &str, what: &str) {
+        let exclude = info.join("exclude");
+        wait_listed(host, path, true, what);
+        std::fs::write(&exclude, "*.ex\n").unwrap();
+        wait_listed(host, path, false, &format!("{what}: written"));
+        // As an editor that saves through another file.
+        std::fs::write(info.join("exclude.new"), "# nothing\n").unwrap();
+        std::fs::rename(info.join("exclude.new"), &exclude).unwrap();
+        wait_listed(host, path, true, &format!("{what}: replaced"));
+        std::fs::write(&exclude, "*.ex\n").unwrap();
+        wait_listed(host, path, false, &format!("{what}: written again"));
+        std::fs::remove_file(&exclude).unwrap();
+        wait_listed(host, path, true, &format!("{what}: deleted"));
+    }
+
+    fn wait_idle(host: &mut Host<IndexService>) {
+        eventually("the walks are done", || !status(host).indexing);
+    }
+
+    fn started_in_mode(root: &Path, recursive: bool) -> Host<IndexService> {
+        if recursive {
+            watch_hook::recursive(root);
+        }
+        started(root)
+    }
+
+    /// The `info/exclude` that a `.git` file leads to is followed like that of a normal repository; nothing else of the
+    /// git directory matters, and nothing of it is listed.
+    #[test]
+    fn watch_exclude_of_git_files() {
+        for recursive in [false, true] {
+            for layout in ["worktree", "worktree below", "submodule"] {
+                let what = format!("{layout}, recursive {recursive}");
+                let (t, r) = project(&["x.ex", "sub/y.ex", "sub/deep/z.ex"]);
+                let main = t.path().join("main");
+                let (info, path) = match layout {
+                    "worktree" => (link_worktree(&main, &r), "x.ex"),
+                    "worktree below" => (link_worktree(&main, &r.join("sub")), "sub/y.ex"),
+                    _ => (add_submodule(&r, "sub"), "sub/deep/z.ex"),
+                };
+                let mut host = started_in_mode(&r, recursive);
+                let all = view_paths(&mut host);
+                assert_exclude_followed(&mut host, &info, path, &what);
+                wait_idle(&mut host);
+                let walks = status(&mut host).walks;
+                for file in ["attributes", "exclude.lock", "sub/exclude", "../index"] {
+                    write(&info, file);
+                }
+                std::fs::read(info.join("attributes")).unwrap();
+                write(&r, "marker");
+                wait_listed(&mut host, "marker", true, &what);
+                std::thread::sleep(Duration::from_millis(500));
+                assert_eq!(status(&mut host).walks, walks, "{what}");
+                let mut want = all;
+                want.insert("marker".to_string());
+                assert_eq!(view_paths(&mut host), want, "{what}");
+                assert_exclude_followed(&mut host, &info, path, &what);
+            }
+        }
+    }
+
+    /// Several worktrees of one repository, which is in the project itself or not.
+    #[test]
+    fn watch_exclude_shared_by_git_files() {
+        for (recursive, inside) in [(false, false), (true, false), (false, true), (true, true)] {
+            let what = format!("recursive {recursive}, inside {inside}");
+            let (t, r) = project(&["main/m.ex", "one/a.ex", "two/b.ex"]);
+            let main = if inside { r.join("main") } else { t.path().join("main") };
+            link_worktree(&main, &r.join("one"));
+            let info = link_worktree(&main, &r.join("two"));
+            let mut host = started_in_mode(&r, recursive);
+            assert_exclude_followed(&mut host, &info, "one/a.ex", &what);
+            assert_exclude_followed(&mut host, &info, "two/b.ex", &what);
+            let watched = |want: bool, step: &str| {
+                let want: BTreeSet<PathBuf> = want.then(|| info.canonicalize().unwrap()).into_iter().collect();
+                eventually(&format!("{what}, {step}: only {want:?} is watched"), || {
+                    watch_hook::watched_infos(&r) == want
+                });
+            };
+            watched(!inside, "at first");
+            // The first one goes, then the main checkout is no part of the project any more, and then it is again.
+            std::fs::remove_dir_all(r.join("one")).unwrap();
+            wait_listed(&mut host, "one/a.ex", false, &what);
+            assert_exclude_followed(&mut host, &info, "two/b.ex", &format!("{what}, one is gone"));
+            std::fs::write(r.join(".gitignore"), "/main/\n").unwrap();
+            wait_listed(&mut host, "main/m.ex", false, &what);
+            assert_exclude_followed(&mut host, &info, "two/b.ex", &format!("{what}, main is ignored"));
+            // One recursive watch is on everything in the project.
+            watched(!inside || !recursive, "main is ignored");
+            std::fs::remove_file(r.join(".gitignore")).unwrap();
+            wait_listed(&mut host, "main/m.ex", true, &what);
+            assert_exclude_followed(&mut host, &info, "two/b.ex", &format!("{what}, main is back"));
+            watched(!inside, "main is back");
+            // The last one goes.
+            std::fs::remove_file(r.join("two/.git")).unwrap();
+            watched(false, "two is no worktree");
+            if inside {
+                assert_exclude_followed(&mut host, &info, "main/m.ex", &format!("{what}, no worktree left"));
+            }
+        }
+    }
+
+    /// The git directory of a submodule is a normal directory of the project.
+    #[test]
+    fn watch_exclude_in_a_listed_directory() {
+        for recursive in [false, true] {
+            let (_t, r) = project(&["store/HEAD", "store/info/attributes", "sub/a.ex"]);
+            std::fs::write(r.join("sub/.git"), "gitdir: ../store\n").unwrap();
+            let mut host = started_in_mode(&r, recursive);
+            let what = format!("recursive {recursive}");
+            assert_exclude_followed(&mut host, &r.join("store/info"), "sub/a.ex", &what);
+            std::fs::write(r.join(".gitignore"), "/store/\n").unwrap();
+            wait_listed(&mut host, "store/HEAD", false, &what);
+            assert_exclude_followed(&mut host, &r.join("store/info"), "sub/a.ex", &format!("{what}, ignored"));
+            // Moved with its `info`, and the `.git` file after it.
+            rename(&r, "store", "other");
+            std::fs::write(r.join("sub/.git"), "gitdir: ../other\n").unwrap();
+            wait_listed(&mut host, "other/HEAD", true, &what);
+            assert_exclude_followed(&mut host, &r.join("other/info"), "sub/a.ex", &format!("{what}, moved"));
+        }
+    }
+
+    /// What applies follows the `.git` file: created, edited, replaced, removed, a directory instead, and back.
+    #[test]
+    fn watch_exclude_of_a_changed_git_file() {
+        for (recursive, dir) in [(false, ""), (false, "sub"), (true, ""), (true, "sub")] {
+            let what = |step: &str| format!("{step}, recursive {recursive}, in {dir:?}");
+            let (t, r) = project(&["a.ex", "sub/b.ex"]);
+            let path = if dir.is_empty() { "a.ex" } else { "sub/b.ex" };
+            let top = if dir.is_empty() { r.clone() } else { r.join(dir) };
+            let mut host = started_in_mode(&r, recursive);
+            let one = link_worktree(&t.path().join("one"), &top);
+            assert_exclude_followed(&mut host, &one, path, &what("created"));
+            // Written in place: its name does not change. Both are complete, so nobody looks at the file again and again.
+            let other = t.path().join("other");
+            let two = link_worktree(&t.path().join("two"), &other.join(top.file_name().unwrap()));
+            std::fs::write(two.join("exclude"), "*.ex\n").unwrap();
+            std::fs::copy(other.join(top.file_name().unwrap()).join(".git"), top.join(".git")).unwrap();
+            wait_listed(&mut host, path, false, &what("edited"));
+            std::fs::remove_file(two.join("exclude")).unwrap();
+            assert_exclude_followed(&mut host, &two, path, &what("edited"));
+            wait_idle(&mut host);
+            let walks = status(&mut host).walks;
+            std::fs::write(one.join("exclude"), "*.ex\n").unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!(status(&mut host).walks, walks, "{}", what("the first one"));
+            // Removed: the rule does not apply any more.
+            std::fs::write(two.join("exclude"), "*.ex\n").unwrap();
+            wait_listed(&mut host, path, false, &what("before the removal"));
+            std::fs::remove_file(top.join(".git")).unwrap();
+            wait_listed(&mut host, path, true, &what("removed"));
+            // A repository of its own.
+            for file in ["HEAD", "info/attributes"] {
+                write(&top.join(".git"), file);
+            }
+            assert_exclude_followed(&mut host, &top.join(".git/info"), path, &what("a directory"));
+            std::fs::remove_dir_all(top.join(".git")).unwrap();
+            std::fs::remove_file(one.join("exclude")).unwrap();
+            link_worktree(&t.path().join("one"), &top);
+            assert_exclude_followed(&mut host, &one, path, &what("a file again"));
+        }
+    }
+
+    /// The directory with the `.git` file is renamed, ignored, and moved away.
+    #[test]
+    fn watch_exclude_of_a_moved_git_file() {
+        for recursive in [false, true] {
+            let what = |step: &str| format!("{step}, recursive {recursive}");
+            let (t, r) = project(&["keep", "a/b/x.ex"]);
+            let info = link_worktree(&t.path().join("main"), &r.join("a/b"));
+            let mut host = started_in_mode(&r, recursive);
+            rename(&r, "a", "c");
+            assert_exclude_followed(&mut host, &info, "c/b/x.ex", &what("renamed"));
+            std::fs::write(r.join(".gitignore"), "/c/\n").unwrap();
+            wait_listed(&mut host, "c/b/x.ex", false, &what("ignored"));
+            std::fs::remove_file(r.join(".gitignore")).unwrap();
+            assert_exclude_followed(&mut host, &info, "c/b/x.ex", &what("listed again"));
+            rename(&r, "c", "../away");
+            wait_paths(&mut host, &["keep"]);
+            // Moved in from outside.
+            rename(&r, "../away", "d");
+            assert_exclude_followed(&mut host, &info, "d/b/x.ex", &what("moved in"));
+        }
+    }
+
+    /// The `info` goes, or another one takes its place.
+    #[test]
+    fn watch_exclude_of_a_replaced_info() {
+        for recursive in [false, true] {
+            for submodule in [false, true] {
+                let what = |step: &str| format!("{step}, recursive {recursive}, submodule {submodule}");
+                let (t, r) = project(&["sub/a.ex"]);
+                let info = match submodule {
+                    true => add_submodule(&r, "sub"),
+                    false => link_worktree(&t.path().join("main"), &r.join("sub")),
+                };
+                std::fs::write(info.join("exclude"), "*.ex\n").unwrap();
+                let mut host = started_in_mode(&r, recursive);
+                wait_listed(&mut host, "sub/a.ex", false, &what("at first"));
+                std::thread::sleep(Duration::from_millis(500));
+                let away = info.with_file_name("away");
+                std::fs::rename(&info, &away).unwrap();
+                wait_listed(&mut host, "sub/a.ex", true, &what("renamed"));
+                std::fs::create_dir(&info).unwrap();
+                assert_exclude_followed(&mut host, &info, "sub/a.ex", &what("created"));
+                // At once, so that there is no time without one.
+                std::fs::rename(&info, info.with_file_name("away2")).unwrap();
+                std::fs::rename(&away, &info).unwrap();
+                wait_listed(&mut host, "sub/a.ex", false, &what("replaced"));
+                std::fs::remove_dir_all(&info).unwrap();
+                wait_listed(&mut host, "sub/a.ex", true, &what("deleted"));
+                std::fs::create_dir(&info).unwrap();
+                assert_exclude_followed(&mut host, &info, "sub/a.ex", &what("created again"));
+            }
+        }
+    }
+
+    /// A project whose root is a linked worktree, with the `info` that applies. Hangs go by the canonical path.
+    fn worktree_project(files: &[&str]) -> (TempDir, PathBuf, PathBuf) {
+        let (t, r) = project(files);
+        let info = link_worktree(&t.path().join("main"), &r);
+        let (r, info) = (r.canonicalize().unwrap(), info.canonicalize().unwrap());
+        (t, r, info)
+    }
+
+    /// The `exclude` changes after the walk read it and before it is watched.
+    #[test]
+    fn watch_exclude_changed_before_it_is_watched() {
+        for text in [None, Some("# nothing\n"), Some("*.ex\n")] {
+            let (_t, r, info) = worktree_project(&["a.ex"]);
+            if let Some(text) = text {
+                std::fs::write(info.join("exclude"), text).unwrap();
+            }
+            let hidden = text == Some("*.ex\n");
+            watch_hook::hang(&r, Point::GitInfo);
+            let mut host = started(&r);
+            watch_hook::wait_hung(&r, Point::GitInfo);
+            assert_eq!(view_paths(&mut host).contains("a.ex"), !hidden);
+            match hidden {
+                true => std::fs::remove_file(info.join("exclude")).unwrap(),
+                false => std::fs::write(info.join("exclude"), "*.ex\n").unwrap(),
+            }
+            watch_hook::answer(&r, Point::GitInfo);
+            wait_listed(&mut host, "a.ex", hidden, &format!("{text:?}"));
+            // An `exclude` that did not change starts no walk.
+            wait_idle(&mut host);
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!(status(&mut host).walks, 2, "{text:?}");
+        }
+    }
+
+    /// The disk with the git directory hangs, that of the project does not: requests are answered, events are handled, also
+    /// while a walk hangs, and the instance can be stopped.
+    #[test]
+    fn hang_of_a_git_directory() {
+        let points = [Point::GitInfo, Point::GitFile];
+        for stop in [false, true] {
+            let (_t, r, info) = worktree_project(&["a.ex", "d/b.ex"]);
+            let mut host = started(&r);
+            assert_exclude_followed(&mut host, &info, "a.ex", "before");
+            wait_idle(&mut host);
+            for point in points {
+                watch_hook::hang(&r, point);
+            }
+            // Directories that go have the `info` looked for again.
+            std::fs::remove_dir_all(r.join("d")).unwrap();
+            watch_hook::wait_hung(&r, Point::GitInfo);
+            wait_paths(&mut host, &[".git", "a.ex"]);
+            write(&r, "e/c.ex");
+            wait_paths(&mut host, &[".git", "a.ex", "e/c.ex"]);
+            assert_answers(&mut host, &[".git", "a.ex", "e/c.ex"]);
+            assert!(status(&mut host).watching);
+            let rescan = host.begin_stream(Request::Rescan).unwrap();
+            watch_hook::wait_hung(&r, Point::GitFile);
+            // The rules of the last walk are used.
+            write(&r, "e/f/new");
+            std::fs::remove_file(r.join("a.ex")).unwrap();
+            wait_paths(&mut host, &[".git", "e/c.ex", "e/f/new"]);
+            assert_answers(&mut host, &[".git", "e/c.ex", "e/f/new"]);
+            assert_eq!(points.map(|point| watch_hook::hung(&r, point)), [(1, 1), (1, 1)]);
+            if stop {
+                assert_eq!(host.stop(), InstanceState::Stopped);
+            }
+            for point in points {
+                watch_hook::answer(&r, point);
+            }
+            if stop {
+                eventually("the watcher is gone", || watch_hook::watched(&r).is_none());
+            } else {
+                assert_eq!(host.finish_stream::<usize>(rescan).items, vec![3]);
+                assert_follows(&mut host, &r, &["", "e", "e/f"], "answers again");
+                assert_exclude_followed(&mut host, &info, "e/c.ex", "answers again");
+            }
+        }
+    }
+
+    /// The git directory is looked at again and again because it is not complete, and its disk hangs.
+    #[test]
+    fn hang_of_an_incomplete_git_directory() {
+        let (_t, r, info) = worktree_project(&["a.ex"]);
+        std::fs::remove_dir_all(&info).unwrap();
+        let mut host = started(&r);
+        watch_hook::hang(&r, Point::GitFile);
+        watch_hook::wait_hung(&r, Point::GitFile);
+        write(&r, "d/b");
+        wait_paths(&mut host, &[".git", "a.ex", "d/b"]);
+        assert_answers(&mut host, &[".git", "a.ex", "d/b"]);
+        watch_hook::answer(&r, Point::GitFile);
+        std::fs::create_dir(&info).unwrap();
+        assert_exclude_followed(&mut host, &info, "a.ex", "created");
+    }
+
+    /// Files that appear after a rule was changed and before the walk reads it are handled with the old rules, but do not
+    /// stay in the index.
+    #[test]
+    fn watch_exclude_changed_with_events_before_the_walk() {
+        for below in [false, true] {
+            let (t, r) = project(&["a.ex", "sub/b.ex"]);
+            let r = r.canonicalize().unwrap();
+            let top = if below { r.join("sub") } else { r.clone() };
+            let info = link_worktree(&t.path().join("main"), &top);
+            let mut host = started(&r);
+            let new = if below { "sub/new.ex" } else { "new.ex" };
+            assert_exclude_followed(&mut host, &info, if below { "sub/b.ex" } else { "a.ex" }, "before");
+            wait_idle(&mut host);
+            watch_hook::hang(&top, Point::GitFile);
+            std::fs::write(info.join("exclude"), "*.ex\n").unwrap();
+            watch_hook::wait_hung(&top, Point::GitFile);
+            write(&r, new);
+            wait_listed(&mut host, new, true, "the walk hangs");
+            watch_hook::answer(&top, Point::GitFile);
+            wait_listed(&mut host, new, false, "the walks are done");
+            wait_fresh(&mut host, &r, "at the end");
+        }
+    }
+
+    /// An `info` that cannot be watched does not end the watching of the project; its `exclude` applies at the next walk.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn watch_exclude_that_cannot_be_watched() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_t, r, info) = worktree_project(&["a.ex"]);
+        // Enough to read files in it, not to watch it.
+        std::fs::set_permissions(&info, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let mut host = started(&r);
+        write(&r, "b.ex");
+        wait_paths(&mut host, &[".git", "a.ex", "b.ex"]);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(status(&mut host).watching);
+        // Not for root, who can watch it.
+        if std::fs::read_dir(&info).is_err() {
+            assert_eq!(watch_hook::watched_infos(&r), BTreeSet::new());
+            assert_eq!(status(&mut host).walks, 1);
+        }
+        std::fs::write(info.join("exclude"), "*.ex\n").unwrap();
+        host.call::<usize>(Request::Rescan).unwrap();
+        assert_eq!(view_paths(&mut host), set(&[".git"]));
+        // From the next walk on it can be.
+        std::fs::set_permissions(&info, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_file(info.join("exclude")).unwrap();
+        host.call::<usize>(Request::Rescan).unwrap();
+        assert_exclude_followed(&mut host, &info, "a.ex", "with permission");
+    }
+
+    /// The limits of inotify end the watching, as for any directory.
+    #[test]
+    fn watch_exclude_at_the_limits() {
+        for instances in [false, true] {
+            let (t, r) = project(&["a"]);
+            let mut host = started(&r);
+            match instances {
+                true => watch_hook::fail_backend(&r),
+                false => watch_hook::limit_watches(&r),
+            }
+            write(&r, "b");
+            wait_paths(&mut host, &["a", "b"]);
+            assert!(status(&mut host).watching);
+            link_worktree(&t.path().join("main"), &r);
+            let message = watch_failure(&mut host);
+            let want = if instances { "simulated backend failure" } else { "the file watch limit is reached" };
+            assert!(message.contains(want), "{message}");
+            assert!(!status(&mut host).watching);
+            assert_eq!(host.call::<usize>(Request::Rescan).unwrap(), 3);
+        }
+    }
+
+    /// The root is replaced by another worktree.
+    #[test]
+    fn watch_exclude_of_a_replaced_root() {
+        for recursive in [false, true] {
+            let what = |step: &str| format!("{step}, recursive {recursive}");
+            let (t, r) = project(&["old.ex"]);
+            let one = link_worktree(&t.path().join("one"), &r);
+            let mut host = started_in_mode(&r, recursive);
+            assert_exclude_followed(&mut host, &one, "old.ex", &what("the first root"));
+            std::fs::rename(&r, t.path().join("away")).unwrap();
+            write(&r, "new.ex");
+            let two = link_worktree(&t.path().join("two"), &r);
+            assert_exclude_followed(&mut host, &two, "new.ex", &what("another repository"));
+            std::fs::rename(&r, t.path().join("away2")).unwrap();
+            write(&r, "last.ex");
+            link_worktree(&t.path().join("two"), &r);
+            assert_exclude_followed(&mut host, &two, "last.ex", &what("the same one"));
+        }
     }
 
     /// A symbolic link is an entry while it leads to a file, whatever happens to its target.

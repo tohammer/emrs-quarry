@@ -1,7 +1,8 @@
 # 0029 — Ignore files are read from the top level of the repository downwards
 
 Date: 2026-12-27
-Status: accepted
+Status: accepted; amended by ADR 0032 (the `info/exclude` of linked worktrees and
+submodules is watched)
 
 ## Context
 

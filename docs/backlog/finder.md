@@ -138,8 +138,6 @@ found while fixing.
 - **A full walk hangs with the target of a symbolic link** on a file system
   that does not answer: new ignore rules and `quarry-rescan` wait for it
   (ADRs 0030, 0031).
-- **The exclude file of a linked worktree or submodule is not watched**
-  (`quarry-rescan` applies a change; README).
 - **A hanging file system can still block Emacs itself,** which looks for the
   project of the current directory and visits the chosen file on its own
   thread. The service goes on answering (ADR 0030).

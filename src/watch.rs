@@ -8,7 +8,8 @@
 //! `.git/info/exclude` is seen although `.git` itself is not watched: it is checked (one `stat` while not
 //! watched) whenever a walk confirms the directory, the root at the start of every full walk, and when a `.git`
 //! (or `.git/info`) directory is created or renamed into a known directory (`git init`). Elsewhere (macOS FSEvents, Windows) the
-//! root is watched recursively and events below ignored directories are filtered ([`Mode::Recursive`]).
+//! root is watched recursively and events below ignored directories are filtered ([`Mode::Recursive`]). The `info` that a
+//! `.git` file leads to is watched apart from these, see "Linked worktrees and submodules".
 //!
 //! In both modes the watcher keeps the set of known directories (root-relative), each stamped with the value of
 //! a clock when it was last confirmed by a walk or added by the watcher. A full walk starts by advancing the
@@ -83,8 +84,18 @@
 //! that took long is looked at after the others the next time. Full walks look at all targets themselves, and hang with
 //! them.
 //!
-//! **Full rescans.** A change to `.gitignore`, `.ignore` or `.git/info/exclude` in a directory that is not
-//! ignored, a `.git` that appears in or goes from such a directory (ignore files apply from the top level of a
+//! **Linked worktrees and submodules.** There `.git` is a file, and the `info/exclude` that applies can be anywhere, also
+//! on a disk that hangs. Whoever reads the rules of a known directory records what its `.git` file led to
+//! ([`Shared::meet_git`]), with the text that the rules are made of. A thread of its own (`quarry-git`,
+//! [`follow_git_files`]) watches the `info` directories of these records, each once, with a backend of its own, but for
+//! those that the watches above cover ([`Infos`]). It does so after a walk and after the known directories have changed;
+//! when its watches are others than before, it compares the texts with the files, since a change before the watch makes no
+//! event. The watcher thread goes by the records instead of following the files ([`Shared::recall`]), so it can use old
+//! rules until a walk has read the new ones; when that walk finds others, another one follows. It follows only a `.git`
+//! file that has no record yet.
+//!
+//! **Full rescans.** A change to `.gitignore`, `.ignore` or an `info/exclude` that applies in a directory that is not
+//! ignored, a `.git` file that is edited, a `.git` that appears in or goes from such a directory (ignore files apply from the top level of a
 //! repository downwards, see [`IgnoreRules`]), or lost events (notify's rescan flag, which inotify sets on queue overflow and FSEvents on dropped
 //! events), produce [`Output::Rescan`] instead of incremental changes; the rest of that batch is dropped,
 //! since the walk starts after those events and sees their effect (it re-adds the watches if the batch reported a
@@ -94,7 +105,7 @@
 //!
 //! **Incomplete repositories.** What the rules depend on in a `.git` can come after the walk that its appearance starts:
 //! the `HEAD` that makes it a repository, its `info`, or the git directory that a `.git` file names, which can be
-//! anywhere. Whoever reads the rules of a directory with such a `.git` reports it, and the watcher thread looks at it
+//! anywhere. Whoever reads the rules of a directory with such a `.git` reports it, and `quarry-git` looks at it
 //! again until it is complete, at first every 100 ms and then after a quarter of the time that has passed, at least
 //! every 30 seconds; a change starts a full rescan.
 //!
@@ -107,12 +118,12 @@
 //! debouncer is therefore only used for debouncing: it is built over [`SharedWatcher`], whose backend watcher
 //! is shared with this module, and every watch is added and removed on the backend directly.
 
-use crate::walk::{self, GitState, IgnoreFiles, IgnoreRules, OnGit, Visitor, WalkConfig};
+use crate::walk::{self, GitFile, GitState, IgnoreFiles, IgnoreRules, OnGit, Recall, Visitor, WalkConfig};
 use notify::event::{EventKind, ModifyKind, RenameMode};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
 use notify_debouncer_full::{DebounceEventResult, DebouncedEvent, Debouncer, NoCache, new_debouncer_opt};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -447,6 +458,18 @@ enum Job {
     Closed,
 }
 
+/// What the thread that follows the `.git` files is told.
+enum GitJob {
+    /// The `.git` files or the known directories have changed (see [`Shared::git_changed`]).
+    Changed,
+    /// There is a new entry in [`Shared::unfinished`].
+    Unfinished,
+    /// The backend for the `info` directories reported this.
+    Event(notify::Result<notify::Event>),
+    /// The service dropped the watcher.
+    Closed,
+}
+
 /// The service's side of the looks at the targets outside (see "Symbolic links" in the module docs).
 struct LinkLooks {
     /// When each answer was given.
@@ -522,6 +545,15 @@ impl LookEnd {
     }
 }
 
+/// A `.git` file in a known directory, and what it led to when a walk or the watcher met it.
+struct MetGitFile {
+    /// The clock value then.
+    stamp: u64,
+    /// The watcher thread has used this since it asked for a walk last (see [`Shared::ask_walk`]).
+    recalled: bool,
+    file: GitFile,
+}
+
 /// A directory whose `.git` is not complete (see "Incomplete repositories" in the module docs).
 struct Unfinished {
     state: GitState,
@@ -545,6 +577,8 @@ struct DirState {
     ids: HashMap<DirId, String>,
     /// The symbolic links (see "Symbolic links" in the module docs).
     links: BTreeMap<String, Link>,
+    /// By root-relative directory (see "Linked worktrees and submodules" in the module docs).
+    git_files: BTreeMap<String, MetGitFile>,
     meetings: u64,
     clock: u64,
     /// The number of the backend that was created last.
@@ -574,8 +608,9 @@ struct RootWatch {
     pending: bool,
 }
 
-/// State shared by the service's handle, the walk tasks and the watcher thread. `state`, `backend`, `unfinished` and the
-/// [`Gate`] are locked while the disk is looked at, so the service's thread must not lock them.
+/// State shared by the service's handle, the walk tasks and the watcher's threads. `state`, `backend` and the [`Gate`] are
+/// locked while the project's disk is looked at, so the service's thread must not lock them. No lock is held while a
+/// `.git` file is followed, since the disk there can be another one.
 struct Shared {
     root: PathBuf,
     /// The root as configured and canonicalized: backends may report either form (FSEvents reports
@@ -590,6 +625,15 @@ struct Shared {
     ignore_files: Mutex<IgnoreFiles>,
     /// By root-relative directory.
     unfinished: Mutex<BTreeMap<String, Unfinished>>,
+    /// To the thread that follows the `.git` files. It can hang for long, so there is one [`GitJob::Changed`] at a time
+    /// (`git_queued`).
+    git_jobs: Sender<GitJob>,
+    git_queued: AtomicBool,
+    /// The `info` directories of `.git` files that the watches of the project cover (root-relative). Has a lock of its
+    /// own, held only briefly.
+    infos_inside: Mutex<BTreeSet<String>>,
+    /// The watcher thread used what a `.git` file led to before, and the running walk found something else.
+    recalled_old: AtomicBool,
     /// To the thread that looks at the targets outside. It can hang for long, so there is one [`Job::Changed`] at a time
     /// (`change_queued`), and one [`Job::New`] for all `new_links`.
     jobs: Sender<Job>,
@@ -810,6 +854,7 @@ impl Shared {
             true => st.dirs.insert(rel.to_string(), Known { stamp, id }),
             false => st.dirs.remove(rel),
         };
+        self.dirs_changed(st);
         if let Some(old) = before.and_then(|k| k.id).filter(|old| id != Some(*old)) {
             self.release(st, rel, old)?;
         }
@@ -832,6 +877,7 @@ impl Shared {
     /// Forgets the known directories `rels`, dropping their watches.
     fn drop_dirs(&self, st: &mut DirState, rels: &[String]) -> Result<(), String> {
         let ids: Vec<Option<DirId>> = rels.iter().map(|rel| st.dirs.remove(rel).and_then(|k| k.id)).collect();
+        self.dirs_changed(st);
         if self.mode != Mode::PerDir {
             return Ok(());
         }
@@ -921,7 +967,70 @@ impl Shared {
         });
     }
 
-    /// Records what a walk meets; see [`Shared::mark`] for `force`.
+    /// Has what the `.git` files lead to watched anew (see [`Infos::follow`]).
+    fn git_changed(&self) {
+        if !self.git_queued.swap(true, Ordering::AcqRel) {
+            let _ = self.git_jobs.send(GitJob::Changed);
+        }
+    }
+
+    /// Known directories came or went, one of which can be an `info` that a `.git` file leads to.
+    fn dirs_changed(&self, st: &DirState) {
+        if !st.git_files.is_empty() {
+            self.git_changed();
+        }
+    }
+
+    /// The `.git` of the known directory `rel` was followed, by a full walk or by the watcher; `file` is there if it is a
+    /// file. What was met first during a walk stays: when the `info/exclude` changed since, that shows.
+    fn meet_git(&self, st: &mut DirState, rel: &str, file: Option<GitFile>, by_walk: bool) {
+        let (stamp, before) = (st.clock, st.git_files.get(rel));
+        if before.is_some_and(|met| !by_walk || met.stamp == stamp) {
+            return;
+        }
+        if before.is_some_and(|met| met.recalled && Some(&met.file) != file.as_ref()) {
+            self.recalled_old.store(true, Ordering::Release);
+        }
+        let had = before.is_some();
+        match file {
+            Some(file) => drop(st.git_files.insert(rel.to_string(), MetGitFile { stamp, recalled: false, file })),
+            None if had => drop(st.git_files.remove(rel)),
+            None => return,
+        }
+        self.git_changed();
+    }
+
+    /// For the rules of the watcher thread, which must not hang with the disk that a `.git` file leads to. They can be
+    /// outdated until a walk has confirmed them; [`Shared::meet_git`] notices.
+    fn recall(self: &Arc<Self>) -> Recall {
+        let shared = self.clone();
+        Arc::new(move |rel: &str| {
+            let mut st = lock(&shared.state);
+            let met = st.git_files.get_mut(rel)?;
+            met.recalled = true;
+            Some(met.file.clone())
+        })
+    }
+
+    /// The watcher thread asks for a full walk, because `rules` may be outdated. What it did before is not in the index
+    /// of that walk; what it does with the old rules until the walk has read the new ones is.
+    fn ask_walk(&self, rules: &mut IgnoreRules) {
+        for met in lock(&self.state).git_files.values_mut() {
+            met.recalled = false;
+        }
+        rules.clear();
+        (self.sink)(Output::Rescan);
+    }
+
+    /// Whether the event at `rel` is about an `info/exclude` that a `.git` file leads to and that the watches of the
+    /// project cover; `moved` when a path came or went, which can be a directory above it.
+    fn is_exclude_of_git_file(&self, rel: &str, moved: bool) -> bool {
+        lock(&self.infos_inside)
+            .iter()
+            .any(|info| rel.strip_prefix(info.as_str()) == Some("/exclude") || (moved && at_or_below(info, rel)))
+    }
+
+    /// Records what a full walk meets; see [`Shared::mark`] for `force`.
     fn visitor(self: &Arc<Self>, force: bool) -> Visitor {
         let (dirs, links) = (self.clone(), self.clone());
         Visitor {
@@ -930,22 +1039,27 @@ impl Shared {
                 links.meet_link(rel, None);
                 links.met_by_walks.fetch_add(1, Ordering::Release);
             }),
-            on_git: self.on_git(),
+            on_git: self.on_git(true),
+            recall: None,
         }
     }
 
     /// Watches the `.git/info` of a directory whose rules are about to be read, in case it came after the directory was
-    /// marked: a later change to its `exclude` makes an event then. Remembers the directory when its `.git` is not
-    /// complete. The watcher thread looks at those from its next message on; one follows every walk.
-    fn on_git(self: &Arc<Self>) -> OnGit {
+    /// marked: a later change to its `exclude` makes an event then. Remembers what a `.git` file led to, and the directory
+    /// when its `.git` is not complete; the thread that follows the `.git` files looks at those. `by_walk` is for a full
+    /// walk.
+    fn on_git(self: &Arc<Self>, by_walk: bool) -> OnGit {
         let shared = self.clone();
-        Arc::new(move |rel: &str, state: GitState| {
-            if shared.mode == Mode::PerDir {
-                shared.with_state(|st| {
-                    // Another directory is marked later, and its rules are read again by a walk after that.
-                    if st.dirs.contains_key(rel) { shared.watch_git_info(st, rel, false) } else { Ok(()) }
-                });
-            }
+        Arc::new(move |rel: &str, state: GitState, file: Option<GitFile>| {
+            shared.with_state(|st| {
+                // Another directory is marked later, and its rules are read again by a walk after that.
+                if !st.dirs.contains_key(rel) {
+                    return Ok(());
+                }
+                let is_dir = file.is_none();
+                shared.meet_git(st, rel, file, by_walk);
+                if is_dir && shared.mode == Mode::PerDir { shared.watch_git_info(st, rel, false) } else { Ok(()) }
+            });
             if state.is_complete() {
                 return;
             }
@@ -953,24 +1067,30 @@ impl Shared {
             if unfinished.get(rel).is_none_or(|u| u.state != state) {
                 let now = Instant::now();
                 unfinished.insert(rel.to_string(), Unfinished { state, since: now, looked: now });
+                let _ = shared.git_jobs.send(GitJob::Unfinished);
             }
         })
     }
 
     /// Looks at the incomplete `.git`s whose time has come, and returns whether one has changed.
     fn check_unfinished(&self, now: Instant) -> bool {
-        let mut unfinished = lock(&self.unfinished);
+        let due: Vec<(String, GitState)> = {
+            let unfinished = lock(&self.unfinished);
+            unfinished.iter().filter(|(_, u)| u.due() <= now).map(|(rel, u)| (rel.clone(), u.state)).collect()
+        };
         let mut changed = false;
-        unfinished.retain(|rel, u| {
-            if u.due() > now {
-                return true;
+        for (rel, before) in due {
+            let state = walk::git_state(&self.abs(&rel));
+            let mut unfinished = lock(&self.unfinished);
+            let Some(u) = unfinished.get_mut(&rel).filter(|u| u.state == before) else { continue };
+            if state == Some(before) {
+                u.looked = Instant::now();
+            } else {
+                unfinished.remove(&rel);
+                // One that is gone tells by itself.
+                changed |= state.is_some();
             }
-            u.looked = now;
-            let state = walk::git_state(&self.abs(rel));
-            // One that is gone tells by itself.
-            changed |= state.is_some_and(|state| state != u.state);
-            state == Some(u.state)
-        });
+        }
         changed
     }
 
@@ -993,7 +1113,9 @@ impl Shared {
             for link in below.cloned().collect::<Vec<_>>() {
                 st.links.remove(&link);
             }
-            self.drop_dirs(st, &keys)
+            self.drop_dirs(st, &keys)?;
+            st.git_files.retain(|dir, _| !at_or_below(dir, rel));
+            Ok(())
         });
     }
 
@@ -1120,7 +1242,11 @@ impl Shared {
                 !k.is_empty() && st.dirs.get(owner.unwrap_or(k)).is_none_or(|k| k.stamp < stamp)
             };
             let keys: Vec<String> = st.dirs.keys().filter(|k| stale(k)).cloned().collect();
-            self.drop_dirs(st, &keys)
+            self.dirs_changed(st);
+            self.drop_dirs(st, &keys)?;
+            let DirState { git_files, dirs, .. } = st;
+            git_files.retain(|dir, met| met.stamp >= stamp && dirs.contains_key(dir));
+            Ok(())
         });
     }
 
@@ -1135,8 +1261,10 @@ impl Shared {
             st.dirs.clear();
             st.ids.clear();
             st.links.clear();
+            st.git_files.clear();
         }
         self.active.store(false, Ordering::Relaxed);
+        self.git_changed();
         drop(lock(&self.backend).take());
         if !self.closed.load(Ordering::Relaxed) {
             (self.sink)(Output::Failed(message));
@@ -1155,6 +1283,8 @@ enum Msg {
     },
     /// A full walk that began at this clock value finished and its index became current.
     Prune(u64),
+    /// What a `.git` or a `.git` file leads to has changed, so other rules apply.
+    Rules,
     /// There are [`Shared::findings`], perhaps the last ones of a look.
     Findings(Option<LookEnd>),
     /// The service dropped the watcher.
@@ -1243,6 +1373,7 @@ impl Watcher {
         let debouncer = debouncer.map_err(|e| format!("cannot start the file watcher: {}", describe(&e)))?;
 
         let (jobs, asked) = channel();
+        let (git_jobs, git_asked) = channel();
         let shared = Arc::new(Shared {
             root: config.root.clone(),
             roots: Mutex::new(vec![config.root.clone()]),
@@ -1252,6 +1383,10 @@ impl Watcher {
             state: Mutex::new(DirState::default()),
             ignore_files: Mutex::new(config.ignore_files),
             unfinished: Mutex::default(),
+            git_jobs,
+            git_queued: AtomicBool::new(false),
+            infos_inside: Mutex::default(),
+            recalled_old: AtomicBool::new(false),
             jobs,
             change_queued: AtomicBool::new(false),
             new_links: Mutex::default(),
@@ -1279,12 +1414,21 @@ impl Watcher {
             .name("quarry-links".to_string())
             .spawn(move || look_outside(&thread_shared, &asked, &thread_tx, &answer))
             .map_err(|e| format!("cannot start the thread for links: {e}"))?;
+        let (thread_shared, thread_tx) = (shared.clone(), tx.clone());
+        std::thread::Builder::new()
+            .name("quarry-git".to_string())
+            .spawn(move || follow_git_files(&thread_shared, &git_asked, &thread_tx))
+            .map_err(|e| {
+                let _ = shared.jobs.send(Job::Closed);
+                format!("cannot start the thread for git directories: {e}")
+            })?;
         let thread_shared = shared.clone();
         std::thread::Builder::new()
             .name("quarry-watch".to_string())
             .spawn(move || run(thread_shared, config, rx))
             .map_err(|e| {
                 let _ = shared.jobs.send(Job::Closed);
+                let _ = shared.git_jobs.send(GitJob::Closed);
                 format!("cannot start the watcher thread: {e}")
             })?;
         let link_looks = Mutex::new(LinkLooks { answers, asked: None, slow: false, seen: 0 });
@@ -1407,6 +1551,7 @@ impl Drop for Watcher {
         // The watcher thread drops the backend, whose lock can be held for as long as the disk hangs.
         let _ = self.tx.send(Msg::Closed);
         let _ = self.shared.jobs.send(Job::Closed);
+        let _ = self.shared.git_jobs.send(GitJob::Closed);
         // Tells the debouncer thread to stop.
         drop(self.debouncer.take());
     }
@@ -1441,6 +1586,9 @@ impl Preparation {
             st.dirs.clear();
             st.ids.clear();
             st.links.clear();
+            st.git_files.clear();
+            shared.recalled_old.store(false, Ordering::Relaxed);
+            shared.git_changed();
             lock(&shared.unfinished).clear();
             lock(&self.slot).backend = self.backend;
             // A new backend instead of removing each watch: nothing of the old tree can be left over in it.
@@ -1498,7 +1646,7 @@ impl Preparation {
     }
 }
 
-/// When to look at symbolic links.
+/// When to look at symbolic links, or to follow the `.git` files.
 #[derive(Default)]
 struct LinkTimer {
     due: Option<Instant>,
@@ -1623,9 +1771,256 @@ fn look_outside(shared: &Shared, jobs: &Receiver<Job>, tx: &Sender<Msg>, answer:
     }
 }
 
+/// An `info` directory that a `.git` file leads to, or several do.
+struct Info {
+    /// Canonical, so that it is the path in the events everywhere.
+    path: PathBuf,
+    id: DirId,
+}
+
+impl Info {
+    fn is_same(&self, other: &Info) -> bool {
+        // Elsewhere the identity is only a time.
+        self.id == other.id && (cfg!(unix) || self.path == other.path)
+    }
+}
+
+/// The watches of the `info` directories that `.git` files lead to and that the watches of the project do not cover. They
+/// have a backend of their own, there only while it is needed: the thread of a backend hangs with the disk when it adds a
+/// watch, and handles no event then; and in one backend, two paths of a directory would share a watch.
+struct Infos<'a> {
+    shared: &'a Shared,
+    backend: Option<RecommendedWatcher>,
+    watched: Vec<Info>,
+}
+
+impl Infos<'_> {
+    fn new_backend(&self) -> Result<RecommendedWatcher, String> {
+        #[cfg(test)]
+        if hook::backend_fails(&self.shared.root) {
+            return Err("cannot start the file watcher: simulated backend failure".to_string());
+        }
+        let jobs = self.shared.git_jobs.clone();
+        let handler = move |result: notify::Result<notify::Event>| {
+            // Not when somebody reads there, which every walk does.
+            if result.as_ref().map_or(true, |e| e.need_rescan() || is_structural(e) || is_content(e)) {
+                let _ = jobs.send(GitJob::Event(result));
+            }
+        };
+        RecommendedWatcher::new(handler, notify::Config::default())
+            .map_err(|e| format!("cannot start the file watcher: {}", describe(&e)))
+    }
+
+    fn unwatch(&mut self, gone: impl Fn(&Info) -> bool) {
+        let backend = &mut self.backend;
+        self.watched.retain(|info| {
+            let keep = !gone(info);
+            if !keep && let Some(watcher) = backend {
+                // Fails harmlessly when the directory was removed.
+                let _ = watcher.unwatch(&info.path);
+            }
+            keep
+        });
+    }
+
+    /// Watches `info`; `Ok(false)` if there is none any more. One that cannot be watched is left alone.
+    fn watch(&mut self, info: Info) -> Result<bool, String> {
+        // A watch that is kept although its directory could not be looked at.
+        self.unwatch(|old| old.path == info.path);
+        if self.backend.is_none() {
+            self.backend = Some(self.new_backend()?);
+        }
+        let Some(watcher) = &mut self.backend else { return Ok(true) };
+        #[cfg(test)]
+        let result = hook::watch_limit(&self.shared.root)
+            .map_or_else(|| watcher.watch(&info.path, RecursiveMode::NonRecursive), Err);
+        #[cfg(not(test))]
+        let result = watcher.watch(&info.path, RecursiveMode::NonRecursive);
+        match result {
+            Ok(()) => {
+                // It may have been replaced since it was looked at; if it is after this, there is an event.
+                let id = dir_id(&info.path).unwrap_or(info.id);
+                self.watched.push(Info { id, ..info });
+                Ok(true)
+            }
+            Err(e) if watch_error_is_fatal(&e) => {
+                Err(format!("cannot watch {}: {}", info.path.display(), describe(&e)))
+            }
+            Err(e) => Ok(!is_not_found(&e)),
+        }
+    }
+
+    /// Follows the `.git` files that were met to their `info` directories, and watches these, each once, and no others.
+    /// Returns whether the rules may be outdated: an `info` is gone, or an `exclude` changed before it was watched. An
+    /// error ends all watching.
+    fn follow(&mut self) -> Result<bool, String> {
+        let shared = self.shared;
+        let infos: BTreeSet<PathBuf> =
+            lock(&shared.state).git_files.values().filter_map(|met| met.file.info()).map(Path::to_path_buf).collect();
+        #[cfg(test)]
+        if !infos.is_empty() {
+            hook::at(&shared.root, hook::Point::GitInfo);
+        }
+        let mut found: Vec<(PathBuf, Info)> = Vec::new();
+        let (mut gone, mut unknown) = (Vec::new(), false);
+        for path in infos {
+            use std::io::ErrorKind::{NotADirectory, NotFound};
+            match path.canonicalize().map(|canonical| (look_at(&canonical), canonical)) {
+                Ok((Found::Dir(id), canonical)) => {
+                    let info = Info { path: canonical, id };
+                    if !found.iter().any(|(_, other)| other.is_same(&info)) {
+                        found.push((path, info));
+                    }
+                }
+                Ok((Found::NoDir, _)) => gone.push(path),
+                Err(e) if matches!(e.kind(), NotFound | NotADirectory) => gone.push(path),
+                Ok((Found::Unknown, _)) | Err(_) => unknown = true,
+            }
+        }
+        let mut changed = self.leave_covered(&mut found);
+        // At first, since another directory can be at the same path now.
+        self.unwatch(|old| !unknown && !found.iter().any(|(_, info)| info.is_same(old)));
+        for (path, info) in found {
+            if self.watched.iter().any(|old| old.is_same(&info)) {
+                continue;
+            }
+            match self.watch(info)? {
+                true => changed = true,
+                false => gone.push(path),
+            }
+        }
+        if self.watched.is_empty() {
+            self.backend = None;
+        }
+        #[cfg(test)]
+        hook::infos_watched(&shared.root, self.watched.iter().map(|info| info.path.clone()).collect());
+        Ok(self.lose(&gone) | (changed && self.any_outdated()))
+    }
+
+    /// Takes those away from `found` that the watches of the project cover, and returns whether these are others than
+    /// before.
+    fn leave_covered(&self, found: &mut Vec<(PathBuf, Info)>) -> bool {
+        let shared = self.shared;
+        let roots = lock(&shared.roots).clone();
+        let mut inside = BTreeSet::new();
+        let st = lock(&shared.state);
+        found.retain(|(_, info)| {
+            let rel = match shared.mode {
+                Mode::PerDir => {
+                    st.ids.get(&info.id).filter(|rel| st.dirs.get(*rel).is_some_and(|k| k.id == Some(info.id))).cloned()
+                }
+                Mode::Recursive => relative(&roots, &info.path),
+            };
+            rel.map(|rel| inside.insert(rel)).is_none()
+        });
+        drop(st);
+        let mut before = lock(&shared.infos_inside);
+        let differs = *before != inside;
+        *before = inside;
+        differs
+    }
+
+    /// Records that the `info` directories `gone` are not there; returns whether that is news. The next walk meets the
+    /// `.git` files without one, and then they are looked at until it is there again.
+    fn lose(&self, gone: &[PathBuf]) -> bool {
+        let mut st = lock(&self.shared.state);
+        let files = st.git_files.values_mut().map(|met| &mut met.file);
+        files
+            .filter(|file| file.info().is_some_and(|info| gone.iter().any(|path| path == info)))
+            .map(GitFile::lose_info)
+            .count()
+            > 0
+    }
+
+    /// Whether an `exclude` is another one than the rules are made of. An event would tell that, but not of a change before
+    /// the watch was added.
+    fn any_outdated(&self) -> bool {
+        let files: Vec<GitFile> = lock(&self.shared.state).git_files.values().map(|met| met.file.clone()).collect();
+        files.iter().any(GitFile::is_outdated)
+    }
+
+    /// Handles an event of the backend: returns whether an `exclude` has changed, and whether to follow the `.git` files
+    /// again, because a watched directory is not what it was.
+    fn handle(&mut self, event: &notify::Event) -> (bool, bool) {
+        if event.need_rescan() {
+            // Watched again, they are compared with the rules.
+            self.unwatch(|_| true);
+            return (false, true);
+        }
+        let is_exclude = |path: &PathBuf| {
+            path.file_name().is_some_and(|name| name == "exclude")
+                && self.watched.iter().any(|info| path.parent() == Some(&info.path))
+        };
+        let edited = event.paths.iter().any(is_exclude);
+        let moved = is_structural(event) && !matches!(event.kind, EventKind::Create(_));
+        let before = self.watched.len();
+        self.unwatch(|info| moved && event.paths.contains(&info.path));
+        (edited, self.watched.len() < before)
+    }
+}
+
+/// The thread that follows the `.git` files of linked worktrees and submodules to the `info/exclude` that applies, where the
+/// disk can hang, and that looks at the incomplete `.git`s. It tells the watcher thread when other rules apply.
+fn follow_git_files(shared: &Shared, jobs: &Receiver<GitJob>, tx: &Sender<Msg>) {
+    let mut infos = Infos { shared, backend: None, watched: Vec::new() };
+    let mut timer = LinkTimer::default();
+    // When an `exclude` that was edited is likely to be complete.
+    let mut edited: Option<Instant> = None;
+    loop {
+        if shared.closed.load(Ordering::Relaxed) {
+            break;
+        }
+        let begin = Instant::now();
+        let mut outdated = edited.take_if(|due| *due <= begin).is_some();
+        if timer.is_due(begin) {
+            // Before the look, so that a later change asks for another one.
+            shared.git_queued.swap(false, Ordering::AcqRel);
+            match infos.follow() {
+                Ok(changed) => outdated |= changed,
+                Err(message) => shared.fail(message),
+            }
+            let end = Instant::now();
+            // A disk that did not answer for long is no reason to rest for longer.
+            timer.looked(end - (end - begin).min(LOOK_WAIT), end);
+        }
+        let mut due = timer.due.into_iter().chain(edited).min();
+        // Not while a root is not walked yet: those known are of the one before it. A message follows from the walk.
+        if shared.settled_backend().is_some() && shared.is_active() {
+            outdated |= shared.check_unfinished(begin);
+            due = lock(&shared.unfinished).values().map(Unfinished::due).chain(due).min();
+        }
+        if outdated {
+            let _ = tx.send(Msg::Rules);
+        }
+        let job = match due {
+            None => jobs.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some(due) => jobs.recv_timeout(due.saturating_duration_since(Instant::now())),
+        };
+        match job {
+            Err(RecvTimeoutError::Timeout) | Ok(GitJob::Unfinished) => {}
+            Err(RecvTimeoutError::Disconnected) | Ok(GitJob::Closed) => break,
+            Ok(GitJob::Changed) => timer.changed(Instant::now()),
+            Ok(GitJob::Event(Ok(event))) => {
+                let (exclude, moved) = infos.handle(&event);
+                if exclude {
+                    edited.get_or_insert(Instant::now() + DEBOUNCE);
+                }
+                if moved {
+                    timer.changed(Instant::now());
+                }
+            }
+            Ok(GitJob::Event(Err(error))) => {
+                if let Some(message) = fatal_errors(&[error]) {
+                    shared.fail(message);
+                }
+            }
+        }
+    }
+}
+
 /// The watcher thread.
 fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
-    let mut rules = IgnoreRules::new(&config).telling(Some(shared.on_git()));
+    let mut rules = IgnoreRules::new(&config).telling(Some(shared.on_git(false))).recalling(Some(shared.recall()));
     // The rule cache is cleared at every full walk, and the walk says which ignore files apply. The first one may have
     // begun already.
     let mut walks = 0;
@@ -1643,8 +2038,8 @@ fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
         let begin = Instant::now();
         #[cfg(test)]
         hook::turn(&shared.root);
-        // When to look again without a message. Not while a root is not walked yet: the links and `.git`s known are those
-        // of the one before it. A message follows the walk.
+        // When to look again without a message. Not while a root is not walked yet: the links known are those of the one
+        // before it. A message follows the walk.
         let mut due = None;
         if let Some(backend) = shared.settled_backend().filter(|_| shared.is_active()) {
             if links.is_due(begin) {
@@ -1665,11 +2060,7 @@ fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
                     (shared.sink)(Output::Changes { backend, changes });
                 }
             }
-            if shared.check_unfinished(begin) {
-                rules.clear();
-                (shared.sink)(Output::Rescan);
-            }
-            due = lock(&shared.unfinished).values().map(Unfinished::due).chain(links.due).min();
+            due = links.due;
         }
         #[cfg(test)]
         hook::links_due(&shared.root, links.due.is_some());
@@ -1697,6 +2088,15 @@ fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
                 // The walk met links, and directories that are not known any more can be on the way of others.
                 if shared.has_links() {
                     links.changed(Instant::now());
+                }
+                // What was handled with the old rules during the walk is in the index now.
+                if shared.recalled_old.swap(false, Ordering::AcqRel) && settled.is_some() && shared.is_active() {
+                    shared.ask_walk(&mut rules);
+                }
+            }
+            Msg::Rules => {
+                if settled.is_some() && shared.is_active() {
+                    shared.ask_walk(&mut rules);
                 }
             }
             Msg::Findings(end) => {
@@ -1773,16 +2173,15 @@ fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
                 let mut fs = disk_fs(&mut rules, number);
                 let outcome = translate(&events, &roots, &mut fs);
                 fs.meet_links();
-                if events.iter().any(is_structural) {
+                if events.iter().any(|e| is_structural(e)) {
                     links.changed(Instant::now());
                 }
                 match outcome {
                     Outcome::Rescan { lost } => {
-                        rules.clear();
                         if lost {
                             shared.lost.fetch_add(1, Ordering::Relaxed);
                         }
-                        (shared.sink)(Output::Rescan);
+                        shared.ask_walk(&mut rules);
                     }
                     Outcome::Changes(changes) => {
                         if !changes.is_empty() && !shared.closed.load(Ordering::Relaxed) {
@@ -1822,6 +2221,8 @@ pub(crate) trait Fs {
     /// A `.git` (or `.git/info`) appeared in `owner` or went: watches the present `<owner>/.git/info` if `owner` is a
     /// known directory. Returns whether `<owner>/.git/info/exclude` is a file (whose rules now apply).
     fn git_dir_changed(&mut self, owner: &str) -> bool;
+    /// See [`Shared::is_exclude_of_git_file`].
+    fn is_exclude_of_git_file(&self, rel: &str, moved: bool) -> bool;
 }
 
 struct DiskFs<'a> {
@@ -1900,7 +2301,8 @@ impl Fs for DiskFs<'_> {
         let links = Arc::new(Mutex::new(Vec::new()));
         let met = links.clone();
         let on_link = Arc::new(move |rel: &str| lock(&met).push(rel.to_string()));
-        let visitor = Visitor { on_link, ..self.shared.visitor(true) };
+        let (on_git, recall) = (self.shared.on_git(false), Some(self.shared.recall()));
+        let visitor = Visitor { on_link, on_git, recall, ..self.shared.visitor(true) };
         let _ = walk::walk_without_links(&config, Path::new(rel), &closed, &on_batch, visitor);
         let mut files = files.into_inner().unwrap_or_else(|e| e.into_inner());
         // Now that the new directories are known.
@@ -1914,6 +2316,10 @@ impl Fs for DiskFs<'_> {
         let exclude =
             if owner.is_empty() { ".git/info/exclude".to_string() } else { format!("{owner}/.git/info/exclude") };
         matches!(self.kind(&exclude), Kind::File | Kind::Outside)
+    }
+
+    fn is_exclude_of_git_file(&self, rel: &str, moved: bool) -> bool {
+        self.shared.is_exclude_of_git_file(rel, moved)
     }
 }
 
@@ -1929,7 +2335,8 @@ pub(crate) enum Outcome {
 }
 
 /// The directory whose ignore rules a change to `rel` affects, if `rel` is an ignore file: the parent of a
-/// `.gitignore` or `.ignore`, the directory holding `.git` for `.git/info/exclude`.
+/// `.gitignore` or `.ignore`, the directory holding `.git` for `.git/info/exclude`. For the `exclude` that a `.git` file
+/// leads to see [`Shared::is_exclude_of_git_file`].
 fn ignore_file_owner(rel: &str) -> Option<&str> {
     let (parent, name) = rel.rsplit_once('/').unwrap_or(("", rel));
     if name == ".gitignore" || name == ".ignore" {
@@ -1952,11 +2359,16 @@ fn git_dir_owner(rel: &str) -> Option<&str> {
 }
 
 /// Does the event report that a path appeared, disappeared or changed its name?
-fn is_structural(event: &DebouncedEvent) -> bool {
+fn is_structural(event: &notify::Event) -> bool {
     matches!(
         event.kind,
         EventKind::Create(_) | EventKind::Remove(_) | EventKind::Any | EventKind::Modify(ModifyKind::Name(_))
     )
+}
+
+/// Does the event report that the content of a file changed?
+fn is_content(event: &notify::Event) -> bool {
+    matches!(event.kind, EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Any | ModifyKind::Other))
 }
 
 /// Whether an event can change which ignore files apply or what is in them, going by its paths alone; also when events
@@ -1992,9 +2404,7 @@ pub(crate) fn translate(events: &[DebouncedEvent], roots: &[PathBuf], fs: &mut i
     let mut paths: Vec<(String, bool)> = Vec::new();
     for event in events {
         let structural = is_structural(event);
-        let content =
-            matches!(event.kind, EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Any | ModifyKind::Other));
-        if !structural && !content {
+        if !structural && !is_content(event) {
             continue;
         }
         for (i, path) in event.paths.iter().enumerate() {
@@ -2007,7 +2417,17 @@ pub(crate) fn translate(events: &[DebouncedEvent], roots: &[PathBuf], fs: &mut i
             {
                 return rescan(events, roots, fs);
             }
+            if fs.is_exclude_of_git_file(&rel, structural) {
+                return rescan(events, roots, fs);
+            }
             if !structural {
+                // A `.git` file that names another git directory now.
+                if let Some(owner) = git_dir_owner(&rel).filter(|_| !rel.ends_with("/info"))
+                    && fs.is_known_dir(owner)
+                    && !matches!(fs.kind(&rel), Kind::Dir | Kind::Missing)
+                {
+                    return rescan(events, roots, fs);
+                }
                 continue;
             }
             let removed = match event.kind {
@@ -2137,6 +2557,10 @@ pub(crate) mod hook {
         Begin,
         /// A look that follows a link to its target; by the path of the link instead of the root.
         LinkLook,
+        /// Following a `.git` file; by the path of the directory that has it instead of the root.
+        GitFile,
+        /// Looking for the `info` directories that `.git` files lead to, to watch them.
+        GitInfo,
     }
 
     #[derive(Default)]
@@ -2165,6 +2589,8 @@ pub(crate) mod hook {
     static LINK_CHANGES: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
     static LINKS_DUE: LazyLock<Mutex<HashMap<PathBuf, bool>>> = LazyLock::new(Default::default);
     static LINK_RESTS: LazyLock<Mutex<HashMap<PathBuf, Option<Option<Instant>>>>> = LazyLock::new(Default::default);
+    static INFOS: LazyLock<Mutex<HashMap<PathBuf, BTreeSet<PathBuf>>>> = LazyLock::new(Default::default);
+    static WATCH_LIMITS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
     static WATCHERS: LazyLock<Mutex<HashMap<PathBuf, Weak<Shared>>>> = LazyLock::new(Default::default);
 
     /// Watcher set-up for `root` fails from now on.
@@ -2189,6 +2615,26 @@ pub(crate) mod hook {
             *left = left.saturating_sub(1);
             fails
         })
+    }
+
+    /// Watching what the `.git` files in `root` lead to reaches the limit of watches from now on.
+    pub fn limit_watches(root: &Path) {
+        WATCH_LIMITS.lock().unwrap().insert(root.to_path_buf());
+    }
+
+    pub(super) fn watch_limit(root: &Path) -> Option<notify::Error> {
+        let limited = WATCH_LIMITS.lock().unwrap().contains(root);
+        limited.then(|| notify::Error::new(notify::ErrorKind::MaxFilesWatch))
+    }
+
+    pub(super) fn infos_watched(root: &Path, infos: BTreeSet<PathBuf>) {
+        INFOS.lock().unwrap().insert(root.to_path_buf(), infos);
+    }
+
+    /// The directories that are watched because `.git` files in `root` lead to them, but for those that the watches of the
+    /// project cover.
+    pub fn watched_infos(root: &Path) -> BTreeSet<PathBuf> {
+        INFOS.lock().unwrap().get(root).cloned().unwrap_or_default()
     }
 
     /// Every directory at the path `root` has the same identity from now on, as when a file system gives a new
@@ -2422,6 +2868,8 @@ mod tests {
         kinds: BTreeMap<String, Kind>,
         ignored: BTreeSet<String>,
         known: BTreeSet<String>,
+        /// The `info` directories that `.git` files lead to.
+        infos: BTreeSet<String>,
         /// Calls of `add_dir` and `forget_dir`, in order.
         log: Vec<String>,
     }
@@ -2487,6 +2935,9 @@ mod tests {
             let exclude =
                 if owner.is_empty() { ".git/info/exclude".into() } else { format!("{owner}/.git/info/exclude") };
             self.kind(&exclude) == Kind::File
+        }
+        fn is_exclude_of_git_file(&self, rel: &str, moved: bool) -> bool {
+            self.infos.iter().any(|info| rel == format!("{info}/exclude") || (moved && at_or_below(info, rel)))
         }
     }
 
@@ -2676,6 +3127,43 @@ mod tests {
             &mut fs,
         );
         assert_eq!(got, Outcome::Changes(vec![]));
+    }
+
+    /// The `info` that a `.git` file leads to can be anywhere in the project, also where the events of a recursive watch are
+    /// not followed otherwise.
+    #[test]
+    fn exclude_of_a_git_file_rescans() {
+        for info in ["store/info", ".git/modules/m/info", "main/.git/info"] {
+            let fs = || {
+                let mut fs = FakeFs::default().known("").known("m").ignore(".git").ignore("main");
+                fs.infos.insert(info.to_string());
+                fs
+            };
+            let sure = Outcome::Rescan { lost: false };
+            let exclude = format!("{info}/exclude");
+            for kind in [CREATE_FILE, REMOVE, DATA, RENAME_TO] {
+                assert_eq!(run(&[ev(kind, &[&exclude])], &mut fs()), sure, "{info} {kind:?}");
+            }
+            // The directory itself, or one above it.
+            let above = info.rsplit_once('/').unwrap().0;
+            assert_eq!(run(&[ev(REMOVE, &[info])], &mut fs()), sure, "{info}");
+            assert_eq!(run(&[ev(RENAME_FROM, &[above])], &mut fs()), sure, "{info}");
+            // Other files there, and reading.
+            let access = EventKind::Access(notify::event::AccessKind::Any);
+            let other = format!("{info}/attributes");
+            assert_eq!(changes(&[ev(access, &[&exclude]), ev(DATA, &[&other])], &mut fs()), vec![], "{info}");
+        }
+    }
+
+    /// A `.git` file can name another git directory without a change of its own name.
+    #[test]
+    fn edited_git_file_rescans() {
+        let fs = || FakeFs::default().known("a").with("a/.git", Kind::File).with("b/.git", Kind::File);
+        assert_eq!(run(&[ev(DATA, &["a/.git"])], &mut fs()), Outcome::Rescan { lost: false });
+        // Not in a directory that is not known, and not one that is a directory or is gone.
+        assert_eq!(changes(&[ev(DATA, &["b/.git"])], &mut fs()), vec![]);
+        assert_eq!(changes(&[ev(DATA, &["a/.git"])], &mut fs().with("a/.git", Kind::Dir)), vec![]);
+        assert_eq!(changes(&[ev(DATA, &["a/.git"])], &mut fs().with("a/.git", Kind::Missing)), vec![]);
     }
 
     #[test]

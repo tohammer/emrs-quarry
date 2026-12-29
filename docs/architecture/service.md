@@ -14,6 +14,7 @@ The Rust side: threads, messages, rescans, queries and watching. Part of
 | `notify` backend thread, debouncer thread (100 ms window) | Collect and debounce file-system events | channel to `quarry-watch` |
 | `quarry-root` | Looks at the root's path (one `stat`) when a request asks for it | channels |
 | `quarry-links` | Looks at the targets of symbolic links that lead out of the watched directories, one after another | channel; its findings to `quarry-watch`, the end of a look to the request that waits |
+| `quarry-git` | Follows the `.git` files of linked worktrees and submodules, watches the `info` directories they lead to with a `notify` backend of its own, and looks again at `.git`s that are not complete | channel; tells `quarry-watch` that other rules apply |
 | `quarry-watch` | Translates debounced events into changes, walking new directories itself | `FsChanges`, `FsRescan`, `RootLost`, `WatchFailed` self-messages |
 | scoring threads (`std::thread::scope`) | Score chunks of the index when more than 10,000 paths are to be scored | joined before the query returns |
 
@@ -26,7 +27,7 @@ more with each request (ADR 0030). Two short waits are left: for the root
 check at the start, and in a request for the looks at the root and at
 targets of links, together (see "Watching").
 `Watcher` in `src/watch.rs` is the handle for this thread; what needs the
-disk is in `Preparation`, for the walk task, and on the watcher thread.
+disk is in `Preparation`, for the walk task, and on the other threads above.
 
 ## Message flow
 
@@ -125,7 +126,8 @@ The watcher covers exactly the directories the walk visits. On Linux that
 is one non-recursive inotify watch per directory, plus `<dir>/.git/info`
 where it exists. Elsewhere the root is watched recursively and events are
 filtered (`Mode::Recursive`; on macOS run only by the ERT suite in CI,
-never on Windows).
+never on Windows). In both cases the `info` directories that `.git` files
+lead to are watched as well (below).
 
 The watcher keeps a set of known directories, each stamped with a clock
 value. A full walk advances the clock and confirms every directory it
@@ -141,8 +143,8 @@ directories watched, and the entry of a file it replaced is removed. `notify-deb
 within its window, so raw remove and rename-away events also go straight
 to the translating thread. A changed ignore file in a non-ignored
 directory, a `.git` that appears or goes (ignore files apply from the top
-level of a repository downwards, ADR 0029), or lost events produce a full
-rescan instead.
+level of a repository downwards, ADR 0029), a `.git` file that is edited, or
+lost events produce a full rescan instead.
 
 What makes a `.git` a repository can come after the rescan: `git init` on
 a busy disk, a copy, an archive being unpacked, or the git directory that
@@ -152,7 +154,44 @@ at first every 100 ms, then after a quarter of the time that has passed,
 at least every 30 seconds, and a change starts a rescan. This is a timer
 and not a watch, because the git directory can be anywhere and need not
 exist yet. A repository that never gets an `info` directory costs a few
-`stat` calls every 30 seconds.
+`stat` calls every 30 seconds. `quarry-git` does this, because the disk of the
+git directory can hang.
+
+The `info/exclude` that a `.git` file leads to can be anywhere: that of a
+linked worktree is in the main repository, that of a submodule in
+`.git/modules` of the repository around it. `quarry-git` watches its `info`
+directory, not recursively, and nothing else of the git directory (ADR 0032):
+
+- Whoever reads the rules of a known directory with a `.git` file records what
+  the file led to: the `info` directory and the content of its `exclude`, of
+  which the rules are made. The record lives as long as the directory is known
+  and full walks find the file.
+- After a walk, or a change of the records or of the known directories,
+  `quarry-git` brings its watches in line: each `info` that a record names
+  once, by device and inode number, however many `.git` files lead to it.
+  One that the project's own watches cover (the `.git/info` of a main checkout
+  in the project, a directory that is indexed, everything below the root in
+  recursive mode) gets no second watch; its events come through `quarry-watch`.
+  When that ends, `quarry-git` watches it.
+- When the set of watches has changed, the content of each `exclude` is
+  compared with the recorded one. So a change between the walk and the watch
+  is not missed.
+- An event at the `exclude` starts a rescan 100 ms later. An `info` that goes
+  does too; the walk then finds the `.git` incomplete, which is looked at
+  again as above.
+- The backend is there only while there is something to watch, so other
+  projects need no second inotify instance. Its thread hangs when it adds a
+  watch on a disk that does not answer; that of the project's backend does not.
+- `quarry-watch` does not follow a `.git` file that is on record. Until a walk
+  has read the new `exclude` it goes by the old one; when the walk finds
+  that this made a difference, another walk follows.
+
+What is left: `quarry-watch` follows a `.git` file that it meets for the first
+time, such as one in a directory moved into the project, and one above the
+root, and does not handle events while the disk there hangs. A full walk reads
+every `exclude`, and hangs with it (a slow walk, ADR 0030). A git
+directory that is not below a watched one and is replaced by renaming it, or a
+directory above it, makes no event; the next full walk notices.
 
 A symbolic link to a file is an entry, but a change of its target makes no
 event at the link. The watcher keeps the set of links and looks at them

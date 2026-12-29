@@ -1,7 +1,8 @@
 # 0030 — The service does not wait for the disk; a walk's task does
 
 Date: 2026-12-29
-Status: accepted; amends ADR 0028; amended by ADR 0031 (targets of links)
+Status: accepted; amends ADR 0028; amended by ADRs 0031 (targets of
+links) and 0032 (git directories elsewhere)
 
 ## Context
 
