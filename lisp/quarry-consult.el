@@ -237,11 +237,14 @@ further.  With INCLUDE-ALL, or in a remote project, defer to
 (defun quarry-consult-find-file-in-directory (&optional dir)
   "Visit a file below DIR, chosen in a consult prompt.
 DIR is `default-directory' by default; with a prefix argument, ask for
-it.  A directory below the root of the current project is answered from
-the project's index when that has files below it.  Any other local
+it.  The root of the current project and a directory below it are
+answered from the project's index, unless that has nothing below it but
+ignore files (or, below the root, nothing at all).  Any other local
 directory is walked once for the prompt, without a watcher, and the
-walk is stopped when the prompt ends.  The candidates are relative to
-DIR.  Needs consult 2.0 or later."
+walk is stopped when the prompt ends.  When the ignore files hide all of
+DIR, as for a build directory, those above the innermost ignored
+directory do not apply, nor DIR's own when they hide everything too.
+The candidates are relative to DIR.  Needs consult 2.0 or later."
   (interactive
    (progn
      (quarry-consult--require 'quarry-consult-find-file-in-directory)

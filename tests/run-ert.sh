@@ -8,7 +8,10 @@
 # EMRS_EL_DIR: the directory of emrs.el, instead of the Cargo lookup.
 # QUARRY_TEST_REQUIRE_PACKAGES: when non-empty, missing consult or wgrep
 #   is an error instead of skipped tests (CI and the release set it).
-# The emrs release workflow sets both to test each released module.
+# QUARRY_TEST_REQUIRE_UI_PACKAGES: the same for embark, embark-consult,
+#   marginalia and vertico (CI sets it; the release must not).
+# The emrs release workflow sets EMRS_MODULE_FILE and EMRS_EL_DIR to test
+# each released module.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
@@ -63,7 +66,7 @@ else
     fi
 fi
 # Extra load-path directories, colon-separated, e.g. for consult,
-# compat and wgrep.  They become the positional parameters, as -L arguments.
+# compat, wgrep and embark.  They become the positional parameters, as -L arguments.
 set --
 if [ -n "${QUARRY_TEST_LOAD_PATH:-}" ]; then
     set -f
@@ -93,6 +96,18 @@ if [ -n "${missing:-}" ] && [ -n "${QUARRY_TEST_REQUIRE_PACKAGES:-}" ]; then
     echo "run-ert.sh: QUARRY_TEST_REQUIRE_PACKAGES is set, so missing packages are an error" >&2
     exit 1
 fi
+for package in embark embark-consult marginalia vertico; do
+    if ! "${EMACS:-emacs}" --batch "$@" --eval \
+         "(kill-emacs (if (require '$package nil t) 0 1))" \
+         >/dev/null 2>&1; then
+        echo "run-ert.sh: $package not found; the tests that need $package are skipped (see QUARRY_TEST_LOAD_PATH)"
+        missing_ui=yes
+    fi
+done
+if [ -n "${missing_ui:-}" ] && [ -n "${QUARRY_TEST_REQUIRE_UI_PACKAGES:-}" ]; then
+    echo "run-ert.sh: QUARRY_TEST_REQUIRE_UI_PACKAGES is set, so missing packages are an error" >&2
+    exit 1
+fi
 exec "${EMACS:-emacs}" --batch --module-assertions \
     -L "$out" -L "$emrs_el" "$@" \
     --eval "(setq emrs-install-directory (file-name-as-directory (make-temp-file \"emrs-install\" t)) emrs-install-download 'never)" \
@@ -101,4 +116,5 @@ exec "${EMACS:-emacs}" --batch --module-assertions \
     -l "$root/tests/quarry-consult-grep-tests.el" \
     -l "$root/tests/quarry-grep-tests.el" \
     -l "$root/tests/quarry-grep-wgrep-tests.el" \
+    -l "$root/tests/quarry-packages-tests.el" \
     --eval "(ert-run-tests-batch-and-exit (or (getenv \"ERT_SELECTOR\") t))"

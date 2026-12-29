@@ -22,7 +22,7 @@ clones or pulls it. `:build (:not compile)` leaves no `.elc` that would
 shadow edits. The checkout is a `-snapshot` version, so the first command
 asks to build the module with cargo, and the installer puts it in
 `emrs-install-directory` (by default `emrs/modules/` in
-`user-emacs-directory`) under `quarry/0.3.0-snapshot/`, not in `lisp/`.
+`user-emacs-directory`) under `quarry/0.4.0-snapshot/`, not in `lisp/`.
 It also needs the `emrs` recipe with `:files ("elisp/*.el")` (see the
 README). A new Emacs offers a rebuild by itself when `src/`, `build.rs`,
 `Cargo.toml` or `Cargo.lock` is newer than the installed module.
@@ -88,10 +88,25 @@ QUARRY_TEST_LOAD_PATH=~/.emacs.d/straight/build/consult:~/.emacs.d/straight/buil
   still run.
 - `tests/quarry-grep-wgrep-tests.el` needs wgrep. Without it those tests
   are skipped, except the one for the refusals of `e`.
+- `tests/quarry-packages-tests.el` runs quarry's prompts with embark,
+  embark-consult, marginalia and vertico. A test is skipped when a
+  package it needs is missing; those of the consult commands and the live
+  grep need consult too.
+
+`tests/install-test-packages.sh` installs the packages into `target/elpa`
+and prints the value for `QUARRY_TEST_LOAD_PATH`: consult and wgrep, and
+with `--ui` the other four too.
+
+```sh
+QUARRY_TEST_LOAD_PATH=$(tests/install-test-packages.sh --ui) tests/run-ert.sh
+```
 
 With `QUARRY_TEST_REQUIRE_PACKAGES` set to any non-empty value, a missing
 consult or wgrep is an error instead of skipped tests. CI and the release
-workflow set it.
+workflow set it. `QUARRY_TEST_REQUIRE_UI_PACKAGES` does the same for
+embark, embark-consult, marginalia and vertico. Only CI sets it: the
+release neither installs nor needs them, so that a new version of one of
+them cannot stop a release.
 
 Rerun the suite with these packages after upgrading consult, wgrep or
 transient: quarry uses internals of each (ADRs 0008, 0013, 0016, 0018).
@@ -138,14 +153,14 @@ Versions follow ADR 0026: between releases three places carry the same
 The test `quarry-test-module-versions-agree` checks that they agree.
 
 1. On a branch, set all three to the release version, for example
-   `0.2.0`, run `cargo build` to update `Cargo.lock`, and merge the pull
-   request.
+   `0.3.0`, run `cargo build` to update `Cargo.lock`, update the versions
+   in the README ("Status" and the pinned tag), and merge the pull request.
 2. Tag the merge commit and push the tag:
 
    ```sh
    git switch master && git pull --ff-only
-   git tag v0.2.0
-   git push origin v0.2.0
+   git tag v0.3.0
+   git push origin v0.3.0
    ```
 
    Use a lightweight tag: the README tells Doom users to pin the commit
@@ -154,10 +169,10 @@ The test `quarry-test-module-versions-agree` checks that they agree.
    `v<version>/` (ADR 0027).
 3. Check the release: three module files and `SHA256SUMS`.
 4. On a branch, set all three versions to the next snapshot, for example
-   `0.3.0-snapshot`, and merge it.
+   `0.4.0-snapshot`, and merge it.
 
 If a platform's tests fail, nothing is published. Fix the cause, delete
-the tag (`git push origin :v0.2.0`, `git tag -d v0.2.0`) and tag again.
+the tag (`git push origin :v0.3.0`, `git tag -d v0.3.0`) and tag again.
 
 ## CI
 

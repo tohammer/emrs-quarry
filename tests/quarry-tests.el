@@ -1218,6 +1218,140 @@ It is the current project of the directories below it, and of no others."
           (when (quarry--rec-p rec)
             (emrs-stop (quarry--rec-instance rec))))))))
 
+;; `*' with an exception for the ignore file hides everything else, so the
+;; walk of the directory uses no ignore files, as grep there.
+(defconst quarry-test--hiding-ignore-files
+  '((".gitignore" . "*\n!.gitignore\n")
+    (".gitignore" . "/*\n!.gitignore\n")
+    (".gitignore" . "*\n!/.gitignore\n")
+    (".ignore" . "*\n!.ignore\n"))
+  "Ignore files, as (NAME . RULES), that hide everything but themselves.")
+
+(defun quarry-test--target-files (dir &optional no-wait)
+  "Return (ONE-SHOT . FILES) for finding files below DIR.
+NO-WAIT is as for `quarry--dir-target'."
+  (let* ((target (quarry--dir-target dir no-wait))
+         (rec (and (quarry--rec-p (car target)) (car target))))
+    (unwind-protect
+        (progn
+          (when rec
+            (emrs-call-sync (quarry--rec-instance rec) '(:rescan) 10))
+          (cons (and rec t)
+                (sort (all-completions
+                       "" (quarry--table (car target) (cdr target)))
+                      #'string<)))
+      (when rec
+        (emrs-stop (quarry--rec-instance rec))))))
+
+(ert-deftest quarry-test-dir-target-hidden-but-for-the-ignore-file ()
+  "A directory that its ignore file hides but for itself lists everything."
+  (pcase-dolist (`(,name . ,rules) quarry-test--hiding-ignore-files)
+    (quarry-test--with-dir-project dir
+      (make-directory (concat dir "data/js") t)
+      (write-region rules nil (concat dir "data/" name) nil 'silent)
+      (write-region "" nil (concat dir "data/a.txt") nil 'silent)
+      (write-region "" nil (concat dir "data/js/b.txt") nil 'silent)
+      (emrs-call-sync (quarry--rec-instance (quarry--ensure dir)) '(:rescan) 10)
+      (should (equal (cons rules (quarry-test--target-files (concat dir "data/")))
+                     (list rules t name "a.txt" "js/b.txt"))))))
+
+(ert-deftest quarry-test-dir-target-only-an-ignore-file ()
+  "A directory that holds nothing but an ignore file still offers it.
+With another file the project's index answers."
+  (quarry-test--with-dir-project dir
+    (make-directory (concat dir "data"))
+    (write-region "*.zz\n" nil (concat dir "data/.gitignore") nil 'silent)
+    (emrs-call-sync (quarry--rec-instance (quarry--ensure dir)) '(:rescan) 10)
+    (should (equal (cdr (quarry-test--target-files (concat dir "data/")))
+                   '(".gitignore")))
+    (write-region "" nil (concat dir "data/a.txt") nil 'silent)
+    (emrs-call-sync (quarry--rec-instance (quarry--ensure dir)) '(:rescan) 10)
+    (should (equal (quarry-test--target-files (concat dir "data/"))
+                   '(nil ".gitignore" "a.txt")))))
+
+(ert-deftest quarry-test-dir-target-hiding-root ()
+  "The same at the project's root, also before its first walk has ended.
+The project's index itself stays as it is."
+  (dolist (no-wait '(nil t))
+    (let* ((dir (quarry-test--make-tree '("a.txt" "js/b.txt")))
+           (project-find-functions (list (quarry-test--project-finder dir))))
+      (unwind-protect
+          (progn
+            (write-region "*\n!.gitignore\n" nil (concat dir ".gitignore")
+                          nil 'silent)
+            (should (equal (quarry-test--target-files dir no-wait)
+                           '(t ".gitignore" "a.txt" "js/b.txt")))
+            (should (equal (all-completions "" (quarry--table dir))
+                           '(".gitignore"))))
+        (quarry-stop-all)
+        (quarry-test--wait (lambda () (zerop (hash-table-count quarry--instances))) 3)
+        (delete-directory dir t)))))
+
+(ert-deftest quarry-test-dir-target-new-instance-at-root ()
+  "The index of a project that has files answers, also without waiting."
+  (quarry-test--with-dir-project dir
+    (quarry-stop-all)
+    (quarry-test--wait (lambda () (zerop (hash-table-count quarry--instances))) 3)
+    (should (equal (quarry--dir-target dir t) (cons dir nil)))))
+
+(defun quarry-test--waits-at-new-root-p (dir)
+  "Return non-nil when a new, empty index of DIR is waited for.
+That is when finding files there without waiting; the index is a fake
+that is walking, and that has the ignore file alone after the wait."
+  (let ((status '(:indexing t :files 0))
+        (waited nil))
+    (cl-letf (((symbol-function 'quarry--call-sync)
+               (lambda (_target request &rest _)
+                 (should (equal request '(:status)))
+                 status))
+              ((symbol-function 'quarry-query)
+               (lambda (&rest _) '(:total 1 :paths (".gitignore"))))
+              ((symbol-function 'quarry--await-first-page)
+               (lambda (target)
+                 (should (equal target dir))
+                 (setq waited t
+                       status '(:indexing nil :files 1)))))
+      ;; The index answers unless the wait has shown that it is hidden.
+      (should (eq (quarry--index-serves-p dir "" t) (not waited)))
+      waited)))
+
+(ert-deftest quarry-test-dir-target-waits-only-for-a-hidden-root ()
+  "Without waiting, only ignore files that may hide the root are waited for."
+  (let ((dir (quarry-test--make-tree '("a.txt"))))
+    (unwind-protect
+        (progn
+          (should-not (quarry-test--waits-at-new-root-p dir))
+          (dolist (name '(".gitignore" ".ignore"))
+            (let ((file (concat dir name))
+                  (coding-system-for-write 'no-conversion))
+              (pcase-dolist
+                  (`(,waits . ,rules)
+                   `((t "*" "*\n" "/*\n" "**\n" "/**\n" "**/*\n" "*\n!.gitignore\n"
+                        "*.o\n* \t\n" "*\r\n!.gitignore\r\n" "# all\r\n/*\r\n"
+                        "\xef\xbb\xbf*\n" "\xff\n*\n")
+                     (nil "" "\n" "/\n" "*.o\n/build/\n" "#*\n# *\n" " *\n" "!*\n"
+                          "*/\n" "\\*\n" "a*\n*a\n" "dist/*\n" "* a\n"
+                          ;; Beyond the part that is read.
+                          ,(concat (make-string 100000 ?a) "\n*\n"))))
+                (dolist (text rules)
+                  (write-region text nil file nil 'silent)
+                  (should (equal (list name text (quarry-test--waits-at-new-root-p dir))
+                                 (list name text waits)))))
+              (delete-file file)
+              ;; What cannot be read is no error.
+              (make-directory file)
+              (should-not (quarry-test--waits-at-new-root-p dir))
+              (delete-directory file)
+              (make-symbolic-link "not-there" file)
+              (should-not (quarry-test--waits-at-new-root-p dir))
+              (delete-file file)
+              (unless (zerop (user-uid))
+                (write-region "*\n" nil file nil 'silent)
+                (set-file-modes file 0)
+                (should-not (quarry-test--waits-at-new-root-p dir))
+                (delete-file file)))))
+      (delete-directory dir t))))
+
 (ert-deftest quarry-test-dir-target-indexing-without-files ()
   "A probe with :indexing t but no files below the directory gets a one-shot record."
   (quarry-test--with-dir-project dir

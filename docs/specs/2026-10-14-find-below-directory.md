@@ -89,10 +89,13 @@ They hide it when they exclude it or a
 directory above it (up to the top level of its repository), or every name
 in it (`dist/*`) without an exception for something that is there (one for
 the ignore file itself does not count). In a directory that is not
-ignored they apply as before, and `:ignores` always does.
+ignored they apply as before, and `:ignores` always does. A named
+directory whose own rules hide every name in it, `*` with `!.gitignore`
+included, counts as hidden.
 
 With a watcher the same holds when the files above the root hide all of it.
-A project whose own ignore file hides everything stays empty.
+The index of a project whose own ignore file hides everything stays empty
+but for that file, if it is excepted.
 
 ### Elisp: records, targets and queries (`lisp/quarry.el`)
 
@@ -123,16 +126,25 @@ A project whose own ignore file hides everything stays empty.
 local, existing directory DIR:
 
 1. `(project-current nil dir)`. If there is a project with a local root,
-   compare the true names of DIR and the root. If DIR is the root, the
-   result is `(ROOT . nil)`.
-2. If DIR is below the root, REL is DIR's true name relative to the
-   root's, with a trailing `/`. `quarry--prepare` the root (with the
-   caller's NO-WAIT), then query `:text "" :limit 1 :dir REL`. If the
-   reply has `:total` above 0, the result is `(ROOT . REL)`.
-3. Otherwise (no project, a remote project root, DIR not below the
-   root's true name, or no indexed files below DIR, whether or not the
-   project's walk is still running) start a one-shot record for DIR and
-   `quarry--prepare` it. The result is `(REC . nil)`.
+   compare the true names of DIR and the root. If DIR is the root or
+   below it, REL is DIR's true name relative to the root's, with a
+   trailing `/`, or empty for the root. `quarry--prepare` the root (with
+   the caller's NO-WAIT).
+2. The project's index answers, `(ROOT . REL)` with nil for the root,
+   unless it has nothing there but `.gitignore` or `.ignore` files, the
+   names that do not count when ignore files hide a whole directory.
+   Those, asked of the index with `:text "" :limit 2 :dir REL`, may stand
+   for a directory that its own `*` hides but for them; only a walk of it
+   can tell. A directory that holds nothing else is then walked too, with
+   the same result. For the root, `(:status)` with more than 2 files
+   answers without a query, and an empty index that is still walking is
+   kept. With NO-WAIT it is first waited for a first page if the root's
+   own `.gitignore` or `.ignore` has a line that can hide everything (`*`,
+   `/*`, `**`, `/**`), and only then.
+3. Otherwise (also no project, a remote project root or DIR not below the
+   root's true name; below the root also while the project's walk has not
+   reached DIR) start a one-shot record for DIR and `quarry--prepare` it.
+   The result is `(REC . nil)`.
 
 The commands check DIR first: a remote DIR is a `user-error` "quarry
 finds files in local directories only: DIR"; a missing one is a

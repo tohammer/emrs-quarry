@@ -807,6 +807,27 @@ step, with whatever version of consult is installed."
       (quarry-test-consult-grep--end 1 'done)
       (should-not (quarry-test-consult-grep--notes (current-buffer))))))
 
+(ert-deftest quarry-test-consult-grep-step-long-lines ()
+  "The note counts the files searched without their long lines."
+  (quarry-test-consult-grep--with-step step
+    (with-temp-buffer
+      (insert "Grep: foo")
+      (funcall step 'setup)
+      (cl-loop for (input . summary) in
+               '(("foo" :lines 0 :truncated nil :long-lines 1)
+                 ("fo" :lines 1000 :truncated t :long-lines 2)
+                 ("f" :lines 0 :truncated nil :long-lines 0))
+               for note in '(" [1 file searched without a line over 64 MiB]"
+                             " [first 1000 hits, 2 files searched without a line over 64 MiB]"
+                             nil)
+               for n from 0 do
+               (funcall step input)
+               (should-not (quarry-test-consult-grep--notes (current-buffer)))
+               (quarry-test-consult-grep--batch n (cons :summary summary))
+               (quarry-test-consult-grep--end n 'done)
+               (should (equal (mapcar #'car (quarry-test-consult-grep--notes (current-buffer)))
+                              (and note (list note))))))))
+
 (ert-deftest quarry-test-consult-grep-step-no-minibuffer ()
   "Without a captured buffer, or with a dead one, a note is not shown."
   (quarry-test-consult-grep--with-step step

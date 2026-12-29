@@ -1,7 +1,8 @@
 # 0029 — Ignore files are read from the top level of the repository downwards
 
 Date: 2026-12-27
-Status: accepted
+Status: accepted; amended by ADR 0032 (the `info/exclude` of linked worktrees and
+submodules is watched)
 
 ## Context
 
@@ -85,3 +86,14 @@ in the walk of grep and in the watcher.
   directories, 15 % less on a directory of checkouts with 83,000 files.
 - Only a git repository is a boundary. In a Jujutsu workspace without a
   `.git`, or a Mercurial or Subversion checkout, files above still count.
+
+## Amendment 2026-12-29: finding a file in a directory of a project
+
+The index of a project that is not ignored respects a `*`, so under `*`
+with `!.gitignore` it holds that file only, while grep there searches
+everything. Finding a file in a directory therefore does not use the
+project's index when that has nothing there but `.gitignore` or `.ignore`
+files, or nothing: it walks the directory once, as for any named
+directory. The rule stays in the module; Lisp only asks the index, which
+does not look at the disk for it (ADR 0030). The project's index and
+`quarry-find-file` are unchanged.

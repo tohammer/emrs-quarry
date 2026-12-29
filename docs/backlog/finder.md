@@ -135,19 +135,12 @@ Origin: full review of emrs, quarry and emrs-dirdiff, 2026-12-26. Its other
 findings are fixed on the branch `fix/review-2026-12-26`; these were
 found while fixing.
 
-- **A symlink's target outside the watched directories** is noticed only at
-  the next change inside the project.
-- **The exclude file of a linked worktree or submodule is not watched**
-  (`quarry-rescan` applies a change; README).
-- **A hanging file system can still block the service** when a walk starts
-  or watches are added. The check of the root at every request no longer
-  does (ADR 0028).
-- **embark, marginalia and vertico are not installed in CI;** the ERT tests
-  imitate embark's transformers. Adding embark to
-  `tests/install-test-packages.sh` would allow a real test.
-- **`*` plus `!.gitignore` in a directory that is not ignored:** there the
-  project's index offers only that file, but grep searches everything.
-- **`actions/checkout` in `ci.yml` is not pinned to a commit.**
+- **A full walk hangs with the target of a symbolic link** on a file system
+  that does not answer: new ignore rules and `quarry-rescan` wait for it
+  (ADRs 0030, 0031).
+- **A hanging file system can still block Emacs itself,** which looks for the
+  project of the current directory and visits the chosen file on its own
+  thread. The service goes on answering (ADR 0030).
 
 ## Extensions weighed on 2026-12-26: finder
 

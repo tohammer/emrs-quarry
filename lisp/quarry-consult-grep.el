@@ -411,14 +411,16 @@ is parsed with `quarry-consult-grep--parse' and sent as a stream; the
 search it supersedes is cancelled.  The candidates of the previous
 input stay until the first ones of the new search arrive.  A search
 collects at most `quarry-consult-grep-max-lines' hits.  Errors and the
-notice of a search that stopped there are shown after the minibuffer
-input, not with `message', which would hide the input."
+notices of a search that stopped there or left out a line over 64 MiB
+are shown after the minibuffer input, not with `message', which would
+hide the input."
   (lambda (sink)
     (let ((input nil)                   ; current input, nil when none
           (call nil)                    ; running call
           (serial 0)                    ; number of the running call
           (fresh nil)                   ; non-nil until candidates were sent
           (truncated nil)               ; hits of a search that was cut
+          (long nil)                    ; notice of long lines left out
           (buffer nil)                  ; the minibuffer's buffer
           (overlay nil))                ; the note
       (cl-labels
@@ -451,7 +453,8 @@ input, not with `message', which would hide the input."
                                  (quarry-consult-grep--candidates item))))
                    (:summary
                     (setq truncated (and (plist-get (cdr item) :truncated)
-                                         (plist-get (cdr item) :lines))))))
+                                         (plist-get (cdr item) :lines))
+                          long (quarry-grep--long-lines-text (cdr item))))))
                (when candidates
                  ;; Flush only now, so that the old candidates stay
                  ;; until the new ones arrive.
@@ -465,8 +468,11 @@ input, not with `message', which would hide the input."
                 (when fresh
                   (funcall sink 'flush))
                 (funcall sink [indicator finished])
-                (when truncated
-                  (note (format "first %s hits" truncated) 'shadow)))
+                (when-let* ((notices
+                             (delq nil (list (and truncated
+                                                  (format "first %s hits" truncated))
+                                             long))))
+                  (note (string-join notices ", ") 'shadow)))
                ('failed
                 (fail (format "%s" (plist-get err :message))))))
            (search ()
@@ -481,7 +487,8 @@ input, not with `message', which would hide the input."
                            (funcall sink 'flush)
                            (funcall sink [indicator finished]))
                        (setq fresh t
-                             truncated nil)
+                             truncated nil
+                             long nil)
                        (setq call (emrs-call-stream
                                    (quarry-grep--ensure-instance)
                                    (let ((quarry-grep-max-lines

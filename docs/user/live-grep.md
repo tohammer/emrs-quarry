@@ -54,7 +54,9 @@ The search part is a list of terms, then, after ` -- `, options:
   says otherwise.
 
 A search collects at most `quarry-consult-grep-max-lines` hits (1000); a
-search that stopped there shows `[first 1000 hits]` after the input.
+search that stopped there shows `[first 1000 hits]` after the input. A
+line of more than 64 MiB is not searched; the same place then says
+`[1 file searched without a line over 64 MiB]`.
 Errors, such as an invalid regexp or an unknown option, show in the same
 place.
 

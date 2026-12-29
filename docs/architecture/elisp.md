@@ -187,20 +187,32 @@ or error.
 local, existing directory DIR is answered from and returns `(TARGET .
 REL)`:
 
-1. `(project-current nil dir)` gives a project with a local root, and the
-   true names of DIR and the root are equal: `(ROOT . nil)`, the whole
-   index of the project.
-2. DIR is below the root (true names, so a symlinked path works):
-   REL is DIR's true name relative to the root's, with a trailing `/`.
-   The root is prepared (`quarry--prepare`, with NO-WAIT), then queried
-   with `:text "" :limit 1 :dir REL`. When the reply has `:total` above 0,
-   the result is `(ROOT . REL)`: queries carry `:dir REL` and the candidates are relative to DIR.
-3. Otherwise (no project, a remote project root, DIR not below the root's
-   true name, or no indexed file below DIR, as in an ignored
-   `node_modules/` or a directory a running walk has not reached; the
-   `:indexing` flag does not count): a one-shot record for DIR is started with
-   `quarry--start` and prepared, and the result is `(REC . nil)`. If
-   preparing fails, the instance is stopped before the error goes on.
+1. `(project-current nil dir)` gives a project with a local root, and DIR
+   is the root or below it (true names, so a symlinked path works): REL is
+   DIR's true name relative to the root's, with a trailing `/`, or `""`
+   for the root. The root is prepared (`quarry--prepare`, with NO-WAIT),
+   and `quarry--index-serves-p` asks whether its index answers. If so, the
+   result is `(ROOT . REL)`, with nil for an empty REL: queries carry
+   `:dir REL` and the candidates are relative to DIR.
+2. The index answers unless all it has there, by a query with `:text ""
+   :limit 2`, are `.gitignore` or `.ignore` files, or nothing. Ignore
+   files may then hide the whole directory, which only a walk of it finds
+   out (`walk::ignore_files_for`; the service does not look at the disk
+   for a query, ADR 0030). For the root, `:status` comes first, since a
+   query scores the whole index: with more than 2 files it answers. An
+   empty index of the root that is still walking answers too. When NO-WAIT
+   left out the wait for a first page, it takes place here if the root's
+   own `.gitignore` or `.ignore` has a line for every name, such as `*` or
+   `/*` (`quarry--may-hide-everything-p`, which reads the first 64 KiB of
+   each): only then may the walk find nothing else. That is a hint whether
+   to wait; what is hidden the module decides. Any other new project opens
+   at once.
+3. Otherwise (also no project, a remote project root, or DIR not below the
+   root's true name): a one-shot record for DIR is started with
+   `quarry--start` and prepared, and the result is `(REC . nil)`. Below
+   the root that includes a directory a running walk has not reached; the
+   `:indexing` flag does not count. If preparing fails, the instance is
+   stopped before the error goes on.
 
 `quarry--check-directory` runs first in both commands: a remote DIR is a
 `user-error` ("quarry finds files in local directories only") and a

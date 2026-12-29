@@ -56,7 +56,7 @@ architecture.md or an ADR.
   and a new Emacs offers the rebuild by itself; a new file in `lisp/`
   needs the package's build directory removed and then a `doom sync`,
   before Emacs is restarted. The module is loaded from
-  `emrs-install-directory` (`quarry/0.3.0-snapshot/`), not from `lisp/`.
+  `emrs-install-directory` (`quarry/0.4.0-snapshot/`), not from `lisp/`.
 - The test that compares the menu with the mode map reads an internal of
   transient (`transient--layout`). After a transient or Emacs upgrade,
   rerun `tests/run-ert.sh`; a failure of

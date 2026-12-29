@@ -104,7 +104,8 @@ Search finished: 3 lines in 2 files, 61 ms
 - Each file heading shows the file's number of hits.
 - The last line says `Searching…` while results arrive, then the totals
   and the time. It also reports a search that stopped at
-  `quarry-grep-max-lines`, unreadable files, a cancellation or an
+  `quarry-grep-max-lines`, unreadable files, files with a line too long
+  to search, a cancellation or an
   invalid regexp. For an invalid regexp, point goes to the faulty
   filter; press `RET` to correct it.
 
@@ -369,6 +370,9 @@ The template syntax is that of `rg -r`:
 - `C-c C-k` leaves the preview. `e` is refused in a preview.
 - Lines shown cut or not valid UTF-8 are not replaced; the status line
   counts them.
+- In a file with a line of more than 64 MiB nothing is replaced. Its
+  other matches are shown, and the status line and the confirmation count
+  them.
 
 ### What `C-c C-c` writes
 
@@ -403,6 +407,7 @@ written. A file is left alone, and all its lines are rejected, when:
 - the file holds bytes that its encoding does not have, such as a Latin-1
   character in a file whose coding cookie says UTF-8, also when a buffer
   visits it;
+- the file has a line of more than 64 MiB by now;
 - a buffer visits the file and the file is write-protected;
 - the buffer visits the file literally (`find-file-literally`,
   `no-conversion`, `raw-text`) and the new text is not ASCII.
@@ -524,9 +529,11 @@ Faces: `quarry-grep-match`, `quarry-grep-match-secondary`,
 - Symbolic links are not followed; a file is found under its real path.
 - `.git`, `.hg`, `.svn` and `.jj` are never searched; files with a NUL
   byte are skipped as binary.
-- A file with a line of more than 64 MiB, such as a database dump on one
-  line, is not searched, since Emacs would run out of memory. The status
-  line counts it: `1 file skipped (could not be read)`.
+- A line of more than 64 MiB, as in some database dumps, is not searched
+  and not shown as context, to limit the memory Emacs needs. The other
+  lines of the file are searched, and the status line says so: `1 file
+  searched without a line over 64 MiB`. Nothing is replaced in such a
+  file.
 - A file whose lines are so long that the context lines asked for take
   more than 64 MiB (1,000 lines of 100 kB) is shown without context
   lines.

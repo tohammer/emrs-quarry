@@ -85,6 +85,11 @@ directories). `ci.yml`'s "Install consult and wgrep" step calls it
 instead of its inline Elisp; the release's `test-command` calls it too.
 The script uses `${EMACS:-emacs}`, like `run-ert.sh`.
 
+With `--ui` the script installs embark, embark-consult, marginalia and
+vertico from GNU ELPA too. CI passes it and sets
+`QUARRY_TEST_REQUIRE_UI_PACKAGES`; the release does neither, so that a
+new version of one of these packages cannot stop a release.
+
 ### `run-ert.sh` with a given module
 
 When `EMRS_MODULE_FILE` is set, `tests/run-ert.sh`:

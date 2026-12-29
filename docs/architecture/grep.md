@@ -137,20 +137,40 @@ every file across the refills of its buffer, with or without a match.
 
 The searcher reads a file through a buffer that holds a whole line. Each
 walker thread's buffer is limited to 64 MiB (`MAX_BUFFER` in
-`search.rs`, the searcher's `heap_limit`); a line that does not fit is an
-error of its file, which is counted as `:skipped` like one that cannot be
-read, gives no lines, also not those before the long one, and the search
-goes on. A thread keeps its buffer until the search ends.
+`search.rs`, the searcher's `heap_limit`). A thread keeps its buffer
+until the search ends.
+
+A line that does not fit, with its `\n`, is left out; the other lines of
+its file are searched and keep their numbers. The searcher fails on such
+a file with an error of its own (not of the system). Only then does
+`Worker::search` read the file again, so other files cost nothing more:
+
+1. `long_lines::find` reads it through a small buffer and notes the
+   number and the place of each long line. The text is decoded first,
+   with the crate and the settings that `grep-searcher` uses
+   (`encoding_rs_io`), so a UTF-16 line counts as the UTF-8 that is
+   searched. It also returns the length of that text.
+2. A new searcher reads it through `long_lines::Without`, which gives an
+   empty line for each long one, and a NUL byte if it held one, so the
+   file is still found binary. The sink drops what the searcher reports
+   for those line numbers: such a line is neither a hit, also not of a pattern that an
+   empty line matches, nor context. Between context lines the result
+   buffer shows a gap there. It ends at the length from step 1: what a
+   growing file gained since may be more of its last line, which would
+   not fit again.
+
+Such a file counts in the summary's `:long-lines`, not in `:skipped`, and
+its item has `:long-lines t` (see "Replace"). Every read from the file in
+these two steps asks first whether the search was stopped: the live grep supersedes a search
+with every input, and a dump of many GB on one line has no match at which
+a thread would notice.
 
 The same buffer holds the context lines before the current one, or as
 many as `:after` when that is more, so a file of long lines can exceed
-it although each line fits (1,000 lines of 100 kB). `Worker::search`
-therefore reads a file whose search failed with an error of the searcher
-itself (not of the system) a second time without context, when the
-search has any, and sends it without context lines. Only a line that
-does not fit alone gets the file skipped. The searcher of the second
-read replaces the first one meanwhile, so a thread never has two
-buffers.
+it although each line fits (1,000 lines of 100 kB). Such a file is
+searched and sent without context lines: at once when step 1 finds no
+long line, else when step 2 fails too. The searcher of each read replaces
+the one before, so a thread never has two buffers.
 
 Measured on 2026-12-26 in batch Emacs (release build, 8 threads), peak
 resident size of the Emacs process, of which about 70 MB are Emacs and
@@ -165,6 +185,18 @@ the module:
 | 8 of 150 MB | 64 MiB | 595 MB | 1.5 s |
 | 8 of 150 MB | 32 MiB | 333 MB | 0.4 s |
 | 8 of 150 MB | 16 MiB | 202 MB | 0.2 s |
+
+Measured on 2026-12-29 in the same way, but on a busier machine, four
+searches in one Emacs, for a word that is not in the long lines:
+
+| Files | Code | Peak | Median time |
+|---|---|---|---|
+| 1 of 300 MB, one line | the file is skipped | 140 MB | 0.08 s |
+| 1 of 300 MB, one line | the line is left out | 141 MB | 0.28 s |
+| 8 of 150 MB, a short line before and after the long one | the file is skipped | 599 MB | 0.36–0.43 s |
+| 8 of 150 MB, a short line before and after the long one | the line is left out | 583 MB | 0.55–0.60 s |
+
+A search of 25,000 source files (0.5 GB) takes the same time as before.
 
 The worst case is the limit times the number of threads. 64 MiB keeps
 that at about 0.5 GB for 8 threads and still searches minified code and
@@ -219,7 +251,8 @@ in the counting phase as in the walk before it.
 Each walker thread asks the stream's token at every walk entry; the token
 is cancelled by `emrs-cancel` and when the instance stops. A send that
 finds the stream closed has the same effect. The stop flag is set, the
-walk quits, a thread inside a file stops at its next matching line, and
+walk quits, a thread inside a file stops at its next matching line (in a
+file with a long line, at its next read; see "Memory"), and
 the search task ends without a summary. A panic in a walker thread sets
 the stop flag too and reaches emrs through the search task, which logs it;
 the stream then ends as failed and the instance keeps running.
@@ -597,7 +630,11 @@ have a new text, and those switched on) and `quarry-grep--replace-inexact`
 (lines without `:replacements`, or whose `:replacements` are not as many
 as their `:spans`, which show as without a template; the service always
 pairs them, see `Filters::replacements`, so the second is a guard). A
-file whose lines are all inexact is shown.
+file whose lines are all inexact is shown. In a file with `:long-lines`
+the service sends `:replacements` nil for every exact line, so none can
+be replaced; `quarry-grep--replace-long` counts these lines, and the
+status line, the question to replace and the refusal without a
+switched-on match say why (`quarry-grep--replace-long-text`).
 
 **`x`.** `quarry-grep-toggle-filter` on a filter line works as before.
 During a preview that was not applied it goes to
@@ -692,7 +729,8 @@ the same helper.
   `last-coding-system-used`. No format decoding (`format-alist`, such as
   `text/enriched`), no `after-insert-file-functions` and no handler of
   compressed or encrypted files runs, so the buffer's lines are the
-  file's lines. `quarry-grep--read-file` returns (CODING UTF-8 EXACT).
+  file's lines. `quarry-grep--read-file` returns (CODING UTF-8 EXACT
+  LONG).
 - A file decoded with a coding system whose type is not `utf-8`,
   `utf-16` or `undecided` but whose bytes hold a UTF-8 sequence (UTF-8
   with a stray byte, read as Latin-1) is rejected as a whole with "the
@@ -714,6 +752,12 @@ the same helper.
   (`quarry-grep--bad-bytes`). The
   cost is one `encode-coding-string` per file, too small to show in the
   bench.
+- A file with a line over 64 MiB (`quarry-grep--max-line`, the service's
+  limit) is rejected as a whole with "the file has a line over 64 MiB",
+  visited or not. The preview has nothing to replace in such a file; this
+  is for one that got the line after the search.
+  `quarry-grep--long-line-p` measures as the service does: the bytes of
+  the file, for UTF-16 those of its text as UTF-8.
 - `quarry-grep--replace-lines` goes to each line N, counted from the
   start of the widened buffer, and compares it with OLD
   (`quarry-grep--line-is-p`). In a file with mixed line ends Emacs leaves
@@ -735,7 +779,7 @@ the same helper.
   encode (`quarry-grep--unencodable`, with the message of the temporary
   buffer path). That coding system (`quarry-grep--save-coding`) is
   `buffer-file-coding-system`, with `undecided` changed to UTF-8 as
-  below. The three checks of the temporary buffer path hold here too
+  below. The checks of the temporary buffer path hold here too
   (`quarry-grep--buffer-encoding-reason`), before any change: the
   unmodified buffer, encoded with it, must give the file's bytes, and a
   file whose encoding is ambiguous or that holds bytes not valid in it is
@@ -1058,7 +1102,8 @@ previous candidates stay until then. `cancel` (from
 `consult--async-min-input`) and `destroy` cancel the stream; `cancel`
 also sends `[indicator killed]`, because the cancelled stream's end is
 ignored and nothing else would end the indicator. Errors and the
-notice of a search that reached the cap are a *note*: an overlay with
+notices of a search that reached the cap or left out long lines
+(`:long-lines` of the summary) are a *note*: an overlay with
 an `after-string` at the end of the minibuffer, in the buffer captured
 at `setup`, since the callbacks run with any buffer current. `message`
 would hide the input. Of a message with several lines the last one is

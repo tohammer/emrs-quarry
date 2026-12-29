@@ -149,6 +149,12 @@ A kept line without `:replacements` (an inexact line) has no
 status line counts these lines as "cannot be replaced (shortened or not
 UTF-8)". A file whose matches are all of that kind is still shown.
 
+(Added on 2026-12-29:) nothing is replaced in a file with a line of more
+than 64 MiB, which the search leaves out. Its other matches are shown,
+its exact lines have `:replacements` nil, and the status line and the
+question say "N lines cannot be replaced: their file has a line over
+64 MiB"; so does the refusal when no match is switched on.
+
 The two faces are `defface`s in the group of quarry-grep. Defaults:
 `quarry-grep-replace-old` inherits `quarry-grep-match` and adds
 `:strike-through t`. `quarry-grep-replace-new` has the colours of
@@ -339,6 +345,7 @@ about 13 s without; the backlog records it.)
 | A visiting buffer's encoding cannot hold a new text (added after the second review) | its lines are rejected with the message of the temporary buffer; the buffer is not changed |
 | A file's decoded text does not encode back to its bytes (added after the second review) | its lines are rejected: "the file does not read back as it is (encoding or line ends)"; nothing is written |
 | A file holds bytes that its encoding does not have (added on 2026-12-26) | its lines are rejected: "the file holds bytes that are not valid CODING"; nothing is written |
+| A file has a line of more than 64 MiB when it is written, visited or not (added on 2026-12-29) | its lines are rejected: "the file has a line over 64 MiB"; nothing is written |
 | A visiting buffer's file is write-protected (added on 2026-12-26: `save-buffer` would ask) | its lines are rejected: "file is write-protected" |
 | A hook fails or quits after a visiting buffer's file was written (added after the second review) | the lines count as applied; the error is shown, a quit stops after this file |
 | A save hook adds a character that the encoding of the visiting buffer cannot hold (added on 2026-12-27) | nothing is written, the buffer is as before; its lines are rejected: "a save hook added a character that CODING cannot encode: C" |

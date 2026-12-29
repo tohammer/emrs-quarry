@@ -20,7 +20,7 @@ outside the Emacs thread.
 
 ## Status
 
-The latest release is 0.2.0; `master` is on the way to 0.3.0. Built and
+The latest release is 0.3.0; `master` is on the way to 0.4.0. Built and
 used on Linux with Emacs 31.1 in Doom Emacs.
 Each release has a prebuilt module for Linux and Apple-silicon Macs,
 which emrs's installer downloads; elsewhere, and for `master`, it builds
@@ -72,7 +72,7 @@ Requirements:
 
 3. Run `doom sync`, which clones both packages, then restart Emacs.
 4. In a project, press `SPC p f` (`C-c p f` without evil). The first use
-   asks `Build the quarry module 0.3.0-snapshot with cargo?` (answer `y`;
+   asks `Build the quarry module 0.4.0-snapshot with cargo?` (answer `y`;
    the build runs in the buffer `*emrs-install quarry*`) and says to run
    the command again when the build is done. Then type part of a file
    name.
@@ -327,10 +327,11 @@ It differs from `quarry-find-file`:
 `+default/find-file-under-here` or `consult-fd`, with quarry's matcher.
 Candidates are relative to the directory; the query syntax is the same.
 
-- A directory inside the current project is answered from the project's
-  index.
+- The current project's root or a directory inside it is answered from
+  the project's index.
 - Any other local directory, such as `node_modules/` or one outside every
-  project, is walked once for the prompt, following the rules of
+  project, and one of which the index holds nothing but `.gitignore` or
+  `.ignore` files, is walked once for the prompt, following the rules of
   [What is indexed](#what-is-indexed). Large directories such as `~` take
   seconds. `C-g` ends the walk.
 - In a directory whose files are all ignored, such as `dist/` with `dist/`
@@ -340,7 +341,8 @@ Candidates are relative to the directory; the query syntax is the same.
   `build/proj`, and in `build/proj/target`, if that is ignored in turn,
   only its own. Your global excludes and `quarry-ignores` still apply. The
   rules stay when something in the directory is not ignored
-  (`!dist/.gitkeep`).
+  (`!dist/.gitkeep`); an exception for the ignore file itself
+  (`!.gitignore`) does not count.
 
 The plain prompt waits up to a second for the first files and then shows
 what was found by then. The consult prompt fills as the walk goes on.
@@ -393,12 +395,15 @@ Compared with `project-files`:
   For a project that they ignore completely, such as one in `build/`,
   those above the (innermost) ignored directory do not apply.
 - In a linked worktree or a submodule the `info/exclude` of its git
-  directory applies. That file is not watched: after changing it, or an
-  ignore file above the root, run `quarry-rescan`.
+  directory applies, and a change to it too.
+- Ignore files above the root are not watched: after changing one, run
+  `quarry-rescan`.
 - `.git`, `.hg`, `.svn` and `.jj` are never walked.
-- Symbolic links to directories are not followed. A link to a file
-  outside the project or in an ignored directory notices that the file
-  appeared or went at the next change inside the project.
+- Symbolic links to directories are not followed. When the file that a link
+  leads to appears or goes, the link does too, also when the file is outside
+  the project or in an ignored directory; quarry looks at such files when
+  you open the prompt or type. With thousands of such links, or on a slow
+  disk, it can take some keys longer.
 - Hidden files are included unless `quarry-include-hidden` is nil; then a
   line such as `!.github` in an ignore file does not bring one back.
 - File names that are not valid UTF-8 and unreadable directories are
