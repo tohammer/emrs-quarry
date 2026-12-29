@@ -13,7 +13,8 @@ per one-shot instance), and
 provides the commands. An optional file, `lisp/quarry-consult.el`, adds a
 consult front end. Finding a file below a directory uses the same service:
 a directory in a project is a `:dir` query on the project's instance
-when that index has files below it; any other local directory gets a
+when that index has files there other than ignore files; any other local
+directory gets a
 one-shot instance, started without a watcher for one prompt (ADR 0020). The project was renamed from projdex; older specs and
 ADRs use the old name (ADR 0010).
 

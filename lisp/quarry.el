@@ -573,14 +573,42 @@ Signal a `user-error' when it is remote or not an existing directory."
           (t (user-error "Directory does not exist: %s" dir)))
     dir))
 
+(defun quarry--only-ignore-files-p (reply)
+  "Return non-nil when REPLY lists nothing but ignore files, or nothing.
+REPLY answers an empty query for 2 paths.  The names are those that the
+module does not count as kept when ignore files hide a whole directory."
+  (and (<= (or (plist-get reply :total) 0) 2)
+       (seq-every-p (lambda (path) (member path '(".gitignore" ".ignore")))
+                    (plist-get reply :paths))))
+
+(defun quarry--index-serves-p (root rel no-wait)
+  "Return non-nil when the index of ROOT answers for REL.
+REL is as in `quarry--dir-target', \"\" for the root; NO-WAIT is as for
+`quarry--prepare'.  It does not when it has nothing there but ignore
+files: their rules may hide the directory, and then its walk uses none.
+An index of the root that has nothing yet and is still walking does."
+  (if (not (equal rel ""))
+      (not (quarry--only-ignore-files-p (quarry-query root "" 2 nil rel)))
+    ;; `:status' first: unlike a query it does not score a large index.
+    (let ((status (quarry--call-sync root '(:status))))
+      ;; Nothing yet: wait for a first page rather than walk the root twice.
+      (when (and no-wait (plist-get status :indexing)
+                 (eql (plist-get status :files) 0))
+        (quarry--await-first-page root)
+        (setq status (quarry--call-sync root '(:status))))
+      (or (> (plist-get status :files) 2)
+          (and (eql (plist-get status :files) 0) (plist-get status :indexing))
+          (not (quarry--only-ignore-files-p (quarry-query root "" 2)))))))
+
 (defun quarry--dir-target (dir &optional no-wait)
   "Return (TARGET . REL) for finding files below DIR.
 DIR is an absolute, local, existing directory name.  When DIR is the
-root of the current project, that is (ROOT . nil).  When it is below
-the root (compared as true names) and the project index has files below
-it, it is (ROOT . REL), REL being DIR relative to the root with a
-trailing slash.  Otherwise, also when the index is still walking and
-has not reached DIR, it is (REC . nil), REC a one-shot record for DIR.
+root of the current project or below it (compared as true names) and
+the project index answers for it (see `quarry--index-serves-p'), that
+is (ROOT . REL), REL being DIR relative to the root with a trailing
+slash, or nil for the root.  Otherwise, also when the index is still
+walking and has not reached a directory below the root, it is
+(REC . nil), REC a one-shot record for DIR.
 When the ignore files would hide all of DIR, its walk does not use those
 above the innermost ignored directory, nor DIR's own if they hide it too.
 The target is prepared with `quarry--prepare' and NO-WAIT; a one-shot
@@ -591,18 +619,12 @@ target with `emrs-stop' when their prompt ends."
          (true-dir (and root (not (file-remote-p root))
                         (file-name-as-directory (file-truename dir))))
          (true-root (and true-dir (file-name-as-directory (file-truename root)))))
-    (cond
-     ((and true-dir (equal true-dir true-root))
-      (quarry--prepare root no-wait)
-      (cons root nil))
-     ((and true-dir
-           (string-prefix-p true-root true-dir)
-           (let ((rel (substring true-dir (length true-root))))
-             (quarry--prepare root no-wait)
-             (let ((reply (quarry-query root "" 1 nil rel)))
-               (and (> (or (plist-get reply :total) 0) 0)
-                    (cons root rel))))))
-     (t
+    (if-let* ((rel (and true-dir
+                       (string-prefix-p true-root true-dir)
+                       (substring true-dir (length true-root))))
+              ((progn (quarry--prepare root no-wait)
+                      (quarry--index-serves-p root rel no-wait))))
+        (cons root (and (not (equal rel "")) rel))
       (let ((rec (quarry--start (quarry--root dir) t))
             (ready nil))
         (unwind-protect
@@ -610,7 +632,7 @@ target with `emrs-stop' when their prompt ends."
                    (setq ready t))
           (unless ready
             (emrs-stop (quarry--rec-instance rec))))
-        (cons rec nil))))))
+        (cons rec nil)))))
 
 (defun quarry--read-file (prompt target dir rel history)
   "Read a file of TARGET below DIR with PROMPT and HISTORY; return its path.
@@ -678,8 +700,9 @@ with INCLUDE-ALL."
 (defun quarry-find-file-in-directory (&optional dir)
   "Visit a file below DIR, chosen with quarry's matcher and ranking.
 DIR is `default-directory' by default; with a prefix argument, ask for
-it.  A directory below the root of the current project is answered from
-the project's index when that has files below it.  Any other local
+it.  The root of the current project and a directory below it are
+answered from the project's index, unless that has nothing below it but
+ignore files (or, below the root, nothing at all).  Any other local
 directory is walked once for the prompt, without a watcher, and the
 walk is stopped when the prompt ends.  When the ignore files hide all of
 DIR, as for a build directory, those above the innermost ignored

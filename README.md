@@ -327,10 +327,11 @@ It differs from `quarry-find-file`:
 `+default/find-file-under-here` or `consult-fd`, with quarry's matcher.
 Candidates are relative to the directory; the query syntax is the same.
 
-- A directory inside the current project is answered from the project's
-  index.
+- The current project's root or a directory inside it is answered from
+  the project's index.
 - Any other local directory, such as `node_modules/` or one outside every
-  project, is walked once for the prompt, following the rules of
+  project, and one of which the index holds nothing but `.gitignore` or
+  `.ignore` files, is walked once for the prompt, following the rules of
   [What is indexed](#what-is-indexed). Large directories such as `~` take
   seconds. `C-g` ends the walk.
 - In a directory whose files are all ignored, such as `dist/` with `dist/`
@@ -340,7 +341,8 @@ Candidates are relative to the directory; the query syntax is the same.
   `build/proj`, and in `build/proj/target`, if that is ignored in turn,
   only its own. Your global excludes and `quarry-ignores` still apply. The
   rules stay when something in the directory is not ignored
-  (`!dist/.gitkeep`).
+  (`!dist/.gitkeep`); an exception for the ignore file itself
+  (`!.gitignore`) does not count.
 
 The plain prompt waits up to a second for the first files and then shows
 what was found by then. The consult prompt fills as the walk goes on.
