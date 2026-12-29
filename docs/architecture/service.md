@@ -196,7 +196,8 @@ cannot be searched, leave the index as it is. The
 backends are numbered, and events and changes that come from an earlier
 one are dropped (ADRs 0028, 0030).
 
-When the inotify limit is reached or the backend fails,
+When the inotify limit is reached, the backend fails, or the first walk of a
+root fails before it has the root watched (a panic, or no thread for it),
 the watcher is dropped and `WatchFailed` is sent once; the instance keeps
 answering from the index it has, and `quarry-find-file` sends `:rescan`
 before each prompt.

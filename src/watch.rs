@@ -1057,6 +1057,11 @@ impl Watcher {
         self.shared.is_active() && !root.pending && matches!(root.state, RootState::Watched(_))
     }
 
+    /// Whether the first walk of the root has not begun, so that nothing is watched and no event handled.
+    pub fn is_pending(&self) -> bool {
+        lock(&self.shared.root_watch).pending
+    }
+
     /// The number that current changes carry (see [`Output::Changes`]).
     pub fn backend(&self) -> u64 {
         self.shared.backend_number()
@@ -1255,28 +1260,26 @@ fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
     let mut links = LinkTimer::default();
     loop {
         let begin = Instant::now();
-        // While a root is not walked yet, what is known is about the one before it. A message follows the walk.
-        let settled = shared.settled_backend();
-        if settled.is_none() {
-            links = LinkTimer::default();
-        }
-        if let Some(backend) = settled
-            && links.is_due(begin)
-        {
-            refresh_rules(&mut rules);
-            let changes = shared.check_links(&mut rules);
-            links.looked(begin, Instant::now());
-            if !changes.is_empty() && shared.is_active() {
-                (shared.sink)(Output::Changes { backend, changes });
+        #[cfg(test)]
+        hook::turn(&shared.root);
+        // When to look again without a message. Not while a root is not walked yet: the links and `.git`s known are those
+        // of the one before it. A message follows the walk.
+        let mut due = None;
+        if let Some(backend) = shared.settled_backend().filter(|_| shared.is_active()) {
+            if links.is_due(begin) {
+                refresh_rules(&mut rules);
+                let changes = shared.check_links(&mut rules);
+                links.looked(begin, Instant::now());
+                if !changes.is_empty() && shared.is_active() {
+                    (shared.sink)(Output::Changes { backend, changes });
+                }
             }
+            if shared.check_unfinished(begin) {
+                rules.clear();
+                (shared.sink)(Output::Rescan);
+            }
+            due = lock(&shared.unfinished).values().map(Unfinished::due).chain(links.due).min();
         }
-        let look = settled.is_some() && shared.is_active();
-        if look && shared.check_unfinished(begin) {
-            rules.clear();
-            (shared.sink)(Output::Rescan);
-        }
-        let unfinished = if look { lock(&shared.unfinished).values().map(Unfinished::due).min() } else { None };
-        let due = unfinished.into_iter().chain(links.due).min();
         let received = match (next.take(), due) {
             (Some(msg), _) => Ok(msg),
             (None, None) => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -1693,6 +1696,8 @@ pub(crate) mod hook {
         /// The threads that hang now, and how many have since the start of the test.
         now: usize,
         ever: usize,
+        /// Those that hang now panic when the disk answers.
+        crash: bool,
     }
 
     type Step = Box<dyn FnOnce() + Send>;
@@ -1706,6 +1711,7 @@ pub(crate) mod hook {
     static ROOT_WATCH_STEPS: LazyLock<Mutex<HashMap<PathBuf, VecDeque<Step>>>> = LazyLock::new(Default::default);
     static HANGS: LazyLock<Mutex<HashMap<(PathBuf, Point), Hang>>> = LazyLock::new(Default::default);
     static HANGS_CHANGED: Condvar = Condvar::new();
+    static TURNS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
     static WATCHERS: LazyLock<Mutex<HashMap<PathBuf, Weak<Shared>>>> = LazyLock::new(Default::default);
 
     /// Watcher set-up for `root` fails from now on.
@@ -1753,6 +1759,15 @@ pub(crate) mod hook {
         HANGS_CHANGED.notify_all();
     }
 
+    /// As [`answer`], but whoever hangs at `point` now panics.
+    pub fn crash(root: &Path, point: Point) {
+        HANGS.lock().unwrap().entry((root.to_path_buf(), point)).or_default().crash = true;
+        answer(root, point);
+        let none = |hangs: &mut HashMap<_, Hang>| hangs[&(root.to_path_buf(), point)].now > 0;
+        drop(HANGS_CHANGED.wait_while(HANGS.lock().unwrap(), none).unwrap());
+        HANGS.lock().unwrap().entry((root.to_path_buf(), point)).or_default().crash = false;
+    }
+
     /// Waits until a thread hangs at `point`.
     pub fn wait_hung(root: &Path, point: Point) {
         let key = (root.to_path_buf(), point);
@@ -1779,8 +1794,21 @@ pub(crate) mod hook {
         while hangs[&key].hanging && Instant::now() < end {
             hangs = HANGS_CHANGED.wait_timeout(hangs, end - Instant::now()).unwrap().0;
         }
-        hangs.get_mut(&key).expect("never removed").now -= 1;
+        let hang = hangs.get_mut(&key).expect("never removed");
+        hang.now -= 1;
+        let crash = hang.crash;
         HANGS_CHANGED.notify_all();
+        drop(hangs);
+        assert!(!crash, "simulated");
+    }
+
+    pub(super) fn turn(root: &Path) {
+        *TURNS.lock().unwrap().entry(root.to_path_buf()).or_default() += 1;
+    }
+
+    /// How often the watcher thread of `root` has woken up.
+    pub fn turns(root: &Path) -> usize {
+        TURNS.lock().unwrap().get(root).copied().unwrap_or(0)
     }
 
     /// Looks at what is at the path `root` hang from now on, or no longer.

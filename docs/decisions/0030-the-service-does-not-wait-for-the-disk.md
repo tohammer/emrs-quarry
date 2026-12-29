@@ -52,7 +52,11 @@ and takes no lock that is held during one.
   `.git/info` been watched, before the change.
 - An instance has one walk task at a time. The walk of a new root waits for
   the end of an abandoned one. The end is reported when the task's report is
-  dropped, so also after a panic.
+  dropped, so also after a panic. When the first walk of a root ends that way
+  before it begins, the root would stay pending. The service then drops the
+  watcher and emits `(:watch-failed)`, and `quarry-find-file` rescans before
+  each prompt, as after any failure to watch. A walk that fails later, or
+  that was abandoned, does not end the watching.
 - Stopping sets flags and sends a message; the watcher thread drops the
   backend.
 - `start` still fails for a root that is missing or no directory. A task

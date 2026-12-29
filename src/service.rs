@@ -66,14 +66,15 @@
 //! begins, and while there is no directory. If the new root cannot be watched, that is a watcher failure as above.
 //! Without a watcher nothing is checked; walks go by the root's path.
 //!
-//! **Walk errors.** A walk that fails (`walk` returns an error) or reports itself cancelled although it is the
-//! running walk does not replace an existing index: the error is logged, no `:indexed` event is emitted,
-//! `:walks` and `:skipped` are unchanged, the `(:rescan)` replies waiting for that walk fail with the error, and
-//! pending `(:files)` replies are streamed from the index queries currently use. If there is no index yet (the
-//! first walk failed), the walk's partial index becomes current (`:files` and queries use it, still without
-//! `:indexed`). A follow-up walk requested meanwhile starts as after a successful walk. A walk that panics or gets no
-//! thread has failed too. With the start-time checks in place failures are not expected; a vanished root makes the walk
-//! succeed with no files (counted as skipped), not fail.
+//! **Walk errors.** A walk that fails (`walk` returns an error) or reports itself cancelled although it is the running
+//! walk does not replace an existing index: the error is logged, no `:indexed` event is emitted, `:walks` and
+//! `:skipped` are unchanged, the `(:rescan)` replies waiting for that walk fail with the error, and pending `(:files)`
+//! replies are streamed from the index queries currently use. If there is no index yet (the first walk failed), the
+//! walk's partial index becomes current (`:files` and queries use it, still without `:indexed`). If the walk was the
+//! first one of a root and failed before it began, the root is not watched, and that is a watcher failure as above. A
+//! follow-up walk requested meanwhile starts as after a successful walk. A walk that panics or gets no thread has
+//! failed too. With the start-time checks in place failures are not expected; a vanished root makes the walk succeed
+//! with no files (counted as skipped), not fail.
 
 use crate::index::Index;
 use crate::matcher::{Matcher, Style};
@@ -443,6 +444,10 @@ impl IndexService {
                     // Better than nothing: the partial index (which file-system changes already reached) stays.
                     self.current = walk.index;
                     self.has_index = true;
+                }
+                if self.watch.take_if(|watch| watch.is_pending()).is_some() {
+                    // The walk was to watch the root; nobody would notice a change, or the root itself, from now on.
+                    self.watch_failed(message, ctx);
                 }
             }
             None => {
@@ -2774,7 +2779,19 @@ mod tests {
         host
     }
 
-    /// A walk whose task panics has ended like one that fails; the next one does what it left undone.
+    /// The next event that is not `:indexed` or `:changed`, which must be `:watch-failed`.
+    fn watch_failure(host: &mut Host<IndexService>) -> String {
+        loop {
+            match host.next_event() {
+                Some(Event::WatchFailed { message }) => return message,
+                Some(_) => {}
+                None => panic!("no :watch-failed event"),
+            }
+        }
+    }
+
+    /// The first walk panics before the root is watched. The walk has ended like one that fails, and Lisp is told that
+    /// nothing is watched, so that it asks for rescans.
     #[test]
     fn walk_that_panics() {
         let t = tree(&["a"]);
@@ -2784,8 +2801,77 @@ mod tests {
         let st = status(&mut host);
         assert_eq!((st.walks, st.indexing, st.watching), (0, false, false));
         assert!(host.logs().iter().any(|l| l.starts_with("[error]") && l.contains("ended unexpectedly")));
-        assert_eq!(host.call::<usize>(Request::Rescan).unwrap(), 1);
-        assert_new_root(&mut host, t.path(), &[""], "the next walk");
+        let message = watch_failure(&mut host);
+        assert!(message.contains("ended unexpectedly"), "{message}");
+        for (file, files) in [("b", 2), ("c", 3)] {
+            write(t.path(), file);
+            assert_eq!(host.call::<usize>(Request::Rescan).unwrap(), files);
+        }
+        assert!(!status(&mut host).watching);
+    }
+
+    /// A panic of a later walk, or of the abandoned walk of an old root, does not end the watching.
+    #[test]
+    fn walk_that_panics_leaves_a_watched_root_alone() {
+        let (t, r) = project(&["a"]);
+        let mut host = started(&r);
+        for replaced in [false, true] {
+            watch_hook::hang(&r, Point::IgnoreFiles);
+            let rescan = host.begin_stream(Request::Rescan).unwrap();
+            watch_hook::wait_hung(&r, Point::IgnoreFiles);
+            if replaced {
+                std::fs::rename(&r, t.path().join("old")).unwrap();
+                write(&r, "x");
+                eventually("the old files are gone", || view_paths(&mut host).is_empty());
+            }
+            watch_hook::crash(&r, Point::IgnoreFiles);
+            let result = host.finish_stream::<usize>(rescan);
+            assert_eq!(result.status, if replaced { StreamEnd::Done } else { StreamEnd::Failed });
+            assert_new_root(&mut host, &r, &[""], &format!("replaced {replaced}"));
+        }
+        assert!(!host.logs().iter().any(|l| l.contains("not watching")), "{:?}", host.logs());
+    }
+
+    /// The root is replaced while the watcher thread is about to look at the links and at a `.git` that is not complete.
+    /// Both are of the old root, so it does not: a link that leads nowhere then must not be removed when its target
+    /// comes before the new root is watched, and there is no reason for another walk.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hang_of_a_new_root_with_looks_due() {
+        let (t, r) = project(&["target", "keep"]);
+        std::os::unix::fs::symlink("target", r.join("link")).unwrap();
+        std::fs::create_dir(r.join(".git")).unwrap();
+        let next = t.path().join("next");
+        for file in ["keep", ".git/HEAD", ".git/info/exclude"] {
+            write(&next, file);
+        }
+        std::os::unix::fs::symlink("target", next.join("link")).unwrap();
+        let mut host = started(&r);
+        // The old root's walk keeps the new one from being watched.
+        watch_hook::hang(&r, Point::IgnoreFiles);
+        host.send(Request::Rescan);
+        watch_hook::wait_hung(&r, Point::IgnoreFiles);
+        // The watcher thread ends the handling of this change, which makes the look at the links due, after the root was
+        // replaced.
+        watch_hook::hang(&r, Point::AddWatch);
+        write(&r, "new/x");
+        watch_hook::wait_hung(&r, Point::AddWatch);
+        std::fs::rename(&r, t.path().join("old")).unwrap();
+        std::fs::rename(&next, &r).unwrap();
+        eventually("the old files are gone", || view_paths(&mut host).is_empty());
+        watch_hook::answer(&r, Point::AddWatch);
+        // Time for the looks, which are due after 100 ms. The thread waits for a message instead of trying again and
+        // again.
+        let turns = watch_hook::turns(&r);
+        std::thread::sleep(Duration::from_millis(600));
+        let turns = watch_hook::turns(&r) - turns;
+        assert!(turns < 50, "{turns}");
+        write(&r, "target");
+        watch_hook::answer(&r, Point::IgnoreFiles);
+        wait_indexed(&mut host, 3);
+        eventually("the walks are done", || !status(&mut host).indexing);
+        assert_eq!(view_paths(&mut host), set(&["keep", "link", "target"]));
+        assert_eq!(status(&mut host).walks, 2);
     }
 
     /// An instance stops while its disk hangs, and its watcher goes when the disk answers.
