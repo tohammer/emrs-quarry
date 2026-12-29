@@ -149,13 +149,15 @@ a file with an error of its own (not of the system). Only then does
    number and the place of each long line. The text is decoded first,
    with the crate and the settings that `grep-searcher` uses
    (`encoding_rs_io`), so a UTF-16 line counts as the UTF-8 that is
-   searched.
+   searched. It also returns the length of that text.
 2. A new searcher reads it through `long_lines::Without`, which gives an
    empty line for each long one, and a NUL byte if it held one, so the
    file is still found binary. The sink drops what the searcher reports
    for those line numbers: such a line is neither a hit, also not of a pattern that an
    empty line matches, nor context. Between context lines the result
-   buffer shows a gap there.
+   buffer shows a gap there. It ends at the length from step 1: what a
+   growing file gained since may be more of its last line, which would
+   not fit again.
 
 Such a file counts in the summary's `:long-lines`, not in `:skipped`, and
 its item has `:long-lines t` (see "Replace"). Every read from the file in

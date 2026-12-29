@@ -5249,6 +5249,47 @@ the message of the `user-error' the command ends with, or nil."
               (should-not (buffer-modified-p buffer))
               (kill-buffer buffer))))))))
 
+(ert-deftest quarry-test-grep-long-line-byte-order-marks ()
+  "The marks that the module takes off do not count, whatever the coding.
+Those are one of UTF-8, and up to two of UTF-16."
+  (pcase-dolist
+      (`(,bytes ,coding ,length)
+       '(("\xef\xbb\xbf\x66oo\n" utf-8-with-signature 4)
+         ("\xef\xbb\xbf\x66oo\n" utf-8 4)
+         ("\xef\xbb\xbf\x66oo\n" latin-1 4)
+         ("\xef\xbb\xbf\xef\xbb\xbf\x66oo\n" utf-8-with-signature 7)
+         ("\xff\xfe\x66\0o\0o\0\n\0" utf-16le-with-signature 4)
+         ("\xff\xfe\x66\0o\0o\0\n\0" utf-16le 4)
+         ("\xfe\xff\0f\0o\0o\0\n" utf-16be-with-signature 4)
+         ("\xff\xfe\xff\xfe\x66\0o\0o\0\n\0" utf-16le-with-signature 4)
+         ("\xff\xfe\xff\xfe\x66\0o\0o\0\n\0" utf-16le 4)
+         ("\xff\xfe\xff\xfe\xff\xfe\x66\0o\0o\0\n\0" utf-16le-with-signature 7)))
+    (let ((bytes (string-to-unibyte bytes)))
+      (with-temp-buffer
+        (insert (decode-coding-string bytes coding))
+        (should (equal (list bytes coding
+                             (let ((quarry-grep--max-line length))
+                               (quarry-grep--long-line-p bytes coding))
+                             (let ((quarry-grep--max-line (1- length)))
+                               (quarry-grep--long-line-p bytes coding)))
+                       (list bytes coding nil t))))))
+  ;; So a first line that just fits is replaced.
+  (quarry-test-grep--with-tree (dir '(("x.txt" . "")))
+    (let ((make-backup-files nil))
+      (dolist (coding '(utf-8-with-signature utf-16le-with-signature
+                                             utf-16be-with-signature))
+        (pcase-dolist (`(,quarry-grep--max-line ,result ,after)
+                       '((3 "the file has a line over 64 MiB" "foo\n")
+                         (4 nil "bar\n")))
+          (quarry-test-grep--write-bytes
+           dir "x.txt" (encode-coding-string "foo\n" coding))
+          (should (equal (list coding (quarry-grep--replace-in-file
+                                       (expand-file-name "x.txt" dir)
+                                       '((nil 1 "foo" "bar"))))
+                         (list coding (list result))))
+          (should (equal (quarry-test-grep--bytes dir "x.txt")
+                         (encode-coding-string after coding))))))))
+
 (ert-deftest quarry-test-grep-replace-apply-unwritable-directory ()
   "A writable file in a directory that cannot be written is written in place."
   (skip-unless (not (zerop (user-uid))))

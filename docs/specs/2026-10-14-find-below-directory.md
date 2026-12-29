@@ -138,7 +138,9 @@ local, existing directory DIR:
    can tell. A directory that holds nothing else is then walked too, with
    the same result. For the root, `(:status)` with more than 2 files
    answers without a query, and an empty index that is still walking is
-   kept, after waiting for a first page with NO-WAIT.
+   kept. With NO-WAIT it is first waited for a first page if the root's
+   own `.gitignore` or `.ignore` has a line that can hide everything (`*`,
+   `/*`, `**`, `/**`), and only then.
 3. Otherwise (also no project, a remote project root or DIR not below the
    root's true name; below the root also while the project's walk has not
    reached DIR) start a one-shot record for DIR and `quarry--prepare` it.

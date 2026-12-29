@@ -1294,6 +1294,64 @@ The project's index itself stays as it is."
     (quarry-test--wait (lambda () (zerop (hash-table-count quarry--instances))) 3)
     (should (equal (quarry--dir-target dir t) (cons dir nil)))))
 
+(defun quarry-test--waits-at-new-root-p (dir)
+  "Return non-nil when a new, empty index of DIR is waited for.
+That is when finding files there without waiting; the index is a fake
+that is walking, and that has the ignore file alone after the wait."
+  (let ((status '(:indexing t :files 0))
+        (waited nil))
+    (cl-letf (((symbol-function 'quarry--call-sync)
+               (lambda (_target request &rest _)
+                 (should (equal request '(:status)))
+                 status))
+              ((symbol-function 'quarry-query)
+               (lambda (&rest _) '(:total 1 :paths (".gitignore"))))
+              ((symbol-function 'quarry--await-first-page)
+               (lambda (target)
+                 (should (equal target dir))
+                 (setq waited t
+                       status '(:indexing nil :files 1)))))
+      ;; The index answers unless the wait has shown that it is hidden.
+      (should (eq (quarry--index-serves-p dir "" t) (not waited)))
+      waited)))
+
+(ert-deftest quarry-test-dir-target-waits-only-for-a-hidden-root ()
+  "Without waiting, only ignore files that may hide the root are waited for."
+  (let ((dir (quarry-test--make-tree '("a.txt"))))
+    (unwind-protect
+        (progn
+          (should-not (quarry-test--waits-at-new-root-p dir))
+          (dolist (name '(".gitignore" ".ignore"))
+            (let ((file (concat dir name))
+                  (coding-system-for-write 'no-conversion))
+              (pcase-dolist
+                  (`(,waits . ,rules)
+                   `((t "*" "*\n" "/*\n" "**\n" "/**\n" "**/*\n" "*\n!.gitignore\n"
+                        "*.o\n* \t\n" "*\r\n!.gitignore\r\n" "# all\r\n/*\r\n"
+                        "\xef\xbb\xbf*\n" "\xff\n*\n")
+                     (nil "" "\n" "/\n" "*.o\n/build/\n" "#*\n# *\n" " *\n" "!*\n"
+                          "*/\n" "\\*\n" "a*\n*a\n" "dist/*\n" "* a\n"
+                          ;; Beyond the part that is read.
+                          ,(concat (make-string 100000 ?a) "\n*\n"))))
+                (dolist (text rules)
+                  (write-region text nil file nil 'silent)
+                  (should (equal (list name text (quarry-test--waits-at-new-root-p dir))
+                                 (list name text waits)))))
+              (delete-file file)
+              ;; What cannot be read is no error.
+              (make-directory file)
+              (should-not (quarry-test--waits-at-new-root-p dir))
+              (delete-directory file)
+              (make-symbolic-link "not-there" file)
+              (should-not (quarry-test--waits-at-new-root-p dir))
+              (delete-file file)
+              (unless (zerop (user-uid))
+                (write-region "*\n" nil file nil 'silent)
+                (set-file-modes file 0)
+                (should-not (quarry-test--waits-at-new-root-p dir))
+                (delete-file file)))))
+      (delete-directory dir t))))
+
 (ert-deftest quarry-test-dir-target-indexing-without-files ()
   "A probe with :indexing t but no files below the directory gets a one-shot record."
   (quarry-test--with-dir-project dir

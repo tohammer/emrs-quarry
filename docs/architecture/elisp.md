@@ -200,8 +200,13 @@ REL)`:
    out (`walk::ignore_files_for`; the service does not look at the disk
    for a query, ADR 0030). For the root, `:status` comes first, since a
    query scores the whole index: with more than 2 files it answers. An
-   empty index of the root that is still walking answers too, after a
-   wait for a first page when NO-WAIT left that out.
+   empty index of the root that is still walking answers too. When NO-WAIT
+   left out the wait for a first page, it takes place here if the root's
+   own `.gitignore` or `.ignore` has a line for every name, such as `*` or
+   `/*` (`quarry--may-hide-everything-p`, which reads the first 64 KiB of
+   each): only then may the walk find nothing else. That is a hint whether
+   to wait; what is hidden the module decides. Any other new project opens
+   at once.
 3. Otherwise (also no project, a remote project root, or DIR not below the
    root's true name): a one-shot record for DIR is started with
    `quarry--start` and prepared, and the result is `(REC . nil)`. Below

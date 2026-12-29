@@ -2828,15 +2828,25 @@ character can be mistaken for UTF-8 with stray bytes."
   "Return non-nil when a line of BYTES is over `quarry-grep--max-line'.
 BYTES are those of a file, a unibyte string, and the current buffer has
 its text, decoded with CODING.  UTF-16 counts as the UTF-8 that the
-service makes of it."
-  (when (eq (coding-system-type coding) 'utf-16)
-    (setq bytes (save-restriction
-                  (widen)
-                  (encode-coding-string
-                   (buffer-substring-no-properties (point-min) (point-max))
-                   (coding-system-change-text-conversion coding 'utf-8) t))))
-  (let ((start 0)
+service makes of it, and a byte order mark, which it takes off, not."
+  (let ((marks 1)
+        (start 0)
         (long nil))
+    (when (eq (coding-system-type coding) 'utf-16)
+      ;; Of UTF-16 the service takes off a second mark too.  A coding
+      ;; system with a signature has taken off the first.
+      (setq marks (if (coding-system-get coding :bom) 1 2)
+            bytes (save-restriction
+                    (widen)
+                    (encode-coding-string
+                     (buffer-substring-no-properties (point-min) (point-max))
+                     (coding-system-change-text-conversion coding 'utf-8) t))))
+    (while (and (> marks 0)
+                (string-prefix-p
+                 "\xef\xbb\xbf"
+                 (substring bytes start (min (+ start 3) (length bytes)))))
+      (setq marks (1- marks)
+            start (+ start 3)))
     ;; Without a look at the lines of a file that is short in all.
     (while (and (not long) (> (- (length bytes) start) quarry-grep--max-line))
       (let ((next (if-let* ((end (string-search "\n" bytes start)))

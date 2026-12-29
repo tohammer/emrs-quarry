@@ -581,19 +581,40 @@ module does not count as kept when ignore files hide a whole directory."
        (seq-every-p (lambda (path) (member path '(".gitignore" ".ignore")))
                     (plist-get reply :paths))))
 
+(defun quarry--may-hide-everything-p (root)
+  "Return non-nil when an ignore file in ROOT has a line for every name.
+Only a hint whether a wait is worth it: the module decides what is
+hidden.  Of each file a first part is read; one that cannot be read has
+no such line."
+  (seq-some
+   (lambda (name)
+     (let ((file (concat root name)))
+       (with-temp-buffer
+         (set-buffer-multibyte nil)
+         (and (file-regular-p file)
+              (ignore-errors
+                (insert-file-contents-literally file nil 0 65536))
+              ;; `*', `/*', `**' and the like, after a byte order mark too.
+              ;; With a slash at the end it is for directories only.
+              (re-search-forward
+               "\\(?:^\\|\\`\xef\xbb\xbf\\)[/*]*\\*[ \t\r\f\v]*$" nil t)))))
+   '(".gitignore" ".ignore")))
+
 (defun quarry--index-serves-p (root rel no-wait)
   "Return non-nil when the index of ROOT answers for REL.
 REL is as in `quarry--dir-target', \"\" for the root; NO-WAIT is as for
 `quarry--prepare'.  It does not when it has nothing there but ignore
 files: their rules may hide the directory, and then its walk uses none.
-An index of the root that has nothing yet and is still walking does."
+An index of the root that has nothing yet and is still walking does,
+after a wait with NO-WAIT if ignore files may hide the root."
   (if (not (equal rel ""))
       (not (quarry--only-ignore-files-p (quarry-query root "" 2 nil rel)))
     ;; `:status' first: unlike a query it does not score a large index.
     (let ((status (quarry--call-sync root '(:status))))
-      ;; Nothing yet: wait for a first page rather than walk the root twice.
+      ;; Nothing yet, and maybe nothing to come: the first page tells.
       (when (and no-wait (plist-get status :indexing)
-                 (eql (plist-get status :files) 0))
+                 (eql (plist-get status :files) 0)
+                 (quarry--may-hide-everything-p root))
         (quarry--await-first-page root)
         (setq status (quarry--call-sync root '(:status))))
       (or (> (plist-get status :files) 2)

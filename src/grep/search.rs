@@ -25,7 +25,8 @@
 //! of each (`long_lines.rs`), which the sink drops. So other files cost nothing more, and no more than
 //! one buffer is in use. A NUL byte in a long line still makes the file binary. The file is counted in `long_lines`,
 //! and its item is marked: a replacement leaves such a file alone, so its kept lines get an empty list of new texts.
-//! Both reads ask whether the search was stopped, since such a file can be of any size.
+//! Both reads ask whether the search was stopped, since such a file can be of any size. The second ends where the first
+//! did, so a file that grows on its last line is searched as it was then.
 //!
 //! **Lines.** For every line the primary filter matches, the terminator (`\n` and a `\r` before it) is removed
 //! and [`Filters::keep_line`] decides on the whole line. The text that is sent is the line as UTF-8, converted
@@ -625,7 +626,7 @@ impl Worker<'_> {
             let text = || (&file).rewind().map(|()| long_lines::text(&file, || shared.is_stopped()));
             let context = (shared.before as usize, shared.after as usize);
             match text().and_then(|text| long_lines::find(text, shared.max_buffer)) {
-                Ok(found) => {
+                Ok((found, len)) => {
                     long = found;
                     // The context lines share the buffer. Without a long line it was they that did not fit.
                     let attempts = [context, (0, 0)];
@@ -637,7 +638,7 @@ impl Worker<'_> {
                             .build();
                         sink = new_sink(&long);
                         result = text().and_then(|text| {
-                            let text = long_lines::Without::new(text, &long);
+                            let text = long_lines::Without::new(text, &long, len);
                             self.searcher.search_reader(self.filters.primary(), text, &mut sink)
                         });
                         if (before, after) == (0, 0) {
@@ -2279,6 +2280,47 @@ mod tests {
         }
         let ended = hook::wait(t.path(), 3, Duration::from_secs(10));
         assert_eq!(ended, vec![hook::Ended::Cancelled(0); 3]);
+    }
+
+    #[test]
+    fn a_file_that_grows_while_it_is_read_is_searched() {
+        /// Appends to `file` when it is asked for the `at`th time: before a read, also between the two.
+        struct Grow {
+            out: Mock,
+            file: PathBuf,
+            asked: AtomicUsize,
+            at: usize,
+        }
+        impl Output for Grow {
+            fn send(&self, item: Item) -> bool {
+                self.out.send(item)
+            }
+            fn is_cancelled(&self) -> bool {
+                if self.asked.fetch_add(1, Ordering::SeqCst) == self.at {
+                    let mut file = File::options().append(true).open(&self.file).unwrap();
+                    std::io::Write::write_all(&mut file, "x".repeat(5000).as_bytes()).unwrap();
+                }
+                false
+            }
+        }
+        let long = "x".repeat(5000);
+        // The last line is long, or only once the file has grown.
+        for text in [format!("needle\n{long}"), format!("needle\n{long}\nshort")] {
+            let run = |at: usize| {
+                let t = tree(&[("f", &text)]);
+                let out = Mock::new(usize::MAX, usize::MAX);
+                let out = Grow { out, file: t.path().join("f"), asked: AtomicUsize::new(0), at };
+                assert!(Search::new(limited(t.path(), &[line("needle")], 1000)).unwrap().run(&out));
+                (Found::from_items(out.out.sent.into_inner().unwrap()), out.asked.into_inner())
+            };
+            let (_, asked) = run(usize::MAX);
+            assert!(asked > 4, "{asked}");
+            for at in 0..asked {
+                let (found, _) = run(at);
+                assert_eq!(counts(&found), (1, 0, 1, 1), "{at} of {asked}");
+                assert_eq!(found.texts("f"), [(1, "needle")]);
+            }
+        }
     }
 
     #[test]
