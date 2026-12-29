@@ -28,6 +28,13 @@
 //! generation other than the running walk's are discarded. At most one walk runs; only `stop` and a new root cancel
 //! it (its per-walk flag).
 //!
+//! **The disk can hang.** Nothing on the instance's thread waits for the disk, or for a lock that is held meanwhile,
+//! so that requests are answered from the index when a file system does not answer. What a walk needs from the disk is
+//! all done in its task (`run_walk`): first the root is watched, then the ignore files are chosen, then the walk
+//! begins ([`Request::WalkBegun`]) and lists. There is one such task at a time: the walk of a new root waits until the
+//! task of the abandoned one has ended. Two looks at the root are waited for, but briefly: the check at the start
+//! ([`CHECK_WAIT`]), and the one of a request, see **The root**.
+//!
 //! **Rescans coalesce.** A rescan — `(:rescan)` with or without a reply, or [`Request::FsRescan`] from the
 //! watcher (ignore-file change, lost events) — starts a walk when none is running. While a walk runs it does not
 //! cancel it but marks "walk again": when the running walk ends, its index becomes current as usual (with
@@ -38,44 +45,50 @@
 //! follow-up walk; `(:files)` waits only for the running walk's `WalkDone` (it needs a consistent index, not a
 //! new walk).
 //!
-//! **Watching** (`src/watch.rs`). `start` sets up the [`Watcher`] (not with `:watch nil`: then the instance changes
-//! only by walks); if that fails the instance runs without it and emits `(:watch-failed ...)`. The watcher thread sends [`Request::FsChanges`], [`Request::FsRescan`] and
-//! [`Request::WatchFailed`] as self-messages. File-system changes are applied to the index queries use (the
-//! current index, or during the first walk the partial fresh one) and `(:changed ...)` reports how many paths
-//! that added and removed, when any. While a walk runs, the changes are also recorded in it and replayed on its
-//! fresh index at its `WalkDone`, before that index becomes current, so a change the walk did or did not see is
-//! never lost (adds and removes are idempotent). A rescan requested by the watcher starts a walk like
-//! `(:rescan)` without a reply. Every full walk reports the directories it visits to the watcher, which watches
-//! them; when the walk's index becomes current, the watcher drops the directories that walk did not see. After
-//! the watcher fails (watch limit, backend error) it is dropped, `(:watch-failed ...)` is emitted once,
+//! **Watching** (`src/watch.rs`). `start` creates the [`Watcher`] (not with `:watch nil`: then the instance changes
+//! only by walks), and the first walk has it watch the root; if either fails the instance runs without it and emits
+//! `(:watch-failed ...)`. `:watching` is true from the beginning of that walk. The watcher thread sends
+//! [`Request::FsChanges`], [`Request::FsRescan`] and [`Request::WatchFailed`] as self-messages. File-system changes
+//! are applied to the index queries use (the current index, or during the first walk the partial fresh one) and
+//! `(:changed ...)` reports how many paths that added and removed, when any. While a walk runs, the changes are also
+//! recorded in it and replayed on its fresh index at its `WalkDone`, before that index becomes current, so a change
+//! the walk did or did not see is never lost (adds and removes are idempotent). A rescan requested by the watcher
+//! starts a walk like `(:rescan)` without a reply. Every full walk reports the directories it visits to the watcher,
+//! which watches them; when the walk's index becomes current, the watcher drops the directories that walk did not see.
+//! After the watcher fails (watch limit, backend error) it is dropped, `(:watch-failed ...)` is emitted once,
 //! `:watching` is false and the index stays as it is.
 //!
 //! **The root.** The directory at the root's path can be replaced: a project is deleted and cloned again, or renamed
 //! and created anew, alone or with a directory above it. On [`Request::RootLost`] and at every request from Lisp the
 //! service asks the watcher ([`Watcher::root_changed`]: one `stat`, for which it waits briefly) and, if so, starts
-//! over: the watcher watches the new root, the index is emptied (`(:changed ...)`), a running walk is abandoned and a new one starts, which counts
-//! as the first one and answers all waiting replies. `:watching` is false while there is no directory. If the new
-//! root cannot be watched, that is a watcher failure as above. Without a watcher nothing is checked; walks go by the
-//! root's path.
+//! over: the index is emptied (`(:changed ...)`), a running walk is abandoned and a new one starts, which has the
+//! watcher watch the new root, counts as the first one and answers all waiting replies. `:watching` is false until it
+//! begins, and while there is no directory. If the new root cannot be watched, that is a watcher failure as above.
+//! Without a watcher nothing is checked; walks go by the root's path.
 //!
 //! **Walk errors.** A walk that fails (`walk` returns an error) or reports itself cancelled although it is the
 //! running walk does not replace an existing index: the error is logged, no `:indexed` event is emitted,
 //! `:walks` and `:skipped` are unchanged, the `(:rescan)` replies waiting for that walk fail with the error, and
 //! pending `(:files)` replies are streamed from the index queries currently use. If there is no index yet (the
 //! first walk failed), the walk's partial index becomes current (`:files` and queries use it, still without
-//! `:indexed`). A follow-up walk requested meanwhile starts as after a successful walk. With the start-time
-//! checks in place failures are not expected; a vanished root makes the walk succeed with no files (counted as
-//! skipped), not fail.
+//! `:indexed`). A follow-up walk requested meanwhile starts as after a successful walk. A walk that panics or gets no
+//! thread has failed too. With the start-time checks in place failures are not expected; a vanished root makes the walk
+//! succeed with no files (counted as skipped), not fail.
 
 use crate::index::Index;
 use crate::matcher::{Matcher, Style};
-use crate::walk::{self, IgnoreFiles, WalkConfig};
-use crate::watch::{Change, Output, WalkStamp, Watcher};
-use emrs::{Context, Error, Level, Reply, Service};
+use crate::walk::{self, IgnoreFiles, WalkConfig, WalkStats};
+use crate::watch::{Change, Output, Preparation, WalkStamp, Watcher};
+use emrs::{Address, Context, Error, Level, Reply, Service};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// How long the start waits for the look at the root.
+const CHECK_WAIT: Duration = Duration::from_secs(1);
 
 /// Capacity of the `(:files)` stream.
 const FILES_CAPACITY: usize = 4096;
@@ -133,6 +146,9 @@ pub enum Request {
     /// A batch of paths from the walk of `generation`.
     #[serde(skip_deserializing)]
     WalkBatch { generation: u64, paths: Vec<String> },
+    /// The walk of `generation` is about to list the root.
+    #[serde(skip_deserializing)]
+    WalkBegun { generation: u64, stamp: WalkStamp },
     /// The walk of `generation` has ended.
     #[serde(skip_deserializing)]
     WalkDone { generation: u64, skipped: usize, millis: u64, cancelled: bool, error: Option<String> },
@@ -197,8 +213,38 @@ struct Walk {
     index: Index,
     /// File-system changes that arrived during the walk, replayed on `index` at `WalkDone`.
     changes: Vec<Change>,
-    /// From [`Watcher::begin_walk`], for [`Watcher::walk_done`].
+    /// From [`Request::WalkBegun`], for [`Watcher::walk_done`].
     watch_stamp: Option<WalkStamp>,
+}
+
+/// Reports to the service what a walk's task finds, and when it is dropped that the walk has ended: also when the walk
+/// panics, or gets no thread.
+struct WalkReport {
+    /// `Address` is `Send` but not necessarily `Sync`; the walker calls `on_batch` from several threads.
+    address: Mutex<Address<IndexService>>,
+    generation: u64,
+    result: Result<WalkStats, String>,
+}
+
+impl WalkReport {
+    fn send(&self, request: Request) {
+        self.address.lock().unwrap_or_else(|e| e.into_inner()).send(request);
+    }
+
+    fn set_result(&mut self, result: Result<WalkStats, String>) {
+        self.result = result;
+    }
+}
+
+impl Drop for WalkReport {
+    fn drop(&mut self) {
+        let (stats, error) = match std::mem::replace(&mut self.result, Ok(WalkStats::default())) {
+            Ok(stats) => (stats, None),
+            Err(error) => (WalkStats::default(), Some(error)),
+        };
+        let WalkStats { skipped, millis, cancelled, .. } = stats;
+        self.send(Request::WalkDone { generation: self.generation, skipped, millis, cancelled, error });
+    }
 }
 
 pub struct IndexService {
@@ -211,6 +257,9 @@ pub struct IndexService {
     /// Whether `current` comes from a finished walk.
     has_index: bool,
     walk: Option<Walk>,
+    /// The walk whose task has not ended: the running one, or an abandoned one, for whose end the running one waits.
+    /// So when the disk hangs one task does, however often the root is replaced.
+    task: Option<u64>,
     /// Generation of the most recently started walk.
     generation: u64,
     matcher: Matcher,
@@ -250,6 +299,52 @@ fn apply(index: &mut Index, change: &Change) -> (usize, usize) {
     }
 }
 
+/// A walk's task: everything that needs the disk, in this order. The root is watched before anything is looked at, so
+/// that no later change is missed.
+fn run_walk(
+    config: &WalkConfig,
+    named: bool,
+    preparation: Option<Preparation>,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+    report: &WalkReport,
+) -> Result<WalkStats, String> {
+    if let Some(preparation) = &preparation {
+        preparation.watch_root();
+    }
+    #[cfg(test)]
+    crate::watch::hook::at(&config.root, crate::watch::hook::Point::IgnoreFiles);
+    // Looked at for every walk: the ignore files above the root can change.
+    let ignore_files = walk::ignore_files_for(&config.root, named);
+    if is_cancelled() {
+        return Ok(WalkStats { cancelled: true, ..WalkStats::default() });
+    }
+    let visitor = preparation.map(|preparation| {
+        let (tracker, stamp) = preparation.begin_walk(ignore_files);
+        report.send(Request::WalkBegun { generation: report.generation, stamp });
+        tracker.visitor()
+    });
+    let config = WalkConfig { ignore_files, ..config.clone() };
+    let on_batch = |paths| report.send(Request::WalkBatch { generation: report.generation, paths });
+    walk::walk_dirs(&config, None, is_cancelled, &on_batch, visitor)
+}
+
+/// Checks that `root` is a directory, on another thread. A root that cannot be looked at within [`CHECK_WAIT`] passes;
+/// if there turns out to be none, it is one that was removed (see "The root" in the module docs).
+fn check_root_dir(root: &str, ctx: &Context<IndexService>) -> Result<(), String> {
+    let (send, answer) = channel();
+    let path = PathBuf::from(root);
+    ctx.spawn(move |_| {
+        #[cfg(test)]
+        crate::watch::hook::at(&path, crate::watch::hook::Point::RootCheck);
+        let _ = send.send(std::fs::metadata(&path));
+    });
+    match answer.recv_timeout(CHECK_WAIT) {
+        Ok(Err(e)) => Err(format!("quarry root {root} cannot be used: {e}")),
+        Ok(Ok(meta)) if !meta.is_dir() => Err(format!("quarry root is not a directory: {root}")),
+        Ok(Ok(_)) | Err(_) => Ok(()),
+    }
+}
+
 /// The index queries use: the current one, or during the first walk the partial fresh one.
 fn view<'a>(current: &'a Index, has_index: bool, walk: &'a Option<Walk>) -> &'a Index {
     match walk {
@@ -286,10 +381,7 @@ impl IndexService {
     fn check_root(&mut self, ctx: &Context<Self>) -> bool {
         let Some(watch) = self.watch.as_ref().filter(|watch| watch.root_changed()) else { return false };
         ctx.log(Level::Info, format!("{} was replaced, removed or created; starting over", self.root));
-        if let Err(message) = watch.renew() {
-            self.watch = None;
-            self.watch_failed(message, ctx);
-        }
+        watch.renew();
         if let Some(walk) = self.walk.take() {
             // Its batches and its end are discarded by their generation.
             walk.cancel.store(true, Ordering::Relaxed);
@@ -309,44 +401,31 @@ impl IndexService {
     fn start_walk(&mut self, ctx: &Context<Self>) {
         debug_assert!(self.walk.is_none(), "a walk is running");
         self.generation += 1;
-        let generation = self.generation;
-        let cancel = Arc::new(AtomicBool::new(false));
-        // Looked at for every walk: the ignore files above the root can change.
-        let ignore_files = walk::ignore_files_for(&self.config.root, self.named);
-        if ignore_files != self.config.ignore_files {
-            self.config = Arc::new(WalkConfig { ignore_files, ..(*self.config).clone() });
-        }
-        let (visitor, watch_stamp) = match &self.watch {
-            Some(watch) => {
-                let (tracker, stamp) = watch.begin_walk(ignore_files);
-                (Some(tracker.visitor()), Some(stamp))
-            }
-            None => (None, None),
-        };
-        self.walk =
-            Some(Walk { generation, cancel: cancel.clone(), index: Index::new(), changes: Vec::new(), watch_stamp });
-        let config = self.config.clone();
-        // `Address` is `Send` but not necessarily `Sync`; the walker calls `on_batch` from several threads.
-        let address = Mutex::new(ctx.address());
+        self.walk = Some(Walk {
+            generation: self.generation,
+            cancel: Arc::default(),
+            index: Index::new(),
+            changes: Vec::new(),
+            watch_stamp: None,
+        });
+        self.spawn_walk(ctx);
+    }
+
+    /// Spawns the task of the running walk, if it has none and no other one is left.
+    fn spawn_walk(&mut self, ctx: &Context<Self>) {
+        let Some(walk) = self.walk.as_ref().filter(|_| self.task.is_none()) else { return };
+        let (generation, cancel) = (walk.generation, walk.cancel.clone());
+        self.task = Some(generation);
+        let (config, named) = (self.config.clone(), self.named);
+        let preparation = self.watch.as_ref().map(Watcher::preparation);
+        let result = Err("it ended unexpectedly".to_string());
+        let mut report = WalkReport { address: Mutex::new(ctx.address()), generation, result };
         ctx.spawn(move |token| {
-            let send = |request| address.lock().unwrap_or_else(|e| e.into_inner()).send(request);
             let is_cancelled = || cancel.load(Ordering::Relaxed) || token.is_cancelled();
-            let on_batch = |paths| send(Request::WalkBatch { generation, paths });
-            let done = match walk::walk_dirs(&config, None, &is_cancelled, &on_batch, visitor) {
-                Ok(stats) => Request::WalkDone {
-                    generation,
-                    skipped: stats.skipped,
-                    millis: stats.millis,
-                    cancelled: stats.cancelled,
-                    error: None,
-                },
-                Err(error) => {
-                    Request::WalkDone { generation, skipped: 0, millis: 0, cancelled: false, error: Some(error) }
-                }
-            };
+            let result = run_walk(&config, named, preparation, &is_cancelled, &report);
+            report.set_result(result);
             #[cfg(test)]
             hook::walk_finished(&config.root);
-            send(done);
         });
     }
 
@@ -460,13 +539,7 @@ impl Service for IndexService {
         if !root.is_absolute() {
             return Err(Error::new(format!("quarry root is not an absolute path: {}", args.root)));
         }
-        match std::fs::metadata(&root) {
-            Err(e) => return Err(Error::new(format!("quarry root {} cannot be used: {e}", args.root))),
-            Ok(meta) if !meta.is_dir() => {
-                return Err(Error::new(format!("quarry root is not a directory: {}", args.root)));
-            }
-            Ok(_) => {}
-        }
+        check_root_dir(&args.root, ctx).map_err(Error::new)?;
         let config = WalkConfig {
             root,
             include_hidden: args.include_hidden,
@@ -505,6 +578,7 @@ impl Service for IndexService {
             current: Index::new(),
             has_index: false,
             walk: None,
+            task: None,
             generation: 0,
             matcher: Matcher::new(),
             pending_files: Vec::new(),
@@ -561,6 +635,11 @@ impl Service for IndexService {
                 walks: self.walks,
                 skipped: self.skipped,
             }),
+            Request::WalkBegun { generation, stamp } => {
+                if let Some(walk) = self.walk.as_mut().filter(|w| w.generation == generation) {
+                    walk.watch_stamp = Some(stamp);
+                }
+            }
             Request::WalkBatch { generation, paths } => {
                 if let Some(walk) = self.walk.as_mut().filter(|w| w.generation == generation) {
                     for path in &paths {
@@ -569,10 +648,15 @@ impl Service for IndexService {
                 }
             }
             Request::WalkDone { generation, skipped, millis, cancelled, error } => {
+                if self.task == Some(generation) {
+                    self.task = None;
+                }
                 if self.walk.as_ref().is_some_and(|w| w.generation == generation) {
                     let failure = error.or_else(|| cancelled.then(|| "the walk was cancelled".to_string()));
                     self.walk_done(failure, skipped, millis, ctx);
                 }
+                // A walk may have waited for this one to end.
+                self.spawn_walk(ctx);
             }
             Request::FsChanges { backend, changes } => {
                 if self.watch.as_ref().is_some_and(|watch| watch.backend() == backend) {
@@ -1252,7 +1336,7 @@ mod tests {
     // ---- Watcher through Host, with real file-system changes ----
 
     use crate::watch::hook as watch_hook;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     /// How long a test waits for the watcher at most.
     const WAIT: Duration = Duration::from_secs(10);
@@ -2466,6 +2550,279 @@ mod tests {
             }
         }
         assert!(!status(&mut host).watching);
+    }
+
+    // ---- A disk that does not answer ----
+
+    use crate::watch::hook::Point;
+
+    /// Requests are answered, 20 of each kind, from an index with `files`.
+    fn assert_answers(host: &mut Host<IndexService>, files: &[&str]) {
+        for _ in 0..20 {
+            assert_eq!(view_paths(host), set(files));
+            assert_eq!(status(host).files, files.len());
+        }
+    }
+
+    /// The disk hangs when a walk is prepared: the index answers and follows changes, and however many rescans are
+    /// asked for, one thread hangs and one more walk follows.
+    #[test]
+    fn hang_of_a_walk_preparation() {
+        let t = tree(&["a", "d/b"]);
+        let r = t.path();
+        let mut host = started(r);
+        watch_hook::hang(r, Point::IgnoreFiles);
+        let mut rescans = vec![host.begin_stream(Request::Rescan).unwrap()];
+        watch_hook::wait_hung(r, Point::IgnoreFiles);
+        write(r, "d/new");
+        wait_paths(&mut host, &["a", "d/b", "d/new"]);
+        for _ in 0..20 {
+            rescans.push(host.begin_stream(Request::Rescan).unwrap());
+            let files = host.begin_stream(Request::Files).unwrap();
+            host.cancel(files);
+        }
+        assert_answers(&mut host, &["a", "d/b", "d/new"]);
+        let st = status(&mut host);
+        assert_eq!((st.walks, st.indexing, st.watching), (1, true, true));
+        assert_eq!(watch_hook::hung(r, Point::IgnoreFiles), (1, 1));
+        watch_hook::answer(r, Point::IgnoreFiles);
+        for rescan in rescans {
+            assert_eq!(host.finish_stream::<usize>(rescan).items, vec![3]);
+        }
+        assert_follows(&mut host, r, &["", "d"], "answers again");
+        assert_eq!(status(&mut host).walks, 3);
+    }
+
+    /// The disk hangs when the watcher adds the watch of a new directory, and a walk has to wait for that.
+    #[test]
+    fn hang_of_adding_a_watch() {
+        let t = tree(&["a", "d/b"]);
+        let r = t.path();
+        let mut host = started(r);
+        watch_hook::hang(r, Point::AddWatch);
+        write(r, "new/x");
+        watch_hook::wait_hung(r, Point::AddWatch);
+        let rescan = host.begin_stream(Request::Rescan).unwrap();
+        assert_answers(&mut host, &["a", "d/b"]);
+        let st = status(&mut host);
+        assert_eq!((st.walks, st.indexing, st.watching), (1, true, true));
+        assert_eq!(watch_hook::hung(r, Point::AddWatch), (1, 1));
+        watch_hook::answer(r, Point::AddWatch);
+        assert_eq!(host.finish_stream::<usize>(rescan).items, vec![3]);
+        assert_follows(&mut host, r, &["", "d", "new"], "answers again");
+    }
+
+    /// The disk hangs while the first walk is prepared: as during a slow walk, and nothing is claimed that has not
+    /// happened. What is created meanwhile is found.
+    #[test]
+    fn hang_of_the_first_walk() {
+        for point in [Point::SetUp, Point::AddWatch, Point::IgnoreFiles] {
+            let t = tree(&["a"]);
+            let r = t.path();
+            watch_hook::hang(r, point);
+            let mut host = Host::<IndexService>::start(args(r));
+            watch_hook::wait_hung(r, point);
+            assert_answers(&mut host, &[]);
+            let st = status(&mut host);
+            assert_eq!((st.walks, st.indexing, st.watching), (0, true, false), "{point:?}");
+            let files = host.begin_stream(Request::Files).unwrap();
+            write(r, "d/b");
+            assert_answers(&mut host, &[]);
+            assert_eq!(watch_hook::hung(r, point), (1, 1), "{point:?}");
+            // The root that is not watched yet does not count as replaced.
+            assert!(!host.logs().iter().any(|l| l.contains("starting over")), "{point:?}");
+            watch_hook::answer(r, point);
+            let files = host.finish_stream::<String>(files).items;
+            assert_eq!(files.into_iter().collect::<BTreeSet<_>>(), set(&["a", "d/b"]), "{point:?}");
+            assert_new_root(&mut host, r, &["", "d"], &format!("{point:?} answers"));
+        }
+    }
+
+    /// The disk hangs when the root is checked at the start: the instance starts without the answer.
+    #[test]
+    fn hang_of_the_root_check() {
+        for watch in [true, false] {
+            let t = tree(&["a"]);
+            watch_hook::hang(t.path(), Point::RootCheck);
+            let mut a = args(t.path());
+            a.watch = watch;
+            let mut host = Host::<IndexService>::start(a);
+            watch_hook::wait_hung(t.path(), Point::RootCheck);
+            wait_paths(&mut host, &["a"]);
+            assert_eq!(watch_hook::hung(t.path(), Point::RootCheck), (1, 1));
+            watch_hook::answer(t.path(), Point::RootCheck);
+        }
+    }
+
+    /// The root is replaced, and the disk hangs when the new one is to be watched or walked. The root is replaced again
+    /// meanwhile; the last one counts.
+    #[test]
+    fn hang_of_a_new_root() {
+        for point in [Point::SetUp, Point::AddWatch, Point::IgnoreFiles] {
+            let (t, r) = project(&["a", "d/b"]);
+            let mut host = started(&r);
+            watch_hook::hang(&r, point);
+            let mut rescans = Vec::new();
+            for i in 0..3 {
+                std::fs::rename(&r, t.path().join(format!("old{i}"))).unwrap();
+                write(&r, &format!("d/new{i}"));
+                eventually("the old files are gone", || view_paths(&mut host).is_empty());
+                watch_hook::wait_hung(&r, point);
+                assert_answers(&mut host, &[]);
+                let st = status(&mut host);
+                assert_eq!((st.indexing, st.watching), (true, false), "{point:?}");
+                rescans.push(host.begin_stream(Request::Rescan).unwrap());
+            }
+            assert_eq!(watch_hook::hung(&r, point), (1, 1), "{point:?}");
+            watch_hook::answer(&r, point);
+            for rescan in rescans {
+                assert_eq!(host.finish_stream::<usize>(rescan).items, vec![1], "{point:?}");
+            }
+            assert_new_root(&mut host, &r, &["", "d"], &format!("{point:?} answers"));
+            assert_eq!(view_paths(&mut host), set(&["d/new2"]));
+        }
+    }
+
+    /// The root is replaced while a walk of the old one hangs: that walk's result does not come through, and the walks
+    /// of the new roots do not hang beside it.
+    #[test]
+    fn hang_of_an_abandoned_walk() {
+        let (t, r) = project(&["a", "b"]);
+        let mut host = started(&r);
+        watch_hook::hang(&r, Point::IgnoreFiles);
+        let rescan = host.begin_stream(Request::Rescan).unwrap();
+        watch_hook::wait_hung(&r, Point::IgnoreFiles);
+        for i in 0..5 {
+            std::fs::rename(&r, t.path().join(format!("old{i}"))).unwrap();
+            write(&r, &format!("x{i}"));
+            eventually("the old files are gone", || view_paths(&mut host).is_empty());
+            assert_answers(&mut host, &[]);
+        }
+        assert_eq!(watch_hook::hung(&r, Point::IgnoreFiles), (1, 1));
+        watch_hook::answer(&r, Point::IgnoreFiles);
+        assert_eq!(host.finish_stream::<usize>(rescan).items, vec![1]);
+        assert_eq!(view_paths(&mut host), set(&["x4"]));
+        assert_new_root(&mut host, &r, &[""], "answers again");
+    }
+
+    /// Changes of the old tree that are handled while the watching of the new one is set up do not reach the new
+    /// index: the path was missing then, but no event tells that it came before the new root was watched.
+    #[test]
+    fn hang_of_a_new_root_with_changes_of_the_old_one_under_way() {
+        for point in [Point::SetUp, Point::AddWatch, Point::IgnoreFiles] {
+            let (t, r) = project(&["d/a", "e/b", "c"]);
+            let mut host = started(&r);
+            watch_hook::hang(&r, point);
+            for path in ["d", "e"] {
+                std::fs::remove_dir_all(r.join(path)).unwrap();
+            }
+            std::fs::remove_file(r.join("c")).unwrap();
+            std::fs::rename(&r, t.path().join("old")).unwrap();
+            std::fs::create_dir(&r).unwrap();
+            assert!(status(&mut host).indexing);
+            watch_hook::wait_hung(&r, point);
+            // Time for the watcher's thread to handle the removals.
+            std::thread::sleep(Duration::from_millis(400));
+            for path in ["d/a", "e/b", "c"] {
+                write(&r, path);
+            }
+            watch_hook::answer(&r, point);
+            wait_indexed(&mut host, 3);
+            assert_eq!(view_paths(&mut host), set(&["c", "d/a", "e/b"]), "{point:?}");
+            assert_new_root(&mut host, &r, &["", "d", "e"], &format!("{point:?} answers"));
+        }
+    }
+
+    /// The ignore files change after the first walk has chosen those that apply, and before it begins, when events are
+    /// not handled yet.
+    #[test]
+    fn hang_with_a_change_of_the_ignore_files() {
+        let (t, r) = project(&["a", "b.yy"]);
+        // It hides everything in an ignored project, so none applies.
+        std::fs::write(t.path().join(".gitignore"), "up/\n").unwrap();
+        std::fs::write(r.join(".gitignore"), "*\n").unwrap();
+        let mut host = hung_before_the_first_walk(&r, || std::fs::write(r.join(".gitignore"), "*.yy\n").unwrap());
+        wait_paths(&mut host, &[".gitignore", "a"]);
+    }
+
+    /// The same for a `.git` that is replaced when its `info` is watched already.
+    #[test]
+    fn hang_with_a_replaced_repository() {
+        let (t, r) = project(&["a", "c.zz", ".git/HEAD", ".git/info/exclude"]);
+        for file in ["HEAD", "info/exclude"] {
+            write(&t.path().join("other"), file);
+        }
+        let mut host = hung_before_the_first_walk(&r, || {
+            std::fs::rename(r.join(".git"), t.path().join("old")).unwrap();
+            std::fs::rename(t.path().join("other"), r.join(".git")).unwrap();
+        });
+        wait_paths(&mut host, &["a", "c.zz"]);
+        eventually("the walks are done", || !status(&mut host).indexing);
+        std::fs::write(r.join(".git/info/exclude"), "*.zz\n").unwrap();
+        wait_paths(&mut host, &["a"]);
+    }
+
+    /// Starts an instance and runs `change` while its first walk hangs before it begins.
+    fn hung_before_the_first_walk(root: &Path, change: impl FnOnce()) -> Host<IndexService> {
+        watch_hook::hang(root, Point::Begin);
+        let host = Host::<IndexService>::start(args(root));
+        watch_hook::wait_hung(root, Point::Begin);
+        change();
+        // Time for the watcher's thread to handle that.
+        std::thread::sleep(Duration::from_millis(400));
+        watch_hook::answer(root, Point::Begin);
+        host
+    }
+
+    /// A walk whose task panics has ended like one that fails; the next one does what it left undone.
+    #[test]
+    fn walk_that_panics() {
+        let t = tree(&["a"]);
+        watch_hook::around_root_watch(t.path(), || panic!("simulated"), || {});
+        let mut host = Host::<IndexService>::start(args(t.path()));
+        assert_eq!(all_paths(&mut host), set(&[]));
+        let st = status(&mut host);
+        assert_eq!((st.walks, st.indexing, st.watching), (0, false, false));
+        assert!(host.logs().iter().any(|l| l.starts_with("[error]") && l.contains("ended unexpectedly")));
+        assert_eq!(host.call::<usize>(Request::Rescan).unwrap(), 1);
+        assert_new_root(&mut host, t.path(), &[""], "the next walk");
+    }
+
+    /// An instance stops while its disk hangs, and its watcher goes when the disk answers.
+    #[test]
+    fn stop_during_a_hang() {
+        for (first, point) in [
+            (true, Point::RootCheck),
+            (true, Point::SetUp),
+            (true, Point::AddWatch),
+            (true, Point::IgnoreFiles),
+            (false, Point::SetUp),
+            (false, Point::AddWatch),
+            (false, Point::IgnoreFiles),
+        ] {
+            let (t, r) = project(&["a"]);
+            let mut host;
+            if first {
+                watch_hook::hang(&r, point);
+                host = Host::<IndexService>::start(args(&r));
+            } else {
+                host = started(&r);
+                watch_hook::hang(&r, point);
+                if point == Point::SetUp {
+                    std::fs::rename(&r, t.path().join("old")).unwrap();
+                    write(&r, "x");
+                    host.send(Request::Status);
+                } else {
+                    write(&r, "new/x");
+                    host.send(Request::Rescan);
+                }
+            }
+            watch_hook::wait_hung(&r, point);
+            assert_eq!(host.stop(), InstanceState::Stopped, "{first} {point:?}");
+            watch_hook::answer(&r, point);
+            eventually("nothing hangs", || watch_hook::hung(&r, point).0 == 0);
+            eventually("the watcher is gone", || watch_hook::watched(&r).is_none());
+        }
     }
 
     /// The recursive mode used on macOS and Windows, exercised with inotify.

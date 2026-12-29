@@ -1,7 +1,8 @@
 # 0028 — A replaced project root is noticed at every request and watched anew
 
 Date: 2026-12-26
-Status: accepted
+Status: accepted; amended by ADR 0030 (the new root is watched by the task of
+its walk)
 
 ## Context
 

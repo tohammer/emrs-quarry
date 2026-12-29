@@ -8,25 +8,39 @@ The Rust side: threads, messages, rescans, queries and watching. Part of
 | Thread | Runs | Talks to the service by |
 |---|---|---|
 | emrs worker pool | `IndexService::handle`, one message at a time per instance | owns the index |
-| walk task (`ctx.spawn`) | `walk::walk_dirs`, which uses the `ignore` crate's parallel walker with one thread per core | `WalkBatch`, `WalkDone` self-messages |
+| walk task (`ctx.spawn`), one at a time per instance | Watches a new root, looks for the ignore files to use, then `walk::walk_dirs`, which uses the `ignore` crate's parallel walker with one thread per core | `WalkBegun`, `WalkBatch`, `WalkDone` self-messages |
+| root check (`ctx.spawn`) | Looks at the root when the instance starts | channel; `start` waits for 1 s at most |
 | `:files` stream task (`ctx.spawn`) | Sends a snapshot of the index to the stream (capacity 4096), stops when the stream's token is cancelled | stream |
 | `notify` backend thread, debouncer thread (100 ms window) | Collect and debounce file-system events | channel to `quarry-watch` |
 | `quarry-root` | Looks at the root's path (one `stat`) when a request asks for it | channels |
 | `quarry-watch` | Translates debounced events into changes, walking new directories itself | `FsChanges`, `FsRescan`, `RootLost`, `WatchFailed` self-messages |
 | scoring threads (`std::thread::scope`) | Score chunks of the index when more than 10,000 paths are to be scored | joined before the query returns |
 
+The thread that runs `IndexService::handle` never waits for the disk: it
+makes no file-system call, adds and removes no watch, and takes none of the
+locks that are held during one (the directory state, the `notify` backend,
+the gate for its events). So a finished index answers, and the instance
+stops, while a file system hangs, and the threads that hang do not become
+more with each request (ADR 0030). Two short waits are left, for the
+root check at the start and for the look at the root (see "Watching").
+`Watcher` in `src/watch.rs` is the handle for this thread; what needs the
+disk is in `Preparation`, for the walk task, and on the watcher thread.
+
 ## Message flow
 
 Requests from Emacs: `:query`, `:files` (stream), `:rescan`, `:status`.
 Internal requests, `#[serde(skip_deserializing)]` so Emacs cannot send
-them: `WalkBatch`, `WalkDone`, `FsChanges`, `FsRescan`, `RootLost`,
+them: `WalkBegun`, `WalkBatch`, `WalkDone`, `FsChanges`, `FsRescan`, `RootLost`,
 `WatchFailed`.
 Events to Emacs: `:indexed`, `:changed`, `:watch-failed`. The exact shapes
 are in the module docs of `src/service.rs`.
 
 `start` validates the root, creates the watcher (a failure only disables
 watching; with the start argument `:watch nil` there is none, see
-"Watching"), and spawns the first walk without waiting for it.
+"Watching"), and spawns the first walk, which watches the root, without
+waiting for it. When the check of the root takes longer than a second, the
+instance starts without it; a root that turns out to be missing is then
+treated as one that was removed.
 
 ## Generations and rescans
 
@@ -40,7 +54,9 @@ lost.
 
 Rescans coalesce: a `:rescan` or watcher `FsRescan` while a walk runs only
 sets "walk again", and one follow-up walk starts when the running walk
-ends. Only `stop()` and a replaced root (see "Watching") cancel a walk. `:rescan` replies are answered by the
+ends. Only `stop()` and a replaced root (see "Watching") cancel a walk; the
+walk of the new root starts when the task of the cancelled one has ended,
+which is at once unless the disk hangs. `:rescan` replies are answered by the
 first walk that started after the request; `:files` streams wait only for
 the running walk. A walk that fails keeps the old index (or makes the
 partial one current when there was none); the `:rescan` calls waiting for
@@ -162,9 +178,13 @@ was deleted and cloned again, or renamed and created anew. The watcher
 reports the removal or renaming of the root itself (`RootLost`); of a
 directory renamed above it there is no event, so every request from Emacs
 also compares the directory at the path with the watched one, at the cost
-of one `stat`. When they differ the service starts over: a new `notify`
-backend watches the new root, the index is emptied, a running walk is
-abandoned, and a new walk answers the waiting replies. While there is no
+of one `stat`. When they differ the service starts over: the index is
+emptied, a running walk is abandoned, and a new walk answers the waiting
+replies; before it lists anything, its task has a new `notify` backend watch
+the new root. Until then, as before the first walk of an instance, the root
+is pending: `:watching` is nil, requests do not look at the path, and events
+are dropped, because the walk will see what they report (after one about an
+ignore file or a `.git`, another walk follows). While there is no
 directory at the path, nothing is watched and `:watching` is nil. The `stat` is
 made by a thread of its own, one at a time, because it hangs when the
 file system does not answer (a network one whose server is gone). A
@@ -174,7 +194,7 @@ next request. Only "no such directory" or another identity counts: other
 errors, such as those of a lost server or of a directory above that
 cannot be searched, leave the index as it is. The
 backends are numbered, and events and changes that come from an earlier
-one are dropped (ADR 0028).
+one are dropped (ADRs 0028, 0030).
 
 When the inotify limit is reached or the backend fails,
 the watcher is dropped and `WatchFailed` is sent once; the instance keeps

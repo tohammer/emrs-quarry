@@ -2,7 +2,7 @@
 //!
 //! **What is watched.** Exactly the directories the walk descends into (not ignored, not a VCS directory, not
 //! hidden when `include_hidden` is false). On Linux every such directory gets its own non-recursive inotify
-//! watch ([`Mode::PerDir`]): the root when the watcher starts, the others from the walk's directory callback
+//! watch ([`Mode::PerDir`]): the root before its first walk begins, the others from the walk's directory callback
 //! ([`walk::walk_dirs`]), which runs before the walker lists the directory, so nothing created in it after
 //! that point is missed. In addition, `<dir>/.git/info` is watched when it exists, so a change to
 //! `.git/info/exclude` is seen although `.git` itself is not watched: it is checked (one `stat` while not
@@ -12,7 +12,7 @@
 //!
 //! In both modes the watcher keeps the set of known directories (root-relative), each stamped with the value of
 //! a clock when it was last confirmed by a walk or added by the watcher. A full walk starts by advancing the
-//! clock ([`Watcher::begin_walk`]) and confirms every directory it visits; when it finishes and its index
+//! clock ([`Preparation::begin_walk`]) and confirms every directory it visits; when it finishes and its index
 //! becomes current, directories with an older stamp are dropped together with their watches
 //! ([`Watcher::walk_done`]).
 //!
@@ -32,12 +32,17 @@
 //! tells of a new one at the same path. The watcher thread reports such an event as [`Output::RootLost`]; renaming a
 //! directory above the root produces no event, so the service also asks [`Watcher::root_changed`] at every request,
 //! which compares the identity of the directory at the root's path with that of the watched one. In both cases it
-//! calls [`Watcher::renew`], which replaces the backend, forgets every directory and watches the root again, if there
-//! is one; until then [`Watcher::is_watching`] is false. What is still under way for the old root (events in the old
-//! backend, translations in the watcher thread) carries the number of its backend and is dropped.
+//! calls [`Watcher::renew`] and starts a walk, which replaces the backend, forgets every directory and watches the root
+//! again, if there is one ([`Preparation::watch_root`]); until that walk begins [`Watcher::is_watching`] is false. What
+//! is still under way for the old root (events in the old backend, translations in the watcher thread) carries the
+//! number of its backend and is dropped. Events that are handled before the walk begins are dropped too: the walk sees
+//! what they report, and a path missing then may be there when the root is watched, without another event. Only when
+//! they are about ignore files, which the walk may have looked at before, another walk follows it.
 //!
 //! That look at the path is made on a thread of its own ([`Looks`]), since it can hang on a network file system. A
-//! look that is late or fails for another reason than "not there" changes nothing.
+//! look that is late or fails for another reason than "not there" changes nothing. Everything else that touches the
+//! disk, adding watches included, happens on the thread of a walk or on the watcher thread, which hold locks meanwhile;
+//! the service's handle, [`Watcher`], takes none of these.
 //!
 //! **Threads.** `notify` runs its backend thread and the debouncer's thread. The backend is created first, so
 //! that a failure to create it (inotify instance limit, too many open files) leaves no debouncer thread behind.
@@ -120,7 +125,7 @@ const UNFINISHED_MAX: Duration = Duration::from_secs(30);
 /// How long a request waits for the look at the root's path (see [`Looks`]).
 const LOOK_WAIT: Duration = Duration::from_millis(200);
 
-/// How often and how far apart [`Watcher::renew`] tries to create a new backend.
+/// How often and how far apart [`Preparation::watch_root`] tries to create a new backend.
 const RENEW_TRIES: u32 = 20;
 const RENEW_PAUSE: Duration = Duration::from_millis(10);
 
@@ -176,8 +181,8 @@ type Backend = Arc<Mutex<Option<RecommendedWatcher>>>;
 /// Where the backend's event handler passes events on to.
 #[derive(Default)]
 struct Gate {
-    /// The number of the current backend (see [`RootWatch`]). An earlier one may still have events of the old
-    /// tree to report, and the removal of its root would make the debouncer drop the events of the new tree.
+    /// The number of the backend whose events pass (see [`RootWatch`]). An earlier one may still have events of the
+    /// old tree to report, and the removal of its root would make the debouncer drop the events of the new tree.
     backend: u64,
     /// The debouncer's handler, once it exists.
     next: Option<Box<dyn notify::EventHandler>>,
@@ -365,7 +370,7 @@ impl Looks {
             for backend in asked {
                 let begin = Instant::now();
                 #[cfg(test)]
-                hook::root_look(&root);
+                hook::at(&root, hook::Point::RootLook);
                 let found = look_at(&root);
                 if answer.send(Look { backend, found, took: begin.elapsed() }).is_err() {
                     break;
@@ -452,6 +457,8 @@ struct DirState {
     links: BTreeMap<String, Link>,
     meetings: u64,
     clock: u64,
+    /// The number of the backend that was created last.
+    backend: u64,
     failed: bool,
 }
 
@@ -468,13 +475,17 @@ enum RootState {
 
 /// The current backend and its root.
 struct RootWatch {
-    /// Counts the backends created for this watcher ([`Watcher::renew`]), so that what is still under way for an
+    /// Counts the roots, each with a backend of its own ([`Watcher::renew`]), so that what is still under way for an
     /// earlier root (events, their translation, changes) does not touch the current one.
     backend: u64,
     state: RootState,
+    /// The first walk of this root has not begun. Until then the root need not be watched, whatever `state` says, and
+    /// events tell nothing that the walk will not see.
+    pending: bool,
 }
 
-/// State shared by the service's handle, the walk tasks and the watcher thread.
+/// State shared by the service's handle, the walk tasks and the watcher thread. `state`, `backend`, `unfinished` and the
+/// [`Gate`] are locked while the disk is looked at, so the service's thread must not lock them.
 struct Shared {
     root: PathBuf,
     /// The root as configured and canonicalized: backends may report either form (FSEvents reports
@@ -497,7 +508,7 @@ struct Shared {
     /// asked for a rescan.
     lost: AtomicU64,
     /// The value of `lost` when the last full walk that re-added its watches began; while `lost` is larger, full
-    /// walks re-add the watches of the directories they visit (see [`Watcher::begin_walk`]).
+    /// walks re-add the watches of the directories they visit (see [`Preparation::begin_walk`]).
     rewatched: AtomicU64,
     /// Counts full walks; the watcher thread clears its rule cache when it changes.
     walks: AtomicU64,
@@ -549,28 +560,31 @@ impl Shared {
         self.active.load(Ordering::Relaxed)
     }
 
-    /// Watches the root and records what is watched. The identity is taken before the watch is added: a root
-    /// replaced in between then counts as changed at the next look instead of never. It is also recorded before
-    /// that, since a removal can be reported as soon as there is a watch, and must find a watched root then. When
-    /// nothing is at the path the root is missing, which is no error, even if there is a directory again by now.
-    fn watch_root(&self, st: &mut DirState) -> Result<(), String> {
+    /// Watches the root for the backend `number` and records what is watched. The identity is taken before the watch
+    /// is added: a root replaced in between then counts as changed at the next look instead of never. It is also
+    /// recorded before that, since a removal can be reported as soon as there is a watch, and must find a watched root
+    /// then. When nothing is at the path the root is missing, which is no error, even if there is a directory again by
+    /// now.
+    fn watch_root(&self, st: &mut DirState, number: u64) -> Result<(), String> {
         let Some(id) = dir_id(&self.root) else {
-            lock(&self.root_watch).state = RootState::Missing;
+            self.set_root(number, RootState::Missing);
             return Ok(());
         };
         let recursive = match self.mode {
             Mode::PerDir => RecursiveMode::NonRecursive,
             Mode::Recursive => RecursiveMode::Recursive,
         };
-        lock(&self.root_watch).state = RootState::Watched(id);
+        self.set_root(number, RootState::Watched(id));
         #[cfg(test)]
         hook::root_watch_step(&self.root);
+        #[cfg(test)]
+        hook::at(&self.root, hook::Point::AddWatch);
         let result = lock(&self.backend).as_mut().map_or(Ok(()), |watcher| watcher.watch(&self.root, recursive));
         #[cfg(test)]
         hook::root_watch_step(&self.root);
         if let Err(e) = result {
             let mut root = lock(&self.root_watch);
-            if root.state == RootState::Watched(id) {
+            if root.backend == number && root.state == RootState::Watched(id) {
                 root.state = RootState::Missing;
             }
             if is_not_found(&e) {
@@ -592,6 +606,28 @@ impl Shared {
         Ok(())
     }
 
+    /// Records what the backend `number` watches, unless the root was replaced since.
+    fn set_root(&self, number: u64, state: RootState) {
+        let mut root = lock(&self.root_watch);
+        if root.backend == number {
+            root.state = state;
+        }
+    }
+
+    /// Whether the root of the backend `number` is the current one, and its first walk has not begun.
+    fn is_pending(&self, number: u64) -> bool {
+        let root = lock(&self.root_watch);
+        root.backend == number && root.pending
+    }
+
+    /// The number of the current backend; `None` until the first walk of its root begins. Changes found by comparing
+    /// paths with the disk before that must not reach the index: what appears on the disk before the root is watched
+    /// makes no event that would correct them.
+    fn settled_backend(&self) -> Option<u64> {
+        let root = lock(&self.root_watch);
+        (!root.pending).then_some(root.backend)
+    }
+
     /// The number of the current backend.
     fn backend_number(&self) -> u64 {
         lock(&self.root_watch).backend
@@ -610,6 +646,8 @@ impl Shared {
     /// Adds a watch on `abs`; `Ok(false)` if that directory cannot be watched (vanished, unreadable).
     fn watch(&self, abs: &Path) -> Result<bool, String> {
         let mut backend = lock(&self.backend);
+        #[cfg(test)]
+        hook::at(&self.root, hook::Point::AddWatch);
         let Some(watcher) = backend.as_mut() else { return Ok(false) };
         match watcher.watch(abs, RecursiveMode::NonRecursive) {
             Ok(()) => Ok(true),
@@ -887,12 +925,6 @@ impl Shared {
             (self.sink)(Output::Failed(message));
         }
     }
-
-    fn close(&self) {
-        self.closed.store(true, Ordering::Relaxed);
-        self.active.store(false, Ordering::Relaxed);
-        drop(lock(&self.backend).take());
-    }
 }
 
 /// Messages to the watcher thread.
@@ -906,9 +938,13 @@ enum Msg {
     },
     /// A full walk that began at this clock value finished and its index became current.
     Prune(u64),
+    /// The service dropped the watcher.
+    Closed,
 }
 
-/// The watcher of one project; dropping it stops watching.
+/// The service's handle on the watcher of one project; dropping it stops watching. Nothing here waits for the disk, or
+/// for a lock that is held meanwhile (but for [`LOOK_WAIT`]): that is left to a walk's thread ([`Preparation`]) and to
+/// the watcher's.
 pub struct Watcher {
     debouncer: Option<Debouncer<SharedWatcher, NoCache>>,
     tx: Sender<Msg>,
@@ -918,13 +954,23 @@ pub struct Watcher {
     looks: Mutex<Looks>,
 }
 
-/// Returned by [`Watcher::begin_walk`], passed back to [`Watcher::walk_done`].
+/// Returned by [`Preparation::begin_walk`], passed back to [`Watcher::walk_done`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WalkStamp {
     /// The clock value when the walk began.
     clock: u64,
     /// The lost-events count when the walk began.
     lost: u64,
+}
+
+/// What a full walk does for the watcher before it lists anything, on its own thread, since each step can hang.
+pub struct Preparation {
+    shared: Arc<Shared>,
+    tx: Sender<Msg>,
+    slot: Slot,
+    /// The number of the backend of the root that is walked. When another one is current, the root was replaced and
+    /// this walk abandoned; the next one prepares anew.
+    backend: u64,
 }
 
 /// Handed to a full walk: records the directories and symbolic links it meets.
@@ -942,8 +988,8 @@ impl DirTracker {
 }
 
 impl Watcher {
-    /// Sets up watching of `config.root` and starts the watcher thread. Outputs go to `sink`, from the watcher
-    /// thread and from walk threads.
+    /// Creates the backend for watching `config.root` and starts the watcher thread; the first walk watches the root
+    /// ([`Preparation::watch_root`]). Outputs go to `sink`, from the watcher thread and from walk threads.
     pub fn start(config: Arc<WalkConfig>, sink: Sink) -> Result<Watcher, String> {
         #[cfg(test)]
         if hook::setup_fails(&config.root) {
@@ -978,10 +1024,10 @@ impl Watcher {
 
         let shared = Arc::new(Shared {
             root: config.root.clone(),
-            roots: Mutex::new(root_forms(&config.root)),
+            roots: Mutex::new(vec![config.root.clone()]),
             mode,
             backend,
-            root_watch: Mutex::new(RootWatch { backend: 0, state: RootState::Missing }),
+            root_watch: Mutex::new(RootWatch { backend: 0, state: RootState::Missing, pending: true }),
             state: Mutex::new(DirState::default()),
             ignore_files: Mutex::new(config.ignore_files),
             unfinished: Mutex::default(),
@@ -992,7 +1038,6 @@ impl Watcher {
             walks: AtomicU64::new(0),
             sink,
         });
-        shared.watch_root(&mut lock(&shared.state))?;
         let looks = Looks::start(config.root.clone()).map_err(|e| format!("cannot start the root's thread: {e}"))?;
         #[cfg(test)]
         hook::register(&config.root, &shared);
@@ -1005,9 +1050,11 @@ impl Watcher {
         Ok(Watcher { debouncer: Some(debouncer), tx, slot, shared, looks: Mutex::new(looks) })
     }
 
-    /// Watching the root: not failed, and the root was neither missing nor lost when last looked at.
+    /// Watching the root: not failed, the root was neither missing nor lost when last looked at, and its first walk has
+    /// begun.
     pub fn is_watching(&self) -> bool {
-        self.shared.is_active() && matches!(lock(&self.shared.root_watch).state, RootState::Watched(_))
+        let root = lock(&self.shared.root_watch);
+        self.shared.is_active() && !root.pending && matches!(root.state, RootState::Watched(_))
     }
 
     /// The number that current changes carry (see [`Output::Changes`]).
@@ -1017,85 +1064,39 @@ impl Watcher {
 
     /// Whether the root's path leads to another directory than the watched one: the root was removed or renamed,
     /// alone or with a directory above it (of which there is no event), or it appeared. Costs one `stat`; false
-    /// while its answer is overdue or an error (see [`Looks`]).
+    /// while its answer is overdue or an error (see [`Looks`]), and until the first walk of the root begins, unless
+    /// the root is lost by then.
     pub fn root_changed(&self) -> bool {
         if !self.shared.is_active() {
             return false;
         }
-        let (backend, state) = {
+        let (backend, state, pending) = {
             let root = lock(&self.shared.root_watch);
-            (root.backend, root.state)
+            (root.backend, root.state, root.pending)
         };
         let differs = |found| match (state, found) {
             (_, Found::Unknown) => false,
             (RootState::Watched(id), found) => found != Found::Dir(id),
             (_, found) => found != Found::NoDir,
         };
-        state == RootState::Lost || lock(&self.looks).any(backend, differs)
+        state == RootState::Lost || (!pending && lock(&self.looks).any(backend, differs))
     }
 
-    /// Drops every watch and starts over with the directory that is at the root's path now; without one nothing
-    /// is watched until [`Watcher::root_changed`] finds one. An error means that watching has ended.
-    pub fn renew(&self) -> Result<(), String> {
-        let shared = &self.shared;
-        let mut st = lock(&shared.state);
-        if st.failed {
-            return Ok(());
-        }
-        st.dirs.clear();
-        st.ids.clear();
-        st.links.clear();
-        lock(&shared.unfinished).clear();
-        // A new backend instead of removing each watch: nothing of the old tree can be left over in it.
-        drop(lock(&shared.backend).take());
-        // Before the number changes: whoever sees the new number must not use rules cached for the old tree.
-        shared.walks.fetch_add(1, Ordering::Relaxed);
-        let number = {
-            let mut gate = lock(&self.slot);
-            let mut root = lock(&shared.root_watch);
-            root.backend += 1;
-            root.state = RootState::Missing;
-            gate.backend = root.backend;
-            root.backend
-        };
-        *lock(&shared.roots) = root_forms(&shared.root);
-        if dir_id(&shared.root).is_none() {
-            return Ok(());
-        }
-        // The old backend's thread closes its inotify instance some time after the drop, and until then the new one
-        // can be one too many for the limit.
-        let mut tries = 0;
-        let backend = loop {
-            tries += 1;
-            match create_backend(&shared.root, number, self.tx.clone(), self.slot.clone()) {
-                Ok(backend) => break backend,
-                Err(_) if tries < RENEW_TRIES => std::thread::sleep(RENEW_PAUSE),
-                Err(e) => return Err(format!("cannot start the file watcher: {}", describe(&e))),
-            }
-        };
-        *lock(&shared.backend) = Some(backend);
-        shared.watch_root(&mut st)
+    /// Starts over with the directory that is at the root's path when the next walk begins, which watches it
+    /// ([`Preparation::watch_root`]). From now on nothing is watched, and what comes from the old root is dropped.
+    pub fn renew(&self) {
+        let mut root = lock(&self.shared.root_watch);
+        *root = RootWatch { backend: root.backend + 1, state: RootState::Missing, pending: true };
     }
 
-    /// Called when a full walk starts; returns its directory tracker and the stamp to pass to
-    /// [`Watcher::walk_done`]. If watches became doubtful ([`Watcher::distrust`]) since the last full walk that
-    /// re-added its watches began and that walk's index became current, this walk re-adds the watch of every
-    /// directory it visits.
-    pub fn begin_walk(&self, ignore_files: IgnoreFiles) -> (DirTracker, WalkStamp) {
-        let lost = self.shared.lost.load(Ordering::Relaxed);
-        let force = lost > self.shared.rewatched.load(Ordering::Relaxed);
-        let clock = {
-            let mut st = lock(&self.shared.state);
-            st.clock += 1;
-            st.clock
-        };
-        // The walk does not report the root.
-        if self.shared.is_known("") {
-            self.shared.mark("", force);
+    /// For the full walk that starts now.
+    pub fn preparation(&self) -> Preparation {
+        Preparation {
+            shared: self.shared.clone(),
+            tx: self.tx.clone(),
+            slot: self.slot.clone(),
+            backend: self.backend(),
         }
-        *lock(&self.shared.ignore_files) = ignore_files;
-        self.shared.walks.fetch_add(1, Ordering::Release);
-        (DirTracker { shared: self.shared.clone(), force }, WalkStamp { clock, lost })
     }
 
     /// Has full walks re-add the watch of every directory they visit, until one that began after this call has
@@ -1115,9 +1116,98 @@ impl Watcher {
 
 impl Drop for Watcher {
     fn drop(&mut self) {
-        self.shared.close();
-        // Stops the debouncer thread, which drops the event handler and so ends the watcher thread.
+        self.shared.closed.store(true, Ordering::Relaxed);
+        self.shared.active.store(false, Ordering::Relaxed);
+        // The watcher thread drops the backend, whose lock can be held for as long as the disk hangs.
+        let _ = self.tx.send(Msg::Closed);
+        // Tells the debouncer thread to stop.
         drop(self.debouncer.take());
+    }
+}
+
+impl Preparation {
+    /// Watches the root if this is the first walk of it. When the root was replaced, every watch is dropped before
+    /// that. Without a directory at the path nothing is watched until [`Watcher::root_changed`] finds one. A failure
+    /// ends the watching.
+    pub fn watch_root(&self) {
+        let shared = &self.shared;
+        let result = {
+            let mut st = lock(&shared.state);
+            if st.failed || shared.closed.load(Ordering::Relaxed) || !shared.is_pending(self.backend) {
+                return;
+            }
+            self.set_up(&mut st)
+        };
+        if let Err(message) = result
+            && shared.is_pending(self.backend)
+        {
+            shared.fail(message);
+        }
+    }
+
+    fn set_up(&self, st: &mut DirState) -> Result<(), String> {
+        let shared = &self.shared;
+        #[cfg(test)]
+        hook::at(&shared.root, hook::Point::SetUp);
+        *lock(&shared.roots) = root_forms(&shared.root);
+        if st.backend != self.backend {
+            st.dirs.clear();
+            st.ids.clear();
+            st.links.clear();
+            lock(&shared.unfinished).clear();
+            lock(&self.slot).backend = self.backend;
+            // A new backend instead of removing each watch: nothing of the old tree can be left over in it.
+            drop(lock(&shared.backend).take());
+            if dir_id(&shared.root).is_none() {
+                return Ok(());
+            }
+            *lock(&shared.backend) = Some(self.new_backend()?);
+            st.backend = self.backend;
+        }
+        shared.watch_root(st, self.backend)
+    }
+
+    /// The old backend's thread closes its inotify instance some time after the drop, and until then the new one can be
+    /// one too many for the limit.
+    fn new_backend(&self) -> Result<RecommendedWatcher, String> {
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            match create_backend(&self.shared.root, self.backend, self.tx.clone(), self.slot.clone()) {
+                Ok(backend) => return Ok(backend),
+                Err(_) if tries < RENEW_TRIES => std::thread::sleep(RENEW_PAUSE),
+                Err(e) => return Err(format!("cannot start the file watcher: {}", describe(&e))),
+            }
+        }
+    }
+
+    /// Begins the walk, which is to use `ignore_files`; returns its directory tracker and the stamp to pass to
+    /// [`Watcher::walk_done`]. If watches became doubtful ([`Watcher::distrust`]) since the last full walk that
+    /// re-added its watches began and that walk's index became current, this walk re-adds the watch of every
+    /// directory it visits.
+    pub fn begin_walk(&self, ignore_files: IgnoreFiles) -> (DirTracker, WalkStamp) {
+        let shared = &self.shared;
+        #[cfg(test)]
+        hook::at(&shared.root, hook::Point::Begin);
+        let lost = shared.lost.load(Ordering::Relaxed);
+        let force = lost > shared.rewatched.load(Ordering::Relaxed);
+        let clock = {
+            let mut st = lock(&shared.state);
+            st.clock += 1;
+            st.clock
+        };
+        // The walk does not report the root.
+        if shared.is_known("") {
+            shared.mark("", force);
+        }
+        *lock(&shared.ignore_files) = ignore_files;
+        shared.walks.fetch_add(1, Ordering::Release);
+        // At last: whoever sees that the root is settled must not use rules cached before.
+        let mut root = lock(&shared.root_watch);
+        if root.backend == self.backend {
+            root.pending = false;
+        }
+        (DirTracker { shared: shared.clone(), force }, WalkStamp { clock, lost })
     }
 }
 
@@ -1165,8 +1255,14 @@ fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
     let mut links = LinkTimer::default();
     loop {
         let begin = Instant::now();
-        if links.is_due(begin) {
-            let backend = shared.backend_number();
+        // While a root is not walked yet, what is known is about the one before it. A message follows the walk.
+        let settled = shared.settled_backend();
+        if settled.is_none() {
+            links = LinkTimer::default();
+        }
+        if let Some(backend) = settled
+            && links.is_due(begin)
+        {
             refresh_rules(&mut rules);
             let changes = shared.check_links(&mut rules);
             links.looked(begin, Instant::now());
@@ -1174,12 +1270,12 @@ fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
                 (shared.sink)(Output::Changes { backend, changes });
             }
         }
-        if shared.is_active() && shared.check_unfinished(begin) {
+        let look = settled.is_some() && shared.is_active();
+        if look && shared.check_unfinished(begin) {
             rules.clear();
             (shared.sink)(Output::Rescan);
         }
-        let unfinished =
-            if shared.is_active() { lock(&shared.unfinished).values().map(Unfinished::due).min() } else { None };
+        let unfinished = if look { lock(&shared.unfinished).values().map(Unfinished::due).min() } else { None };
         let due = unfinished.into_iter().chain(links.due).min();
         let received = match (next.take(), due) {
             (Some(msg), _) => Ok(msg),
@@ -1195,10 +1291,11 @@ fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
             break;
         }
         // Read before anything is compared with the disk.
-        let number = shared.backend_number();
+        let settled = shared.settled_backend();
         let disk_fs =
-            |rules| DiskFs { shared: &shared, config: &config, rules, backend: number, links: RefCell::default() };
+            |rules, backend| DiskFs { shared: &shared, config: &config, rules, backend, links: RefCell::default() };
         match msg {
+            Msg::Closed => break,
             Msg::Prune(stamp) => shared.prune(stamp),
             Msg::Events(Err(errors)) => {
                 if let Some(message) = fatal_errors(&errors) {
@@ -1231,8 +1328,9 @@ fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
                     (shared.sink)(Output::RootLost);
                     continue;
                 }
+                let Some(number) = settled else { continue };
                 refresh_rules(&mut rules);
-                let mut fs = disk_fs(&mut rules);
+                let mut fs = disk_fs(&mut rules, number);
                 let changes = translate_removed(&paths, &roots, &mut fs);
                 fs.meet_links();
                 links.changed(Instant::now());
@@ -1244,9 +1342,17 @@ fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
                 if !shared.is_active() {
                     continue;
                 }
-                refresh_rules(&mut rules);
                 let roots = lock(&shared.roots).clone();
-                let mut fs = disk_fs(&mut rules);
+                let Some(number) = settled else {
+                    // The walk may have chosen its ignore files before, and the root's `.git/info` is watched already.
+                    if events.iter().any(|e| touches_rules(e, &roots)) {
+                        shared.lost.fetch_add(1, Ordering::Relaxed);
+                        (shared.sink)(Output::Rescan);
+                    }
+                    continue;
+                };
+                refresh_rules(&mut rules);
+                let mut fs = disk_fs(&mut rules, number);
                 let outcome = translate(&events, &roots, &mut fs);
                 fs.meet_links();
                 if events.iter().any(is_structural) {
@@ -1269,6 +1375,8 @@ fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
             }
         }
     }
+    // Not by the service, see `Watcher::drop`.
+    drop(lock(&shared.backend).take());
 }
 
 /// What a path is on disk now. Symbolic links are not followed, except to tell a link to a file (an index
@@ -1405,6 +1513,14 @@ fn is_structural(event: &DebouncedEvent) -> bool {
         event.kind,
         EventKind::Create(_) | EventKind::Remove(_) | EventKind::Any | EventKind::Modify(ModifyKind::Name(_))
     )
+}
+
+/// Whether an event can change which ignore files apply or what is in them, going by its paths alone; also when events
+/// were lost.
+fn touches_rules(event: &DebouncedEvent, roots: &[PathBuf]) -> bool {
+    let about_rules = |rel: String| ignore_file_owner(&rel).is_some() || git_dir_owner(&rel).is_some();
+    let changes = is_structural(event) || matches!(event.kind, EventKind::Modify(_));
+    event.need_rescan() || (changes && event.paths.iter().filter_map(|p| relative(roots, p)).any(about_rules))
 }
 
 /// The outcome for a batch that needs a full walk; its other events are dropped, except that every `.git/info` is
@@ -1544,13 +1660,40 @@ pub(crate) fn translate_removed(paths: &[PathBuf], roots: &[PathBuf], fs: &mut i
 }
 
 /// Test hooks keyed by the project root: make set-up or the backend fail, force [`Mode::Recursive`], inspect the
-/// known (watched) directories, simulate lost events and lost watches, and act while the root is being watched.
+/// known (watched) directories, simulate lost events and lost watches, let the disk hang, and act while the root is
+/// being watched.
 #[cfg(test)]
 pub(crate) mod hook {
     use super::Shared;
     use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, LazyLock, Mutex, Weak};
+    use std::sync::{Arc, Condvar, LazyLock, Mutex, Weak};
+    use std::time::{Duration, Instant};
+
+    /// Where the disk can stop answering.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum Point {
+        /// The check of the root when an instance starts.
+        RootCheck,
+        /// The look at the root's path that a request asks for.
+        RootLook,
+        /// The beginning of the watching of a root, the first or a new one.
+        SetUp,
+        /// Adding a watch.
+        AddWatch,
+        /// The look for the ignore files that a walk is to use.
+        IgnoreFiles,
+        /// After that, before the walk begins.
+        Begin,
+    }
+
+    #[derive(Default)]
+    struct Hang {
+        hanging: bool,
+        /// The threads that hang now, and how many have since the start of the test.
+        now: usize,
+        ever: usize,
+    }
 
     type Step = Box<dyn FnOnce() + Send>;
 
@@ -1561,7 +1704,8 @@ pub(crate) mod hook {
     static RECURSIVE: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
     static SAME_IDENTITY: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
     static ROOT_WATCH_STEPS: LazyLock<Mutex<HashMap<PathBuf, VecDeque<Step>>>> = LazyLock::new(Default::default);
-    static HELD_LOOKS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+    static HANGS: LazyLock<Mutex<HashMap<(PathBuf, Point), Hang>>> = LazyLock::new(Default::default);
+    static HANGS_CHANGED: Condvar = Condvar::new();
     static WATCHERS: LazyLock<Mutex<HashMap<PathBuf, Weak<Shared>>>> = LazyLock::new(Default::default);
 
     /// Watcher set-up for `root` fails from now on.
@@ -1598,24 +1742,50 @@ pub(crate) mod hook {
         SAME_IDENTITY.lock().unwrap().contains(path)
     }
 
-    /// Looks at what is at the path `root` hang from now on, for 5 seconds each at most, as on a file system whose
-    /// server does not answer; or no longer.
-    pub fn hold_looks(root: &Path, hold: bool) {
-        let mut held = HELD_LOOKS.lock().unwrap();
-        if hold {
-            held.insert(root.to_path_buf())
-        } else {
-            held.remove(root)
-        };
+    /// Whoever comes to `point` with the disk of `root` hangs from now on, as on a file system whose server does not
+    /// answer, until [`answer`].
+    pub fn hang(root: &Path, point: Point) {
+        HANGS.lock().unwrap().entry((root.to_path_buf(), point)).or_default().hanging = true;
     }
 
-    pub(super) fn root_look(root: &Path) {
-        for _ in 0..1000 {
-            if !HELD_LOOKS.lock().unwrap().contains(root) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+    pub fn answer(root: &Path, point: Point) {
+        HANGS.lock().unwrap().entry((root.to_path_buf(), point)).or_default().hanging = false;
+        HANGS_CHANGED.notify_all();
+    }
+
+    /// Waits until a thread hangs at `point`.
+    pub fn wait_hung(root: &Path, point: Point) {
+        let key = (root.to_path_buf(), point);
+        let none = |hangs: &mut HashMap<_, Hang>| hangs.get(&key).is_none_or(|hang| hang.now == 0);
+        let limit = Duration::from_secs(10);
+        let (_hangs, result) = HANGS_CHANGED.wait_timeout_while(HANGS.lock().unwrap(), limit, none).unwrap();
+        assert!(!result.timed_out(), "nothing hangs at {point:?}");
+    }
+
+    /// How many threads hang at `point` now, and how many have so far.
+    pub fn hung(root: &Path, point: Point) -> (usize, usize) {
+        HANGS.lock().unwrap().get(&(root.to_path_buf(), point)).map_or((0, 0), |hang| (hang.now, hang.ever))
+    }
+
+    pub(crate) fn at(root: &Path, point: Point) {
+        let key = (root.to_path_buf(), point);
+        let mut hangs = HANGS.lock().unwrap();
+        let Some(hang) = hangs.get_mut(&key).filter(|hang| hang.hanging) else { return };
+        hang.now += 1;
+        hang.ever += 1;
+        HANGS_CHANGED.notify_all();
+        // Only so that a failed test ends.
+        let end = Instant::now() + Duration::from_secs(60);
+        while hangs[&key].hanging && Instant::now() < end {
+            hangs = HANGS_CHANGED.wait_timeout(hangs, end - Instant::now()).unwrap().0;
         }
+        hangs.get_mut(&key).expect("never removed").now -= 1;
+        HANGS_CHANGED.notify_all();
+    }
+
+    /// Looks at what is at the path `root` hang from now on, or no longer.
+    pub fn hold_looks(root: &Path, hold: bool) {
+        if hold { hang(root, Point::RootLook) } else { answer(root, Point::RootLook) }
     }
 
     /// The next time the watch of `root` is added, `before` runs just before and `after` just after that.
@@ -2133,6 +2303,15 @@ mod tests {
         assert!(!timer.is_due(at(5099)) && timer.is_due(at(5100)));
     }
 
+    impl Watcher {
+        /// What a walk's thread does at first.
+        fn begin_walk(&self, ignore_files: IgnoreFiles) -> (DirTracker, WalkStamp) {
+            let preparation = self.preparation();
+            preparation.watch_root();
+            preparation.begin_walk(ignore_files)
+        }
+    }
+
     fn quiet_watcher(root: &Path) -> Watcher {
         let config = WalkConfig {
             root: root.to_path_buf(),
@@ -2272,7 +2451,8 @@ mod tests {
         std::fs::create_dir(t.path().join("d")).unwrap();
         let watcher = quiet_watcher(t.path());
         let before = watcher.backend();
-        watcher.renew().unwrap();
+        watcher.renew();
+        watcher.begin_walk(IgnoreFiles::All);
         watcher.shared.mark("d", false);
         watcher.shared.forget("d", before);
         assert!(watcher.shared.is_known("d"));
@@ -2288,7 +2468,8 @@ mod tests {
         let t = tempfile::TempDir::new().unwrap();
         let watcher = quiet_watcher(t.path());
         hook::fail_backends(t.path(), 3);
-        watcher.renew().unwrap();
+        watcher.renew();
+        watcher.begin_walk(IgnoreFiles::All);
         assert!(watcher.is_watching());
     }
 
