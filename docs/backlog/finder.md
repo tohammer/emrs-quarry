@@ -147,7 +147,6 @@ found while fixing.
   `tests/install-test-packages.sh` would allow a real test.
 - **`*` plus `!.gitignore` in a directory that is not ignored:** there the
   project's index offers only that file, but grep searches everything.
-- **`actions/checkout` in `ci.yml` is not pinned to a commit.**
 
 ## Extensions weighed on 2026-12-26: finder
 
