@@ -88,10 +88,25 @@ QUARRY_TEST_LOAD_PATH=~/.emacs.d/straight/build/consult:~/.emacs.d/straight/buil
   still run.
 - `tests/quarry-grep-wgrep-tests.el` needs wgrep. Without it those tests
   are skipped, except the one for the refusals of `e`.
+- `tests/quarry-packages-tests.el` runs quarry's prompts with embark,
+  embark-consult, marginalia and vertico. A test is skipped when a
+  package it needs is missing; those of the consult commands and the live
+  grep need consult too.
+
+`tests/install-test-packages.sh` installs the packages into `target/elpa`
+and prints the value for `QUARRY_TEST_LOAD_PATH`: consult and wgrep, and
+with `--ui` the other four too.
+
+```sh
+QUARRY_TEST_LOAD_PATH=$(tests/install-test-packages.sh --ui) tests/run-ert.sh
+```
 
 With `QUARRY_TEST_REQUIRE_PACKAGES` set to any non-empty value, a missing
 consult or wgrep is an error instead of skipped tests. CI and the release
-workflow set it.
+workflow set it. `QUARRY_TEST_REQUIRE_UI_PACKAGES` does the same for
+embark, embark-consult, marginalia and vertico. Only CI sets it: the
+release neither installs nor needs them, so that a new version of one of
+them cannot stop a release.
 
 Rerun the suite with these packages after upgrading consult, wgrep or
 transient: quarry uses internals of each (ADRs 0008, 0013, 0016, 0018).

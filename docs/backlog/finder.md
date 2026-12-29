@@ -141,9 +141,6 @@ found while fixing.
 - **A hanging file system can still block Emacs itself,** which looks for the
   project of the current directory and visits the chosen file on its own
   thread. The service goes on answering (ADR 0030).
-- **embark, marginalia and vertico are not installed in CI;** the ERT tests
-  imitate embark's transformers. Adding embark to
-  `tests/install-test-packages.sh` would allow a real test.
 
 ## Extensions weighed on 2026-12-26: finder
 
