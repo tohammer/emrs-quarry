@@ -68,6 +68,8 @@
 //!   filters, sorted and merged; nil without such filters.
 //! - `:mtime` is the file's modification time in milliseconds since the Unix epoch, rounded down, as an integer
 //!   (nil if the file system did not tell). It is read when the file is opened, before its content.
+//! - `:long-lines` is t when the file has a line of more than 64 MiB (as UTF-8, with its `\n`); other files have no
+//!   `:long-lines`. Such a line is left out: it is in `:lines` neither as a kept line nor as a context line.
 //! - `:lines` are the kept lines and their context lines, in ascending line number, each line once. `:n` counts
 //!   from 1. `:text` is the line without `\n` or `\r\n`. Gaps are not marked: two neighbours whose `:n` differ
 //!   by more than 1 have lines between them that were not sent.
@@ -86,12 +88,14 @@
 //!   one per entry of `:spans` and in the same order, each the template interpolated for that match, on the
 //!   whole line as the matching is done (`:replacements ("new_a" "new_b")`). A kept line with `:inexact` t and
 //!   a context line have no `:replacements`; without `:replace` no line has it. Empty matches are in neither
-//!   list, nor is a match of a byte-level pattern that lies inside one character (empty as characters).
+//!   list, nor is a match of a byte-level pattern that lies inside one character (empty as characters). In a file
+//!   with `:long-lines` the list is nil on every such line: nothing is to be replaced there.
 //!
 //! The summary item, exactly one, the last item of a search that was not cancelled:
 //!
 //! ```elisp
-//! (:summary :files-searched 19 :files-matched 2 :lines 7 :truncated nil :sorted t :millis 61 :skipped 0)
+//! (:summary :files-searched 19 :files-matched 2 :lines 7 :truncated nil :sorted t :millis 61 :skipped 0
+//!           :long-lines 0)
 //! ```
 //!
 //! - `:files-searched`: files opened and read (binary files included, they give no lines). `:files-matched`:
@@ -100,16 +104,17 @@
 //! - `:truncated`: `:lines` reached `:max-lines`. Without `:count-up-to` the search stopped there; with it,
 //!   nothing more was sent and the walk went on counting (see `:total`). The kept line that filled the cap
 //!   has its context lines before it; those after it may be missing.
-//! - `:total`: only with `:count-up-to` and `:truncated` t, after `:skipped`: the kept lines of the whole tree,
+//! - `:total`: only with `:count-up-to` and `:truncated` t, after `:long-lines`: the kept lines of the whole tree,
 //!   delivered or not, counted as for `:max-lines` but at most `:count-up-to` (`:total 73412`). `:total` below
 //!   `:count-up-to` is exact; equal to it means at least that many. A file found binary counts nothing beyond
 //!   `:max-lines`. With `:count-up-to` at or below `:max-lines` it is `:count-up-to`.
 //! - `:sorted`: every file item came in order of its path (byte order). That is so when the search ended within
 //!   `:sort-budget-ms`. Otherwise the items found until then are sent sorted and the rest as they are found.
 //! - `:millis`: from the arrival of the request to the summary. `:skipped`: files that could not be opened or
-//!   read, files with a line of more than 64 MiB (none of their lines is sent), walk errors such as unreadable
-//!   directories, and paths that are not valid UTF-8. A file whose lines only exceed that together with the
-//!   context lines before them is no such file; it is sent without context lines.
+//!   read, walk errors such as unreadable directories, and paths that are not valid UTF-8.
+//! - `:long-lines`: files searched without a line of more than 64 MiB, also those without kept lines. A file whose
+//!   lines only exceed that together with the context lines before them is no such file; it is sent without
+//!   context lines.
 //!
 //! A cancelled search (`emrs-cancel`, or the instance stops) sends nothing more, also no summary.
 //!
@@ -513,7 +518,11 @@ pub(crate) mod testing {
         /// Checks the stream's rules: it ended as done, file items only, then exactly one summary.
         pub(crate) fn from_stream(result: emrs::testing::StreamResult<Item>) -> Found {
             assert_eq!(result.status, StreamEnd::Done, "{:?}", result.error.map(|e| e.to_string()));
-            let mut items = result.items;
+            Found::from_items(result.items)
+        }
+
+        /// The same for the items of a search that ended.
+        pub(crate) fn from_items(mut items: Vec<Item>) -> Found {
             let summary = match items.pop() {
                 Some(Item::Summary {
                     files_searched,
@@ -523,14 +532,27 @@ pub(crate) mod testing {
                     sorted,
                     millis,
                     skipped,
+                    long_lines,
                     total,
-                }) => Summary { files_searched, files_matched, lines, truncated, sorted, millis, skipped, total },
+                }) => Summary {
+                    files_searched,
+                    files_matched,
+                    lines,
+                    truncated,
+                    sorted,
+                    millis,
+                    skipped,
+                    long_lines,
+                    total,
+                },
                 other => panic!("the last item is not a summary: {other:?}"),
             };
             let files = items
                 .into_iter()
                 .map(|item| match item {
-                    Item::File { path, path_spans, mtime, lines } => FileItem { path, path_spans, mtime, lines },
+                    Item::File { path, path_spans, mtime, long_lines, lines } => {
+                        FileItem { path, path_spans, mtime, long_lines, lines }
+                    }
                     Item::Summary { .. } => panic!("a second summary"),
                 })
                 .collect();
@@ -1372,7 +1394,8 @@ mod tests {
             let item: Item = found.summary.clone().into();
             (field_names(&item), found.summary.total)
         };
-        let without = ["files_searched", "files_matched", "lines", "truncated", "sorted", "millis", "skipped"];
+        let without =
+            ["files_searched", "files_matched", "lines", "truncated", "sorted", "millis", "skipped", "long_lines"];
         let mut with = without.to_vec();
         with.push("total");
         // Truncated without a count, a count without truncation, and neither.

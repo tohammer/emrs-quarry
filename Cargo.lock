@@ -368,6 +368,7 @@ name = "quarry"
 version = "0.4.0-snapshot"
 dependencies = [
  "emrs",
+ "encoding_rs_io",
  "grep-matcher",
  "grep-regex",
  "grep-searcher",

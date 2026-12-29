@@ -17,7 +17,15 @@
 //! gives no lines, also not those found before that byte. (The searcher does not look further than it reads: a
 //! file that fills the line cap before its NUL byte is read counts as text.) A byte order mark selects the
 //! encoding, otherwise the bytes are taken as UTF-8. A file that fails while it is read gives no lines either
-//! and is counted as skipped; so does one with a line that does not fit into the line buffer ([`MAX_BUFFER`]).
+//! and is counted as skipped.
+//!
+//! **Long lines.** A line that does not fit into the line buffer ([`MAX_BUFFER`]) is left out: it is neither a kept
+//! line nor a context line, and the others are found with their numbers. The first search of such a file fails, and
+//! only then the file is read again, twice: to find the long lines, and to search it with an empty line in the place
+//! of each (`long_lines.rs`), which the sink drops. So other files cost nothing more, and no more than
+//! one buffer is in use. A NUL byte in a long line still makes the file binary. The file is counted in `long_lines`,
+//! and its item is marked: a replacement leaves such a file alone, so its kept lines get an empty list of new texts.
+//! Both reads ask whether the search was stopped, since such a file can be of any size.
 //!
 //! **Lines.** For every line the primary filter matches, the terminator (`\n` and a `\r` before it) is removed
 //! and [`Filters::keep_line`] decides on the whole line. The text that is sent is the line as UTF-8, converted
@@ -80,6 +88,7 @@
 //! output closed has the same effect: the stop flag is set, the walk quits, and no summary is sent.
 
 use crate::grep::filter::{Filters, Span};
+use crate::grep::long_lines::{self, LongLine};
 use crate::walk::{self, EntryFilter, IgnoreFiles, WalkOptions};
 use grep_matcher::LineTerminator;
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkFinish, SinkMatch};
@@ -96,8 +105,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The largest line buffer of a walker thread: 64 MiB. The searcher reads a file through a buffer that must hold
 /// a whole line (and the lines before it that may become context), so without a bound a file of some GB without
-/// a line end is read into memory. A file that needs more is searched again without context, and when a line alone
-/// does not fit it is skipped and counted as such. Measured (`docs/architecture/grep.md`, "Memory"): 8 threads that
+/// a line end is read into memory. A line that does not fit is left out (module docs, "Long lines"); when the lines
+/// fit but not with their context, the file is searched without context. `quarry-grep--max-line` in
+/// `lisp/quarry-grep.el` is the same limit. Measured (`docs/architecture/grep.md`, "Memory"): 8 threads that
 /// meet such files at once take 0.5 GB.
 pub const MAX_BUFFER: usize = 64 << 20;
 
@@ -159,7 +169,8 @@ pub struct Line {
     pub context: bool,
     /// Only with a replacement template, on a kept line that is not `inexact`: the new text of each entry of
     /// `spans`, in the same order ([`Filters::replacements`]). Left out of the Lisp form when `None`, so that
-    /// without a template the items are as they were before; an empty list is `:replacements nil`.
+    /// without a template the items are as they were before; an empty list is `:replacements nil`. Always empty in a
+    /// file with a long line, whatever `spans` has.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replacements: Option<Vec<String>>,
 }
@@ -170,6 +181,7 @@ pub struct FileItem {
     pub path: String,
     pub path_spans: Vec<(u32, u32)>,
     pub mtime: Option<i64>,
+    pub long_lines: bool,
     pub lines: Vec<Line>,
 }
 
@@ -183,6 +195,7 @@ pub struct Summary {
     pub sorted: bool,
     pub millis: u64,
     pub skipped: usize,
+    pub long_lines: usize,
     pub total: Option<usize>,
 }
 
@@ -199,6 +212,10 @@ pub enum Item {
         /// Modification time in milliseconds since the Unix epoch, rounded down, read when the file was opened
         /// for the search; nil if the file system did not tell.
         mtime: Option<i64>,
+        /// The file was searched without its lines longer than [`MAX_BUFFER`]; `lines` then has nothing to
+        /// replace. Left out of the Lisp form when false.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        long_lines: bool,
         lines: Vec<Line>,
     },
     /// The last item of a search that was not cancelled.
@@ -216,9 +233,11 @@ pub enum Item {
         sorted: bool,
         /// Time from the arrival of the request to this item.
         millis: u64,
-        /// Files that could not be opened or read, also for a line longer than [`MAX_BUFFER`], walk errors (such
-        /// as unreadable directories) and files whose path is not valid UTF-8.
+        /// Files that could not be opened or read, walk errors (such as unreadable directories) and files whose
+        /// path is not valid UTF-8.
         skipped: usize,
+        /// Files searched without their lines longer than [`MAX_BUFFER`], with or without kept lines.
+        long_lines: usize,
         /// Only with `count_up_to` and `truncated`: the kept lines of the tree, at most `count_up_to`. Left out
         /// of the Lisp form when `None`, so that without counting the summary is as it was before.
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -228,15 +247,16 @@ pub enum Item {
 
 impl From<FileItem> for Item {
     fn from(file: FileItem) -> Item {
-        let FileItem { path, path_spans, mtime, lines } = file;
-        Item::File { path, path_spans, mtime, lines }
+        let FileItem { path, path_spans, mtime, long_lines, lines } = file;
+        Item::File { path, path_spans, mtime, long_lines, lines }
     }
 }
 
 impl From<Summary> for Item {
     fn from(summary: Summary) -> Item {
-        let Summary { files_searched, files_matched, lines, truncated, sorted, millis, skipped, total } = summary;
-        Item::Summary { files_searched, files_matched, lines, truncated, sorted, millis, skipped, total }
+        let Summary { files_searched, files_matched, lines, truncated, sorted, millis, skipped, long_lines, total } =
+            summary;
+        Item::Summary { files_searched, files_matched, lines, truncated, sorted, millis, skipped, long_lines, total }
     }
 }
 
@@ -302,6 +322,7 @@ impl Search {
             files_searched: AtomicUsize::new(0),
             files_matched: AtomicUsize::new(0),
             skipped: AtomicUsize::new(0),
+            long_lines: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
             truncated: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
@@ -339,6 +360,7 @@ impl Search {
             sorted,
             millis: config.started.elapsed().as_millis() as u64,
             skipped: shared.skipped.load(Ordering::Relaxed),
+            long_lines: shared.long_lines.load(Ordering::Relaxed),
             total: config.count_up_to.filter(|_| truncated).map(|bound| lines.saturating_add(beyond).min(bound)),
         };
         #[cfg(test)]
@@ -373,6 +395,8 @@ struct Shared<'a> {
     /// File items sent.
     files_matched: AtomicUsize,
     skipped: AtomicUsize,
+    /// Files searched without their long lines.
+    long_lines: AtomicUsize,
     /// The walk is to end: the cap was reached without counting, the count reached its bound, the search was
     /// cancelled, or a thread panicked.
     stop: AtomicBool,
@@ -393,6 +417,14 @@ impl Shared<'_> {
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
         self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the walk is to end. Asks the output too, for a thread that is inside a file for long.
+    fn is_stopped(&self) -> bool {
+        if self.out.is_cancelled() {
+            self.cancel();
+        }
+        self.stop.load(Ordering::Relaxed)
     }
 
     /// Whether a file that has `collected` kept lines may collect another one.
@@ -499,7 +531,12 @@ impl Shared<'_> {
 
 /// The searcher of a walker thread, with `before` and `after` context lines.
 fn searcher(max_buffer: usize, before: usize, after: usize) -> Searcher {
-    SearcherBuilder::new()
+    searcher_builder(max_buffer, before, after).build()
+}
+
+fn searcher_builder(max_buffer: usize, before: usize, after: usize) -> SearcherBuilder {
+    let mut builder = SearcherBuilder::new();
+    builder
         .binary_detection(BinaryDetection::quit(0))
         // The terminator must be the line matchers' (`filter.rs`), or the searcher refuses the matcher.
         // Lines still end at `\n` only; a `\r` before it belongs to the terminator.
@@ -508,8 +545,14 @@ fn searcher(max_buffer: usize, before: usize, after: usize) -> Searcher {
         // What does not fit is an error of its file, as a failed read is.
         .heap_limit(Some(max_buffer))
         .before_context(before)
-        .after_context(after)
-        .build()
+        .after_context(after);
+    builder
+}
+
+/// Whether a search failed because something did not fit into the searcher's buffer: the searcher's own errors are
+/// not the system's.
+fn does_not_fit(result: &std::io::Result<()>) -> bool {
+    result.as_ref().is_err_and(|err| err.raw_os_error().is_none())
 }
 
 /// The state of one walker thread.
@@ -556,8 +599,10 @@ impl Worker<'_> {
         };
         // Before the content is read: a change during the search then shows as a newer time on disk.
         let mtime = file.metadata().and_then(|meta| meta.modified()).ok().map(unix_millis);
-        let new_sink = || LineSink {
+        let mut long = Vec::new();
+        let new_sink = |long| LineSink {
             shared,
+            long,
             path,
             utf_16: None,
             filters: &self.filters,
@@ -572,21 +617,44 @@ impl Worker<'_> {
             counted: 0,
             binary_late: false,
         };
-        let mut sink = new_sink();
+        let mut sink = new_sink(&[]);
         let mut result = self.searcher.search_file(self.filters.primary(), &file, &mut sink);
-        // The context lines share the buffer. The searcher's own errors, among them that something does not fit, are
-        // not the system's; without context only a line can be too long.
-        let retry =
-            (shared.before > 0 || shared.after > 0) && result.as_ref().is_err_and(|err| err.raw_os_error().is_none());
-        if retry {
+        if does_not_fit(&result) {
             // Nothing of the first sink was delivered or counted. One searcher at a time: each keeps its buffer.
-            self.searcher = searcher(shared.max_buffer, 0, 0);
-            sink = new_sink();
-            result =
-                (&file).rewind().and_then(|()| self.searcher.search_file(self.filters.primary(), &file, &mut sink));
-            self.searcher = searcher(shared.max_buffer, shared.before as usize, shared.after as usize);
-            // Matches of the primary filter that are not kept: only some of the lines around.
-            sink.lines.retain(|line| !line.context);
+            self.searcher = searcher(0, 0, 0);
+            let text = || (&file).rewind().map(|()| long_lines::text(&file, || shared.is_stopped()));
+            let context = (shared.before as usize, shared.after as usize);
+            match text().and_then(|text| long_lines::find(text, shared.max_buffer)) {
+                Ok(found) => {
+                    long = found;
+                    // The context lines share the buffer. Without a long line it was they that did not fit.
+                    let attempts = [context, (0, 0)];
+                    for &(before, after) in &attempts[usize::from(long.is_empty() || context == (0, 0))..] {
+                        // One byte more than the longest line, or a last line of that length does not fit.
+                        self.searcher = searcher_builder(shared.max_buffer.saturating_add(1), before, after)
+                            // `text` has taken the byte order mark off.
+                            .bom_sniffing(false)
+                            .build();
+                        sink = new_sink(&long);
+                        result = text().and_then(|text| {
+                            let text = long_lines::Without::new(text, &long);
+                            self.searcher.search_reader(self.filters.primary(), text, &mut sink)
+                        });
+                        if (before, after) == (0, 0) {
+                            // Matches of the primary filter that are not kept: only some of the lines around.
+                            sink.lines.retain(|line| !line.context);
+                        }
+                        if !does_not_fit(&result) || shared.is_stopped() {
+                            break;
+                        }
+                    }
+                }
+                Err(err) => result = Err(err),
+            }
+            self.searcher = searcher(shared.max_buffer, context.0, context.1);
+            if result.is_err() && shared.is_stopped() {
+                return;
+            }
         }
         if result.is_err() {
             shared.skipped.fetch_add(1, Ordering::Relaxed);
@@ -594,6 +662,10 @@ impl Worker<'_> {
         }
         shared.files_searched.fetch_add(1, Ordering::Relaxed);
         let LineSink { mut lines, kept, binary, full, counted, binary_late, .. } = sink;
+        let long_lines = !long.is_empty();
+        if long_lines && !binary {
+            shared.long_lines.fetch_add(1, Ordering::Relaxed);
+        }
         if binary || (kept == 0 && !full) {
             return;
         }
@@ -608,7 +680,7 @@ impl Worker<'_> {
             return;
         }
         let path_spans = self.filters.path_spans(&rel);
-        shared.deliver(FileItem { path: rel, path_spans, mtime, lines });
+        shared.deliver(FileItem { path: rel, path_spans, mtime, long_lines, lines });
     }
 }
 
@@ -624,6 +696,8 @@ impl Drop for Worker<'_> {
 /// Collects the kept lines of one file and the context lines around them.
 struct LineSink<'a> {
     shared: &'a Shared<'a>,
+    /// The lines that are left out: the searcher sees them empty, and reports them as such.
+    long: &'a [LongLine],
     /// The file.
     path: &'a Path,
     /// Whether the file is UTF-16, once [`LineSink::lossy`] had to know.
@@ -655,6 +729,11 @@ impl LineSink<'_> {
     /// file's: without counting the search would not have read so far.
     fn mark_binary(&mut self) {
         if self.counting { self.binary_late = true } else { self.binary = true }
+    }
+
+    /// Whether line `n` is left out.
+    fn is_long(&self, n: u64) -> bool {
+        self.long.binary_search_by_key(&n, |line| line.n).is_ok()
     }
 
     /// Counts a kept line in counting mode; whether to read on.
@@ -706,6 +785,9 @@ impl Sink for LineSink<'_> {
         }
         let bytes = strip_terminator(found.bytes());
         let n = found.line_number().unwrap_or(0);
+        if self.is_long(n) {
+            return Ok(true);
+        }
         if !self.filters.keep_line(bytes) {
             // An ordinary line from here on; the searcher still reports the lines around it.
             if !self.counting {
@@ -736,8 +818,10 @@ impl Sink for LineSink<'_> {
             if other { &mut secondary } else { &mut spans }.push((start, end));
         }
         // An inexact line's new text is not known for certain: it was cut or held invalid UTF-8.
-        let replacements =
-            shared.replace.filter(|_| !inexact).map(|template| self.filters.replacements(&whole, template));
+        // In a file with a long line nothing can be replaced, so there is none for the spans.
+        let replacements = shared.replace.filter(|_| !inexact).map(|template| {
+            if self.long.is_empty() { self.filters.replacements(&whole, template) } else { Vec::new() }
+        });
         let text = whole[..shown].to_string();
         self.lines.push(Line { n, text, spans, secondary, inexact, context: false, replacements });
         self.kept += 1;
@@ -756,7 +840,10 @@ impl Sink for LineSink<'_> {
         if self.counting {
             return Ok(true);
         }
-        self.candidate(context.line_number().unwrap_or(0), strip_terminator(context.bytes()));
+        let n = context.line_number().unwrap_or(0);
+        if !self.is_long(n) {
+            self.candidate(n, strip_terminator(context.bytes()));
+        }
         Ok(true)
     }
 
@@ -957,6 +1044,7 @@ mod tests {
                 sorted: true,
                 millis: 0,
                 skipped: 0,
+                long_lines: 0,
                 total: None
             }
         );
@@ -1931,6 +2019,7 @@ mod tests {
             files_searched: AtomicUsize::new(0),
             files_matched: AtomicUsize::new(0),
             skipped: AtomicUsize::new(0),
+            long_lines: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
             truncated: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
@@ -1988,19 +2077,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_file_with_a_line_beyond_the_buffer_is_skipped() {
-        let t = tree(&[("a/first.txt", "needle\n"), ("z/last.txt", "needle\n")]);
-        let long = |len: usize| format!("needle\n{} needle\nneedle\n", "x".repeat(len));
-        write(t.path(), "b/fits.txt", long(100 << 10));
-        // More of them than threads, so that every thread goes on after one.
-        for n in 0..2 * threads() {
-            write(t.path(), &format!("b/huge{n}.txt"), long(300 << 10));
-            write(t.path(), &format!("c/{n}.txt"), "needle\n");
-        }
-        let config = Config {
-            dir: t.path().to_path_buf(),
-            filters: Filters::compile(&[line("needle")], Case::Smart).unwrap(),
+    /// The search of `dir` that the tests of the line buffer start from: its limit is `max_buffer`.
+    fn limited(dir: &Path, filters: &[FilterSpec], max_buffer: usize) -> Config {
+        Config {
+            dir: dir.to_path_buf(),
+            filters: Filters::compile(filters, Case::Smart).unwrap(),
             types: None,
             globs: None,
             ignore_files: IgnoreFiles::All,
@@ -2014,16 +2095,190 @@ mod tests {
             started: Instant::now(),
             replace: None,
             count_up_to: None,
-            max_buffer: 256 << 10,
-        };
+            max_buffer,
+        }
+    }
+
+    /// Runs the search to its end.
+    fn found(config: Config) -> Found {
         let out = Mock::new(usize::MAX, usize::MAX);
         assert!(Search::new(config).unwrap().run(&out));
-        let paths = out.paths();
-        assert!(!paths.iter().any(|path| path.contains("huge")), "{paths:?}");
-        assert_eq!(paths.len(), 3 + 2 * threads(), "{paths:?}");
-        let Some(Item::Summary { files_searched, skipped, lines, truncated, .. }) = out.summary() else { panic!() };
-        assert_eq!((files_searched, skipped, truncated), (3 + 2 * threads(), 2 * threads(), false));
-        assert_eq!(lines, 2 + 3 + 2 * threads());
+        Found::from_items(out.sent.into_inner().unwrap())
+    }
+
+    /// `(files_searched, skipped, long_lines, lines)`.
+    fn counts(found: &Found) -> (usize, usize, usize, usize) {
+        let s = &found.summary;
+        (s.files_searched, s.skipped, s.long_lines, s.lines)
+    }
+
+    #[test]
+    fn a_line_beyond_the_buffer_is_left_out_and_the_others_are_searched() {
+        let t = tree(&[("a/first.txt", "needle\n"), ("z/last.txt", "needle\n")]);
+        let long = |len: usize| format!("needle\n{} needle\nneedle\n", "x".repeat(len));
+        write(t.path(), "b/fits.txt", long(100 << 10));
+        // More of them than threads, so that every thread goes on after one.
+        for n in 0..2 * threads() {
+            write(t.path(), &format!("b/huge{n}.txt"), long(300 << 10));
+            write(t.path(), &format!("c/{n}.txt"), "needle\n");
+        }
+        let found = found(limited(t.path(), &[line("needle")], 256 << 10));
+        assert_eq!(found.files.len(), 3 + 4 * threads(), "{:?}", found.paths());
+        for file in &found.files {
+            let huge = file.path.contains("huge");
+            assert_eq!(file.long_lines, huge, "{}", file.path);
+            if huge {
+                assert_eq!(found.texts(&file.path), [(1, "needle"), (3, "needle")]);
+            }
+        }
+        assert_eq!(counts(&found), (3 + 4 * threads(), 0, 2 * threads(), 2 + 3 + 6 * threads()));
+        assert!(!found.summary.truncated);
+    }
+
+    #[test]
+    fn the_lines_around_long_lines_are_as_in_a_file_with_empty_ones() {
+        const LIMIT: usize = 1000;
+        let text = |lines: &[String], end: &str, last: bool| lines.join(end) + if last { end } else { "" };
+        let utf16 = |text: &str, unit: fn(u16) -> [u8; 2]| -> Vec<u8> {
+            std::iter::once(0xfeff).chain(text.encode_utf16()).flat_map(unit).collect()
+        };
+        let encode = |encoding: &str, text: &str| match encoding {
+            "utf-8" => text.as_bytes().to_vec(),
+            "bom" => format!("\u{feff}{text}").into_bytes(),
+            "le" => utf16(text, u16::to_le_bytes),
+            _ => utf16(text, u16::to_be_bytes),
+        };
+        for long in [&[1][..], &[2], &[5], &[9], &[12], &[1, 2, 3], &[4, 6, 12], &[1, 7, 11, 12]] {
+            let lines = |long_line: &str| -> Vec<String> {
+                let line = |n| match n {
+                    _ if long.contains(&n) => long_line.to_string(),
+                    3 | 6 | 7 | 12 => format!("größe {n} needle ü needle"),
+                    _ => format!("plain ö {n}"),
+                };
+                (1..=12).map(line).collect()
+            };
+            // Of several times the buffer, with matches in every part.
+            let (with, without) = (lines(&"needle ü ".repeat(500)), lines(""));
+            let t = TempDir::new().unwrap();
+            for encoding in ["utf-8", "bom", "le", "be"] {
+                for (name, end, last) in
+                    [("lf", "\n", true), ("lf-open", "\n", false), ("crlf", "\r\n", true), ("crlf-open", "\r\n", false)]
+                {
+                    write(t.path(), &format!("long/{encoding}-{name}"), encode(encoding, &text(&with, end, last)));
+                    write(t.path(), &format!("empty/{encoding}-{name}"), encode(encoding, &text(&without, end, last)));
+                }
+            }
+            for (before, after) in [(0, 0), (2, 0), (0, 2), (1, 3)] {
+                let search = |dir: &str, max_buffer: usize| {
+                    let config = limited(&t.path().join(dir), &[line("needle")], max_buffer);
+                    found(Config { before, after, ..config })
+                };
+                let (left_out, expected) = (search("long", LIMIT), search("empty", MAX_BUFFER));
+                assert_eq!(expected.files.len(), 16);
+                for file in &expected.files {
+                    let mut lines = file.lines.clone();
+                    lines.retain(|line| !long.contains(&line.n));
+                    assert_eq!(left_out.lines(&file.path), lines, "{} {long:?} {before} {after}", file.path);
+                }
+                assert_eq!(counts(&left_out), (16, 0, 16, expected.summary.lines));
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_that_just_fits_is_searched() {
+        // A line counts with its line feed.
+        let of = |len: usize| format!("{}needle", "x".repeat(len - 6));
+        let t = tree(&[]);
+        write(t.path(), "fits", format!("a\n{}\nneedle\n", of(999)));
+        write(t.path(), "fits-last", format!("a\n{}", of(1000)));
+        write(t.path(), "long", format!("a\n{}\nneedle\n", of(1000)));
+        write(t.path(), "long-last", format!("needle\n{}", of(1001)));
+        let found = found(limited(t.path(), &[line("needle")], 1000));
+        let numbers = |path: &str| found.lines(path).iter().map(|l| l.n).collect::<Vec<_>>();
+        assert_eq!((numbers("fits"), numbers("fits-last")), (vec![2, 3], vec![2]));
+        assert_eq!((numbers("long"), numbers("long-last")), (vec![3], vec![1]));
+        assert_eq!(counts(&found), (4, 0, 2, 5));
+    }
+
+    #[test]
+    fn a_long_line_is_no_hit_and_no_context_whatever_the_filters() {
+        let long = "x".repeat(5000);
+        let t = tree(&[("f", &format!("one\n{long}\n\nneedle\n{long}\nsix"))]);
+        let numbers = |filters: &[FilterSpec], context: usize| -> Vec<u64> {
+            let config = limited(t.path(), filters, 1000);
+            let found = found(Config { before: context, after: context, ..config });
+            assert_eq!(found.summary.long_lines, 1);
+            found.files.iter().flat_map(|f| &f.lines).map(|l| l.n).collect()
+        };
+        // Patterns that an empty line matches, or that the long line does not have.
+        assert_eq!(numbers(&[line_re("^$")], 0), [3]);
+        assert_eq!(numbers(&[line_re("y*")], 0), [1, 3, 4, 6]);
+        assert_eq!(numbers(&[line_re("y*"), not_line("needle")], 0), [1, 3, 6]);
+        assert_eq!(numbers(&[line_re("^$")], 1), [3, 4]);
+        assert_eq!(numbers(&[line("needle")], 2), [3, 4, 6]);
+        assert!(numbers(&[line("xxx")], 2).is_empty(), "counted without a hit too");
+    }
+
+    #[test]
+    fn a_nul_byte_in_or_after_a_long_line_makes_the_file_binary() {
+        let t = TempDir::new().unwrap();
+        let long = "x".repeat(5000);
+        write(t.path(), "in.bin", format!("needle\n{long}\0\nneedle\n"));
+        write(t.path(), "in-last.bin", format!("needle\n{long}\0{long}"));
+        write(t.path(), "after.bin", format!("needle\n{long}\nneedle\nx\0\nneedle\n"));
+        write(t.path(), "text.txt", format!("needle\n{long}\n"));
+        for context in [0, 2] {
+            let config = limited(t.path(), &[line("needle")], 1000);
+            let found = found(Config { before: context, after: context, ..config });
+            assert_eq!(found.paths(), ["text.txt"]);
+            assert_eq!(counts(&found), (4, 0, 1, 1), "a binary file is not one with a line left out");
+        }
+    }
+
+    #[test]
+    fn a_file_with_a_long_line_has_nothing_to_replace() {
+        let t = tree(&[("long", &format!("needle\n{}\nneedle needle\n", "x".repeat(5000))), ("short", "needle\n")]);
+        let config = limited(t.path(), &[line("needle")], 1000);
+        let found = found(Config { replace: Some("pin".into()), ..config });
+        assert!(found.file("long").long_lines);
+        assert_eq!(found.lines("long")[1].spans, [(0, 6), (7, 13)], "the matches are shown");
+        assert!(found.lines("long").iter().all(|l| l.replacements == Some(Vec::new())));
+        assert_eq!(found.lines("short")[0].replacements, Some(vec!["pin".to_string()]));
+    }
+
+    #[test]
+    fn long_lines_are_not_counted_beyond_the_cap() {
+        let t = tree(&[("f", &format!("needle\nneedle\n{}\n\nneedle\n", "needle".repeat(1000)))]);
+        let config = limited(t.path(), &[line_re("needle|^$")], 1000);
+        let found = found(Config { max_lines: 1, count_up_to: Some(100), ..config });
+        assert_eq!((found.summary.lines, found.summary.total), (1, Some(4)));
+    }
+
+    #[test]
+    fn a_search_cancelled_in_a_file_with_a_long_line_does_not_read_it_to_the_end() {
+        /// Cancelled once it was asked `left` times.
+        struct CancelLater {
+            left: AtomicUsize,
+        }
+        impl Output for CancelLater {
+            fn send(&self, _: Item) -> bool {
+                true
+            }
+            fn is_cancelled(&self) -> bool {
+                #[allow(deprecated)]
+                self.left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1)).is_err()
+            }
+        }
+        let long = "x".repeat(2 << 20);
+        let t = tree(&[("f", &format!("needle\n{long}\nneedle\n"))]);
+        // Asked at the entries of the directory and the file, then while the file is read again.
+        for left in [2, 10, 40] {
+            let out = CancelLater { left: AtomicUsize::new(left) };
+            assert!(!Search::new(limited(t.path(), &[line("needle")], 1000)).unwrap().run(&out));
+        }
+        let ended = hook::wait(t.path(), 3, Duration::from_secs(10));
+        assert_eq!(ended, vec![hook::Ended::Cancelled(0); 3]);
     }
 
     #[test]
@@ -2037,38 +2292,21 @@ mod tests {
             write(t.path(), &format!("a/wide{n}.txt"), format!("{filler}needle no\nneedle yes\n{filler}needle yes\n"));
             write(t.path(), &format!("b/{n}.txt"), "before\nneedle yes\nafter\n");
         }
-        write(t.path(), "c/long.txt", format!("needle yes\n{}\n", "x".repeat(300 << 10)));
-        let config = Config {
-            dir: t.path().to_path_buf(),
-            filters: Filters::compile(&[line("needle"), line("yes")], Case::Smart).unwrap(),
-            types: None,
-            globs: None,
-            ignore_files: IgnoreFiles::All,
-            include_hidden: true,
-            ignores: Vec::new(),
-            max_lines: usize::MAX,
-            max_columns: 500,
-            before: 50,
-            after: 50,
-            sort_budget: Duration::from_secs(60),
-            started: Instant::now(),
-            replace: None,
-            count_up_to: None,
-            max_buffer: 256 << 10,
-        };
-        let out = Mock::new(usize::MAX, usize::MAX);
-        assert!(Search::new(config).unwrap().run(&out));
-        let Some(Item::Summary { files_searched, skipped, lines, .. }) = out.summary() else { panic!() };
-        assert_eq!((files_searched, skipped, lines), (4 * threads(), 1, 6 * threads()));
-        for item in out.sent.lock().unwrap().iter() {
-            let Item::File { path, lines, .. } = item else { continue };
-            let shown: Vec<_> = lines.iter().map(|line| (line.n, line.context)).collect();
-            let expected = if path.starts_with("a/") {
-                vec![(62, false), (123, false)]
-            } else {
-                vec![(1, true), (2, false), (3, true)]
+        // Of a long line only, and of both.
+        let long = "x".repeat(300 << 10);
+        write(t.path(), "c/long.txt", format!("before\nneedle yes\n{long}\nafter\n"));
+        write(t.path(), "d/both.txt", format!("{filler}needle no\nneedle yes\n{long}\n{filler}needle yes\n"));
+        let config = limited(t.path(), &[line("needle"), line("yes")], 256 << 10);
+        let found = found(Config { before: 50, after: 50, ..config });
+        assert_eq!(counts(&found), (4 * threads() + 2, 0, 2, 6 * threads() + 3));
+        for file in &found.files {
+            let expected = match &file.path[..2] {
+                "a/" => "62: 123:",
+                "b/" => "1- 2: 3-",
+                "c/" => "1- 2: 4-",
+                _ => "62: 124:",
             };
-            assert_eq!(shown, expected, "{path}");
+            assert_eq!(found.marks(&file.path), expected, "{}", file.path);
         }
     }
 

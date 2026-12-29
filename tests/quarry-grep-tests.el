@@ -1224,6 +1224,34 @@ Each is (PROMPT . INITIAL-CONTENTS)."
                        (format "Search finished: %d lines in %d files, 321 ms, 2 files skipped (could not be read)"
                                (* 3 (/ n 2)) n)))))))
 
+(ert-deftest quarry-test-grep-long-lines-status ()
+  "The status line counts the files searched without their long lines."
+  (quarry-test-grep--with-tree (dir)
+    (cl-flet ((status (items &rest summary)
+                (quarry-test-grep--with-fake-stream
+                  (quarry-grep "needle" nil dir)
+                  (set-buffer (quarry-test-grep--buffer))
+                  (funcall (nth 1 (car quarry-test-grep--fake))
+                           (append items
+                                   (list (append (list :summary :files-searched 9 :sorted t
+                                                       :millis 5)
+                                                 summary))))
+                  (funcall (nth 2 (car quarry-test-grep--fake)) 'done nil)
+                  (quarry-test-grep--status))))
+      (let ((items (list (quarry-test-grep--item "a.txt" '(1 "needle" 0 6)))))
+        (should (equal (status items :skipped 0 :long-lines 1)
+                       "Search finished: 1 line in 1 file, 5 ms, 1 file searched without a line over 64 MiB"))
+        (should (equal (status items :skipped 1 :long-lines 2)
+                       "Search finished: 1 line in 1 file, 5 ms, 1 file skipped (could not be read), 2 files searched without a line over 64 MiB"))
+        (should (equal (status items :skipped 0 :long-lines 0)
+                       "Search finished: 1 line in 1 file, 5 ms"))
+        ;; A module from before the count.
+        (should (equal (status items :skipped 0)
+                       "Search finished: 1 line in 1 file, 5 ms")))
+      ;; The hit may be in the line that was left out.
+      (should (equal (status nil :skipped 0 :long-lines 1)
+                     "Search finished: no matches in 9 files, 5 ms, 1 file searched without a line over 64 MiB")))))
+
 (ert-deftest quarry-test-grep-superseded-search ()
   "Items and the end of a search that was replaced do not appear."
   (quarry-test-grep--with-tree (dir)
@@ -5131,6 +5159,95 @@ the message of the `user-error' the command ends with, or nil."
                                              'quarry-grep-replacement nil))))
       (should (equal (quarry-test-grep--replacement (quarry-test-grep--text-start "a.txt" 3))
                      '("x" nil "needlex"))))))
+
+(ert-deftest quarry-test-grep-replace-long-lines ()
+  "The matches of a file with a long line are shown and cannot be replaced."
+  (quarry-test-grep--with-tree (dir '(("a.txt" . "needle\nneedle\n") ("b.txt" . "needle\n")))
+    (quarry-test-grep--with-fake-stream
+      (quarry-grep "needle" nil dir)
+      (set-buffer (quarry-test-grep--buffer))
+      (funcall (nth 2 (car quarry-test-grep--fake)) 'done nil)
+      (cl-flet ((preview (&rest items)
+                  (if (quarry-grep--replace-p)
+                      (quarry-grep-rerun)
+                    (quarry-grep-replace "x"))
+                  (funcall (nth 1 (car quarry-test-grep--fake))
+                           (append items
+                                   (list (list :summary :files-searched 2 :skipped 0
+                                               :long-lines 1 :truncated nil :millis 5))))
+                  (funcall (nth 2 (car quarry-test-grep--fake)) 'done nil)))
+        (let ((long (list :file :path "a.txt" :path-spans nil :mtime nil :long-lines t
+                          :lines '((:n 1 :text "needle" :spans ((0 6)) :secondary nil
+                                    :inexact nil :replacements nil)
+                                   (:n 2 :text "needle" :spans ((0 6)) :secondary nil
+                                    :inexact t))))
+              (other (list :file :path "b.txt" :path-spans nil :mtime nil
+                           :lines '((:n 1 :text "needle" :spans ((0 6)) :secondary nil
+                                     :inexact nil :replacements ("x"))))))
+          (preview long other)
+          (should (equal (quarry-test-grep--replace-counts) "1 of 1"))
+          (should (= quarry-grep--replace-inexact 0))
+          (should (equal (quarry-test-grep--status)
+                         "Search finished: 3 lines in 2 files, 5 ms, 1 file searched without a line over 64 MiB, 2 lines cannot be replaced: their file has a line over 64 MiB"))
+          (let ((pos (quarry-test-grep--text-start "a.txt" 1)))
+            (should (quarry-test-grep--has-face pos 'quarry-grep-match))
+            (should (equal (quarry-test-grep--replacement pos) '(nil nil nil)))
+            (goto-char pos)
+            (quarry-test-grep--refused "No match on this line can be replaced"
+              (quarry-grep-toggle-filter)))
+          ;; The question says it, and only the other file is written.
+          (should (equal (quarry-test-grep--apply t)
+                         '("Replace 1 match on 1 line in 1 file (2 lines cannot be replaced: their file has a line over 64 MiB)? ")))
+          (should (equal (quarry-test-grep--bytes dir "a.txt") "needle\nneedle\n"))
+          (should (equal (quarry-test-grep--bytes dir "b.txt") "x\n"))
+          ;; With nothing else to replace, the refusal does.
+          (preview long)
+          (quarry-test-grep--refused
+              "No match is switched on; 2 lines cannot be replaced: their file has a line over 64 MiB"
+            (quarry-grep-replace-apply))
+          ;; The count is of this search.
+          (preview other)
+          (should-not (string-search "cannot be replaced" (quarry-test-grep--status))))))))
+
+(ert-deftest quarry-test-grep-replace-apply-long-line ()
+  "A file that has a line over the limit when it is written is left alone."
+  (quarry-test-grep--with-tree (dir '(("x.txt" . "")))
+    (let ((make-backup-files nil)
+          (file (expand-file-name "x.txt" dir))
+          (quarry-grep--max-line 20)
+          (long "the file has a line over 64 MiB")
+          (utf-16 (lambda (text) (encode-coding-string text 'utf-16le-with-signature))))
+      ;; (BYTES RESULT AFTER); a line counts with its newline.
+      (pcase-dolist
+          (`(,bytes ,result ,after)
+           `((,(concat "foo\n" (make-string 20 ?x) "\n") ,long nil)
+             (,(concat "foo" (make-string 20 ?x) "\nfoo\n") ,long nil)
+             (,(concat "foo\n" (make-string 21 ?x)) ,long nil)
+             (,(concat "foo\nshort\n" (make-string 20 ?x) "\nshort\n") ,long nil)
+             ;; Just short enough, also a file that is longer in all.
+             (,(concat "foo\n" (make-string 19 ?x) "\n" (make-string 20 ?x)) nil
+              ,(concat "bar\n" (make-string 19 ?x) "\n" (make-string 20 ?x)))
+             (,(concat "foo\r\n" (make-string 19 ?x) "\r\n") ,long nil)
+             (,(concat "foo\r\n" (make-string 18 ?x) "\r\n") nil
+              ,(concat "bar\r\n" (make-string 18 ?x) "\r\n"))
+             ;; Bytes count, in Latin-1 those of the file.
+             (,(encode-coding-string (concat "foo\n" (make-string 10 ?ü) "\n") 'utf-8) ,long nil)
+             (,(encode-coding-string (concat "foo\n" (make-string 19 ?ä) "\n") 'latin-1) nil
+              ,(encode-coding-string (concat "bar\n" (make-string 19 ?ä) "\n") 'latin-1))
+             ;; UTF-16 counts as the UTF-8 that is searched.
+             (,(funcall utf-16 (concat "foo\n" (make-string 19 ?x) "\n")) nil
+              ,(funcall utf-16 (concat "bar\n" (make-string 19 ?x) "\n")))
+             (,(funcall utf-16 (concat "foo\n" (make-string 7 ?€) "\n")) ,long nil)))
+        (dolist (visit '(nil t))
+          (quarry-test-grep--write-bytes dir "x.txt" bytes)
+          (let ((buffer (and visit (find-file-noselect file))))
+            (should (equal (list bytes visit
+                                 (quarry-grep--replace-in-file file '((nil 1 "foo" "bar"))))
+                           (list bytes visit (list result))))
+            (should (equal (quarry-test-grep--bytes dir "x.txt") (or after bytes)))
+            (when buffer
+              (should-not (buffer-modified-p buffer))
+              (kill-buffer buffer))))))))
 
 (ert-deftest quarry-test-grep-replace-apply-unwritable-directory ()
   "A writable file in a directory that cannot be written is written in place."

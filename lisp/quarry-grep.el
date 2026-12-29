@@ -408,6 +408,10 @@ See `quarry-grep--edit-sync'.")
   "Number of result lines the replacement cannot change.
 Those are the lines shown shortened or with bytes that are not UTF-8.")
 
+(defvar-local quarry-grep--replace-long 0
+  "Number of result lines the replacement leaves alone with their file.
+That is a file searched without a line over the limit of the service.")
+
 (defvar-local quarry-grep--replace-switched-off nil
   "The matches switched off in the previews of this buffer, for searching again.
 An alist from what a preview is (`quarry-grep--preview') to a hash table
@@ -860,8 +864,11 @@ replacement, the matches of a line with new texts get them."
                                 ;; See `quarry-grep--settle-uncertain'.
                                 'maybe))
                            (cl-incf quarry-grep--replace-uncertain)))
-              ;; Without its new text: shortened or not UTF-8.
-              (cl-incf quarry-grep--replace-inexact))))))
+              ;; Without its new text: in a file with a long line,
+              ;; shortened or not UTF-8.
+              (if (plist-get item :long-lines)
+                  (cl-incf quarry-grep--replace-long)
+                (cl-incf quarry-grep--replace-inexact)))))))
     (put-text-property start (point) 'quarry-grep-file path)
     (insert (propertize "\n" 'quarry-grep-separator t))
     (cl-incf quarry-grep--files)
@@ -873,6 +880,20 @@ replacement, the matches of a line with new texts get them."
           (quarry-grep--plural quarry-grep--lines "line")
           (quarry-grep--plural quarry-grep--files "file")))
 
+(defun quarry-grep--long-lines-text (summary)
+  "Return how many files were searched without a long line, or nil for none.
+SUMMARY is the summary item of a search, a plist."
+  (let ((files (or (plist-get summary :long-lines) 0)))
+    (and (> files 0)
+         (format "%s searched without a line over 64 MiB"
+                 (quarry-grep--plural files "file")))))
+
+(defun quarry-grep--replace-long-text ()
+  "Return how many lines a replacement leaves alone for a long line, or nil."
+  (and (> quarry-grep--replace-long 0)
+       (format "%s cannot be replaced: their file has a line over 64 MiB"
+               (quarry-grep--plural quarry-grep--replace-long "line"))))
+
 (defun quarry-grep--status-text ()
   "Return the text of the status line for the buffer's state."
   (concat (quarry-grep--search-status-text)
@@ -880,6 +901,10 @@ replacement, the matches of a line with new texts get them."
                    (> quarry-grep--replace-inexact 0))
               (format ", %s cannot be replaced (shortened or not UTF-8)"
                       (quarry-grep--plural quarry-grep--replace-inexact "line"))
+            "")
+          (if-let* ((long (and (memq quarry-grep--state '(done cancelled))
+                               (quarry-grep--replace-long-text))))
+              (concat ", " long)
             "")
           (if (and (memq quarry-grep--state '(done cancelled))
                    (> quarry-grep--replace-restored 0))
@@ -929,6 +954,9 @@ replacement, the matches of a line with new texts get them."
         (if (> skipped 0)
             (format ", %s skipped (could not be read)"
                     (quarry-grep--plural skipped "file"))
+          "")
+        (if-let* ((long (quarry-grep--long-lines-text summary)))
+            (concat ", " long)
           ""))))))
 
 (defun quarry-grep--keeping-positions (function)
@@ -1210,6 +1238,7 @@ stop the search from starting any more."
           quarry-grep--replace-total 0
           quarry-grep--replace-on 0
           quarry-grep--replace-inexact 0
+          quarry-grep--replace-long 0
           quarry-grep--replace-restored 0
           quarry-grep--replace-uncertain 0
           quarry-grep--replace-applied nil)
@@ -2571,6 +2600,14 @@ the package wgrep."
 (defconst quarry-grep--line-changed "line changed since the search"
   "The reason for a line that is not what the search saw.")
 
+(defvar quarry-grep--max-line (* 64 1024 1024)
+  "The longest line, in bytes with its newline, of a file that is replaced in.
+The service leaves longer ones out of the search (`MAX_BUFFER' in
+src/grep/search.rs).  A variable for the tests.")
+
+(defconst quarry-grep--long-line "the file has a line over 64 MiB"
+  "The reason for the lines of a file with a line over `quarry-grep--max-line'.")
+
 (defun quarry-grep--apply-refusal ()
   "Return why `quarry-grep-replace-apply' cannot run now, or nil.
 A truncated preview whose summary has an exact `:total' (see
@@ -2598,9 +2635,15 @@ Does not signal."
                           (quarry-grep--count-bound)))
                  ;; Nothing that is shown is wanted.
                  ((zerop quarry-grep--replace-on)
-                  "No match is switched on"))))
+                  (quarry-grep--nothing-on-text)))))
         ((zerop quarry-grep--replace-on)
-         "No match is switched on")))
+         (quarry-grep--nothing-on-text))))
+
+(defun quarry-grep--nothing-on-text ()
+  "Return why a preview with no match switched on is not applied."
+  (string-join (delq nil (list "No match is switched on"
+                               (quarry-grep--replace-long-text)))
+               "; "))
 
 (defun quarry-grep--applicable-p ()
   "Return non-nil when `quarry-grep-replace-apply' can run.
@@ -2664,7 +2707,8 @@ number, its text and its text with each switched-on match replaced."
   "Return a note on what the user may have missed before writing WORK.
 That is \" (N files folded, M outside the narrowing, K matches switched
 off by line number alone: equal lines in a changed file, L matches
-switched off before not found again)\" with the parts that apply, or \"\".  A file
+switched off before not found again, I lines cannot be replaced: their
+file has a line over 64 MiB)\" with the parts that apply, or \"\".  A file
 counts as outside the narrowing when one of its changed lines is."
   (let ((folded 0)
         (outside 0))
@@ -2683,7 +2727,8 @@ counts as outside the narrowing when one of its changed lines is."
                                       (concat (quarry-grep--plural outside "file")
                                               " outside the narrowing"))
                                  (quarry-grep--uncertain-off-text)
-                                 (quarry-grep--missing-off-text)))))
+                                 (quarry-grep--missing-off-text)
+                                 (quarry-grep--replace-long-text)))))
       (if parts (format " (%s)" (string-join parts ", ")) ""))))
 
 (defun quarry-grep--replace-text (start old new)
@@ -2779,6 +2824,28 @@ character can be mistaken for UTF-8 with stray bytes."
   (and utf-8
        (not (memq (coding-system-type coding) '(utf-8 utf-16 undecided)))))
 
+(defun quarry-grep--long-line-p (bytes coding)
+  "Return non-nil when a line of BYTES is over `quarry-grep--max-line'.
+BYTES are those of a file, a unibyte string, and the current buffer has
+its text, decoded with CODING.  UTF-16 counts as the UTF-8 that the
+service makes of it."
+  (when (eq (coding-system-type coding) 'utf-16)
+    (setq bytes (save-restriction
+                  (widen)
+                  (encode-coding-string
+                   (buffer-substring-no-properties (point-min) (point-max))
+                   (coding-system-change-text-conversion coding 'utf-8) t))))
+  (let ((start 0)
+        (long nil))
+    ;; Without a look at the lines of a file that is short in all.
+    (while (and (not long) (> (- (length bytes) start) quarry-grep--max-line))
+      (let ((next (if-let* ((end (string-search "\n" bytes start)))
+                      (1+ end)
+                    (length bytes))))
+        (setq long (> (- next start) quarry-grep--max-line)
+              start next)))
+    long))
+
 (defun quarry-grep--file-bytes (file)
   "Return the content of FILE as it is on disk, a unibyte string."
   (with-temp-buffer
@@ -2814,10 +2881,11 @@ The bytes are decoded with the coding system `insert-file-contents'
 would choose, but nothing else converts them: no format decoding, no
 `after-insert-file-functions', no handler of compressed or encrypted
 files.  So the lines are the file's lines.  Return (CODING UTF-8
-EXACT): the coding system they were decoded with, non-nil when the
-bytes hold a valid UTF-8 sequence of more than one byte, and non-nil
+EXACT LONG): the coding system they were decoded with, non-nil when the
+bytes hold a valid UTF-8 sequence of more than one byte, non-nil
 when encoding the decoded text with `quarry-grep--write-coding' of
-CODING gives the bytes back exactly."
+CODING gives the bytes back exactly, and non-nil when a line is too long
+\(`quarry-grep--long-line-p')."
   (set-buffer-multibyte nil)
   (insert-file-contents-literally file)
   (let* ((bytes (buffer-string))
@@ -2833,7 +2901,8 @@ CODING gives the bytes back exactly."
             ;; change lines that were not replaced.
             (string= (encode-coding-string (buffer-string)
                                            (quarry-grep--write-coding coding) t)
-                     bytes)))))
+                     bytes)
+            (quarry-grep--long-line-p bytes coding)))))
 
 (defun quarry-grep--write-region (file &optional lockname)
   "Write the current buffer to FILE as it is, with no conversion.
@@ -2984,13 +3053,16 @@ That is the widened buffer encoded with CODING."
   "Return why saving with CODING would change other parts, or nil.
 The current buffer is unmodified, so its file must hold its text, else
 saving would change lines that are not replaced; and the encoding must
-have all bytes of the file and not be ambiguous.  These are the checks
+have all bytes of the file and not be ambiguous.  Nor may the file have
+a line that the search leaves out.  These are the checks
 of a file that no buffer visits.
 A buffer that holds the file's bytes as they are has no encoding to
 mistake."
   (let ((bytes (quarry-grep--file-bytes buffer-file-name)))
     (cond ((not (quarry-grep--holds-buffer-p bytes coding))
            quarry-grep--not-round-trip)
+          ((quarry-grep--long-line-p bytes coding)
+           quarry-grep--long-line)
           ((and (not (eq (coding-system-type coding) 'raw-text))
                 (quarry-grep--ambiguous-p coding (quarry-grep--utf-8-p bytes)))
            quarry-grep--ambiguous)
@@ -3266,7 +3338,7 @@ temporary buffer (`quarry-grep--read-file') and written back with the
 coding system it was read with (`quarry-grep--write-file').  Either way
 a file read as other than UTF-8 or UTF-16 that holds UTF-8 sequences is
 left alone, and so is one whose decoded text does not encode back to its
-bytes.
+bytes, or with a line over `quarry-grep--max-line'.
 When FILE cannot be read or written, every line has the error message
 as its reason.  \\`C-g' signals `quit' while FILE is read, changed or
 saved, or while a question about its lock is asked, with nothing
@@ -3277,9 +3349,12 @@ written; it waits while FILE is written."
             (quarry-grep--replace-in-buffer lines))
         (with-temp-buffer
           (pcase-let ((before (quarry-grep--file-mtime file))
-                      (`(,coding ,utf-8 ,exact) (let ((inhibit-quit nil))
-                                                  (quarry-grep--read-file file))))
+                      (`(,coding ,utf-8 ,exact ,long)
+                       (let ((inhibit-quit nil))
+                         (quarry-grep--read-file file))))
             (cond
+             (long
+              (make-list (length lines) quarry-grep--long-line))
              ((quarry-grep--ambiguous-p coding utf-8)
               ;; New UTF-8 text would be written in the other encoding.
               (make-list (length lines) quarry-grep--ambiguous))
