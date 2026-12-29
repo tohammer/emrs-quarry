@@ -42,7 +42,8 @@
 //! That look at the path is made on a thread of its own ([`Looks`]), since it can hang on a network file system. A
 //! look that is late or fails for another reason than "not there" changes nothing. Everything else that touches the
 //! disk, adding watches included, happens on the thread of a walk or on the watcher thread, which hold locks meanwhile;
-//! the service's handle, [`Watcher`], takes none of these.
+//! the service's handle, [`Watcher`], takes none of these. The disk of a link's target can be another one, see "Symbolic
+//! links".
 //!
 //! **Threads.** `notify` runs its backend thread and the debouncer's thread. The backend is created first, so
 //! that a failure to create it (inotify instance limit, too many open files) leaves no debouncer thread behind.
@@ -67,10 +68,18 @@
 //! path and an add of the new one, paired or not. All changes are idempotent.
 //!
 //! **Symbolic links.** A link to a file is an entry, so it comes and goes with its target, for which there is no
-//! event at the link's path. The watcher keeps the set of links that walks and events met and looks at all of them
-//! shortly after any change ([`Shared::check_links`], [`LinkTimer`]); that covers links to links and targets reached
-//! through linked directories. A target that is not watched (outside the root, or excluded) makes no
-//! event: its link is corrected at the next change somewhere below the root, or at the next full walk.
+//! event at the link's path. The watcher keeps the set of links that walks and events met. Those that lead to their
+//! target through known directories only, if need be over other links ([`Shared::look_inside`]), it looks at itself
+//! shortly after any change ([`Shared::check_links_inside`], [`LinkTimer`]). All others count as links that lead outside:
+//! their targets (outside the root, in an excluded directory, or behind a linked one) make no event, and the disk
+//! there can be another one that hangs. A thread of their own (`quarry-links`, [`look_outside`]) looks at these, never
+//! the watcher thread: after a change too, and when a request asks ([`Watcher::ask_links`]), but for requests not more
+//! often than every [`LINK_PAUSE`], and in any case with the rest of [`LINK_REST`]. A request waits for the result
+//! ([`Watcher::links_changed`]) unless it is known to come late. That thread only looks. The watcher thread turns its
+//! [`Finding`]s into changes, so that these are in one order with those that come from events, and drops one about a link
+//! that was met again since. While a target hangs the thread hangs with it, and no link that leads outside is followed; what
+//! it found before that is used at the next request. A link that took long is looked at after the others the next time.
+//! Full walks look at all targets themselves, and hang with them.
 //!
 //! **Full rescans.** A change to `.gitignore`, `.ignore` or `.git/info/exclude` in a directory that is not
 //! ignored, a `.git` that appears in or goes from such a directory (ignore files apply from the top level of a
@@ -101,9 +110,9 @@ use notify::event::{EventKind, ModifyKind, RenameMode};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
 use notify_debouncer_full::{DebounceEventResult, DebouncedEvent, Debouncer, NoCache, new_debouncer_opt};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -111,19 +120,30 @@ use std::time::{Duration, Instant};
 /// The debouncing window.
 const DEBOUNCE: Duration = Duration::from_millis(100);
 
-/// How long after a change the symbolic links are looked at, together for all changes in between.
+/// How long after a change the watcher thread looks at the symbolic links, together for all changes in between.
 const LINK_DELAY: Duration = Duration::from_millis(100);
 
 /// The watcher rests this many times as long as the last look at the links took before the next one, so that many
 /// links and continuing changes do not keep a core busy.
 const LINK_REST: u32 = 20;
 
+/// How long after a look at the targets outside a request can start the next one, so that typing does not look at them
+/// at every key.
+const LINK_PAUSE: Duration = Duration::from_millis(500);
+
+/// Requests do not wait for looks at the targets outside while the last one took longer.
+const LINK_QUICK: Duration = Duration::from_millis(20);
+
+/// How many links in a row lead to a file at most (the limit of Linux).
+const LINK_CHAIN: usize = 40;
+
 /// How soon and how seldom the watcher looks at a `.git` that is not complete (see [`Unfinished`]).
 const UNFINISHED_MIN: Duration = Duration::from_millis(100);
 const UNFINISHED_MAX: Duration = Duration::from_secs(30);
 
-/// How long a request waits for the look at the root's path (see [`Looks`]).
-const LOOK_WAIT: Duration = Duration::from_millis(200);
+/// How long a request waits for the look at the root's path (see [`Looks`]) and for the one at the targets outside (see
+/// [`LinkLooks`]), together.
+pub const LOOK_WAIT: Duration = Duration::from_millis(200);
 
 /// How often and how far apart [`Preparation::watch_root`] tries to create a new backend.
 const RENEW_TRIES: u32 = 20;
@@ -413,6 +433,37 @@ impl Looks {
     }
 }
 
+/// What the thread that looks at the targets outside is told.
+enum Job {
+    /// Something changed in the project, or the watcher knows by now which links lead outside.
+    Changed,
+    /// A request asks for a look; to be answered when it has ended, or at once when it is too early for one.
+    Asked,
+    /// The watcher met these links, with their [`Link::meeting`]; not listed until they have been looked at.
+    New(Vec<(String, u64)>),
+    /// The service dropped the watcher.
+    Closed,
+}
+
+/// The service's side of the looks at the targets outside (see "Symbolic links" in the module docs).
+struct LinkLooks {
+    /// When each answer was given.
+    answers: Receiver<Instant>,
+    /// When the look was asked for that has not been answered.
+    asked: Option<Instant>,
+    /// The last answer took longer than [`LOOK_WAIT`], or is overdue.
+    slow: bool,
+    /// [`Shared::link_changes`] at the last request.
+    seen: u64,
+}
+
+impl LinkLooks {
+    fn answered(&mut self, asked: Instant, answer: Instant) {
+        self.asked = None;
+        self.slow = answer.saturating_duration_since(asked) > LOOK_WAIT;
+    }
+}
+
 /// A known directory.
 struct Known {
     /// The clock value when it was last confirmed.
@@ -427,9 +478,37 @@ struct Link {
     stamp: u64,
     /// Another number each time it is met, so that a look at it does not overwrite a later meeting.
     meeting: u64,
-    /// Whether it led to a file when it was looked at last; `None` before the first look after it was met, when
-    /// the walk may have listed it or not.
+    /// Whether it led to a file when a look at it was settled last, and so whether it is listed; `None` before the first
+    /// look after it was met, when the walk may have listed it or not.
     listed: Option<bool>,
+    /// The value of [`DirState::forgotten`] when it led to its target through known directories only; it still does
+    /// while that value is the same. Any other link counts as one that leads outside.
+    inside: Option<u64>,
+}
+
+/// A look at the target of the link `rel`, as it was at this [`Link::meeting`], showed that the index is wrong or that it
+/// is not known to be right.
+struct Finding {
+    rel: String,
+    meeting: u64,
+    is_file: bool,
+}
+
+/// To be done when a look at all targets outside has ended and its findings have been settled.
+struct LookEnd {
+    /// [`Shared::met_by_walks`] when it began.
+    met: u64,
+    /// Where a request waits for it.
+    answer: Option<Sender<Instant>>,
+}
+
+impl LookEnd {
+    fn tell(self, shared: &Shared) {
+        shared.looked_after.store(self.met, Ordering::Release);
+        if let Some(answer) = self.answer {
+            let _ = answer.send(Instant::now());
+        }
+    }
 }
 
 /// A directory whose `.git` is not complete (see "Incomplete repositories" in the module docs).
@@ -456,6 +535,9 @@ struct DirState {
     /// The symbolic links (see "Symbolic links" in the module docs).
     links: BTreeMap<String, Link>,
     meetings: u64,
+    /// Counts what can lead a link elsewhere without an event at its target: a known directory was forgotten, or the
+    /// watcher met a link.
+    forgotten: u64,
     clock: u64,
     /// The number of the backend that was created last.
     backend: u64,
@@ -500,6 +582,22 @@ struct Shared {
     ignore_files: Mutex<IgnoreFiles>,
     /// By root-relative directory.
     unfinished: Mutex<BTreeMap<String, Unfinished>>,
+    /// To the thread that looks at the targets outside.
+    jobs: Sender<Job>,
+    /// There may be links that lead outside; written under the lock of `state`.
+    leads_outside: AtomicBool,
+    /// What that thread found and the watcher thread has not handled. Has a lock of its own, held only briefly, so that a
+    /// request can have it handled while the look hangs at a later link.
+    findings: Mutex<Vec<Finding>>,
+    /// How many findings have not been settled, whether still in `findings` or not.
+    unsettled: AtomicUsize,
+    /// How many microseconds the last look at all targets outside took.
+    look_took: AtomicU64,
+    /// Counts the links that walks met, and those of them that such a look came after.
+    met_by_walks: AtomicU64,
+    looked_after: AtomicU64,
+    /// Counts the [`Output::Changes`] that came from these looks, after they were sent.
+    link_changes: AtomicU64,
     /// Watching and not failed.
     active: AtomicBool,
     /// The service dropped the watcher.
@@ -549,6 +647,39 @@ fn at_or_below(path: &str, dir: &str) -> bool {
 /// The `.git/info` entry of the directory `rel`.
 fn git_info(rel: &str) -> String {
     if rel.is_empty() { ".git/info".to_string() } else { format!("{rel}/.git/info") }
+}
+
+/// The path to which `target`, the content of the symbolic link `link`, leads (both root-relative but for `target`),
+/// if every directory on the way `is_known`. That one can be anything, also another link.
+fn follow(roots: &[PathBuf], link: &str, target: &Path, is_known: impl Fn(&str) -> bool) -> Option<String> {
+    let text = target.to_str()?;
+    if text.ends_with('/') || text.ends_with("/.") {
+        // Leads nowhere when there is a file.
+        return None;
+    }
+    let (mut path, rest) = match target.is_absolute() {
+        true => (String::new(), roots.iter().find_map(|root| target.strip_prefix(root).ok())?),
+        false => (link.rsplit_once('/').map_or("", |(dir, _)| dir).to_string(), target),
+    };
+    for step in rest.components() {
+        // Here, not after the step, since the last one need not lead to a directory.
+        if !is_known(&path) {
+            return None;
+        }
+        match step {
+            Component::CurDir => {}
+            Component::ParentDir if path.is_empty() => return None,
+            Component::ParentDir => path.truncate(path.rfind('/').unwrap_or(0)),
+            Component::Normal(name) => {
+                if !path.is_empty() {
+                    path.push('/');
+                }
+                path.push_str(name.to_str()?);
+            }
+            _ => return None,
+        }
+    }
+    Some(path)
 }
 
 impl Shared {
@@ -665,7 +796,10 @@ impl Shared {
         let id = if watched { dir_id(&abs) } else { None };
         let before = match watched {
             true => st.dirs.insert(rel.to_string(), Known { stamp, id }),
-            false => st.dirs.remove(rel),
+            false => {
+                st.forgotten += 1;
+                st.dirs.remove(rel)
+            }
         };
         if let Some(old) = before.and_then(|k| k.id).filter(|old| id != Some(*old)) {
             self.release(st, rel, old)?;
@@ -688,6 +822,9 @@ impl Shared {
 
     /// Forgets the known directories `rels`, dropping their watches.
     fn drop_dirs(&self, st: &mut DirState, rels: &[String]) -> Result<(), String> {
+        if !rels.is_empty() {
+            st.forgotten += 1;
+        }
         let ids: Vec<Option<DirId>> = rels.iter().map(|rel| st.dirs.remove(rel).and_then(|k| k.id)).collect();
         if self.mode != Mode::PerDir {
             return Ok(());
@@ -783,7 +920,10 @@ impl Shared {
         let (dirs, links) = (self.clone(), self.clone());
         Visitor {
             on_dir: Arc::new(move |rel: &str| dirs.mark(rel, force)),
-            on_link: Arc::new(move |rel: &str| links.meet_link(rel)),
+            on_link: Arc::new(move |rel: &str| {
+                links.meet_link(rel);
+                links.met_by_walks.fetch_add(1, Ordering::Release);
+            }),
             on_git: self.on_git(),
         }
     }
@@ -851,43 +991,111 @@ impl Shared {
         });
     }
 
-    /// The walk or the watcher met the symbolic link `rel`, which is not excluded.
-    fn meet_link(&self, rel: &str) {
+    /// The walk or the watcher met the symbolic link `rel`, which is not excluded; returns its [`Link::meeting`].
+    fn meet_link(&self, rel: &str) -> u64 {
+        let mut meeting = 0;
         self.with_state(|st| {
             st.meetings += 1;
-            st.links.insert(rel.to_string(), Link { stamp: st.clock, meeting: st.meetings, listed: None });
+            meeting = st.meetings;
+            st.links.insert(rel.to_string(), Link { stamp: st.clock, meeting, listed: None, inside: None });
+            self.leads_outside.store(true, Ordering::Relaxed);
             Ok(())
         });
+        meeting
     }
 
-    /// Looks at every symbolic link and returns the changes of those that lead to a file now and did not, or the
-    /// other way round. A link that `rules` exclude is forgotten: a new ignore rule can hide one that the walk
-    /// applying the rule, still running, has not dropped yet.
-    fn check_links(&self, rules: &mut IgnoreRules) -> Vec<Change> {
-        let links: Vec<(String, u64, Option<bool>)> =
-            lock(&self.state).links.iter().map(|(rel, link)| (rel.clone(), link.meeting, link.listed)).collect();
-        let mut changes = Vec::new();
-        for (rel, meeting, listed) in links {
-            let abs = self.abs(&rel);
-            let is_file = std::fs::metadata(&abs).is_ok_and(|m| m.is_file());
-            if listed == Some(is_file) {
-                continue;
+    /// Whether the symbolic link `rel` leads to a file, if it leads there through known directories only. Then there is
+    /// an event when that changes, and nothing outside, where the disk can be another one, was looked at.
+    fn look_inside(&self, rel: &str) -> Option<bool> {
+        let roots = lock(&self.roots).clone();
+        let mut path = rel.to_string();
+        for _ in 0..LINK_CHAIN {
+            let abs = self.abs(&path);
+            let Ok(target) = std::fs::read_link(&abs) else {
+                return Some(std::fs::symlink_metadata(&abs).is_ok_and(|m| m.is_file()));
+            };
+            path = follow(&roots, &path, &target, |dir| self.is_known(dir))?;
+            if self.is_known(&path) {
+                return Some(false);
             }
-            let is_link = std::fs::symlink_metadata(&abs).is_ok_and(|m| m.is_symlink());
+        }
+        None
+    }
+
+    /// Looks at the symbolic links that lead through known directories only, and finds out which do.
+    fn check_links_inside(&self) -> Vec<Finding> {
+        let (forgotten, links) = {
+            let st = lock(&self.state);
+            let links =
+                st.links.iter().map(|(rel, l)| (rel.clone(), l.meeting, l.listed, l.inside == Some(st.forgotten)));
+            (st.forgotten, links.collect::<Vec<_>>())
+        };
+        let (mut findings, mut inside) = (Vec::new(), Vec::new());
+        for (rel, meeting, listed, is_inside) in links {
+            let is_file = match is_inside {
+                true => {
+                    let abs = self.abs(&rel);
+                    #[cfg(test)]
+                    hook::at(&abs, hook::Point::LinkLook);
+                    std::fs::metadata(&abs).is_ok_and(|m| m.is_file())
+                }
+                false => {
+                    let Some(is_file) = self.look_inside(&rel) else { continue };
+                    inside.push((rel.clone(), meeting));
+                    is_file
+                }
+            };
+            if listed != Some(is_file) {
+                findings.push(Finding { rel, meeting, is_file });
+            }
+        }
+        self.with_state(|st| {
+            for (rel, meeting) in inside {
+                if let Some(link) = st.links.get_mut(&rel).filter(|link| link.meeting == meeting) {
+                    link.inside = Some(forgotten);
+                }
+            }
+            let outside = st.links.values().any(|link| link.inside != Some(st.forgotten));
+            self.leads_outside.store(outside, Ordering::Relaxed);
+            Ok(())
+        });
+        findings
+    }
+
+    /// The symbolic links that may lead outside, with their meeting and whether they are listed, which is not known while
+    /// an earlier finding can still change it.
+    fn links_outside(&self) -> Vec<(String, u64, Option<bool>)> {
+        let settled = self.unsettled.load(Ordering::Acquire) == 0;
+        let st = lock(&self.state);
+        let outside = st.links.iter().filter(|(_, link)| link.inside != Some(st.forgotten));
+        outside.map(|(rel, link)| (rel.clone(), link.meeting, link.listed.filter(|_| settled))).collect()
+    }
+
+    fn report(&self, finding: Finding) {
+        self.unsettled.fetch_add(1, Ordering::Relaxed);
+        lock(&self.findings).push(finding);
+    }
+
+    /// Returns the changes that follow from `findings`. Outdated ones are dropped: the link was met again since, or is
+    /// gone, or, for looks from `outside`, the watcher thread looks at it itself by now. A link that `rules` exclude is
+    /// forgotten: a new ignore rule can hide one that the walk applying the rule, still running, has not dropped yet.
+    fn settle_links(&self, findings: Vec<Finding>, outside: bool, rules: &mut IgnoreRules) -> Vec<Change> {
+        let mut changes = Vec::new();
+        for Finding { rel, meeting, is_file } in findings {
+            let is_link = std::fs::symlink_metadata(self.abs(&rel)).is_ok_and(|m| m.is_symlink());
             let forget = !is_link || (is_file && rules.is_ignored(&rel, false));
             self.with_state(|st| {
-                if let Some(link) = st.links.get_mut(&rel).filter(|link| link.meeting == meeting) {
-                    link.listed = Some(is_file);
-                    if forget {
-                        st.links.remove(&rel);
-                    }
+                let current = |link: &Link| link.meeting == meeting && (link.inside != Some(st.forgotten)) == outside;
+                let Some(link) = st.links.get_mut(&rel).filter(|link| current(link)) else { return Ok(()) };
+                link.listed = Some(is_file);
+                // What became of a path that is no link any more, its own events tell.
+                if forget {
+                    st.links.remove(&rel);
+                } else {
+                    changes.push(if is_file { Change::Add(rel) } else { Change::Remove(rel) });
                 }
                 Ok(())
             });
-            // What became of a path that is no link any more, its own events tell.
-            if !forget {
-                changes.push(if is_file { Change::Add(rel) } else { Change::Remove(rel) });
-            }
         }
         changes
     }
@@ -938,6 +1146,8 @@ enum Msg {
     },
     /// A full walk that began at this clock value finished and its index became current.
     Prune(u64),
+    /// There are [`Shared::findings`], perhaps the last ones of a look.
+    Findings(Option<LookEnd>),
     /// The service dropped the watcher.
     Closed,
 }
@@ -952,6 +1162,7 @@ pub struct Watcher {
     slot: Slot,
     shared: Arc<Shared>,
     looks: Mutex<Looks>,
+    link_looks: Mutex<LinkLooks>,
 }
 
 /// Returned by [`Preparation::begin_walk`], passed back to [`Watcher::walk_done`].
@@ -1022,6 +1233,7 @@ impl Watcher {
         PREPARED.with(|p| p.borrow_mut().take());
         let debouncer = debouncer.map_err(|e| format!("cannot start the file watcher: {}", describe(&e)))?;
 
+        let (jobs, asked) = channel();
         let shared = Arc::new(Shared {
             root: config.root.clone(),
             roots: Mutex::new(vec![config.root.clone()]),
@@ -1031,6 +1243,14 @@ impl Watcher {
             state: Mutex::new(DirState::default()),
             ignore_files: Mutex::new(config.ignore_files),
             unfinished: Mutex::default(),
+            jobs,
+            leads_outside: AtomicBool::new(false),
+            findings: Mutex::default(),
+            unsettled: AtomicUsize::new(0),
+            look_took: AtomicU64::new(0),
+            met_by_walks: AtomicU64::new(0),
+            looked_after: AtomicU64::new(0),
+            link_changes: AtomicU64::new(0),
             active: AtomicBool::new(true),
             closed: AtomicBool::new(false),
             lost: AtomicU64::new(0),
@@ -1042,12 +1262,22 @@ impl Watcher {
         #[cfg(test)]
         hook::register(&config.root, &shared);
 
+        let (thread_shared, thread_tx) = (shared.clone(), tx.clone());
+        let (answer, answers) = channel();
+        std::thread::Builder::new()
+            .name("quarry-links".to_string())
+            .spawn(move || look_outside(&thread_shared, &asked, &thread_tx, &answer))
+            .map_err(|e| format!("cannot start the thread for links: {e}"))?;
         let thread_shared = shared.clone();
         std::thread::Builder::new()
             .name("quarry-watch".to_string())
             .spawn(move || run(thread_shared, config, rx))
-            .map_err(|e| format!("cannot start the watcher thread: {e}"))?;
-        Ok(Watcher { debouncer: Some(debouncer), tx, slot, shared, looks: Mutex::new(looks) })
+            .map_err(|e| {
+                let _ = shared.jobs.send(Job::Closed);
+                format!("cannot start the watcher thread: {e}")
+            })?;
+        let link_looks = Mutex::new(LinkLooks { answers, asked: None, slow: false, seen: 0 });
+        Ok(Watcher { debouncer: Some(debouncer), tx, slot, shared, looks: Mutex::new(looks), link_looks })
     }
 
     /// Watching the root: not failed, the root was neither missing nor lost when last looked at, and its first walk has
@@ -1085,6 +1315,46 @@ impl Watcher {
             (_, found) => found != Found::NoDir,
         };
         state == RootState::Lost || (!pending && lock(&self.looks).any(backend, differs))
+    }
+
+    /// Has the links that lead outside looked at, for a request; [`Watcher::links_changed`] waits for the result. Nothing
+    /// happens without such links, until the first walk of the root begins, or while an earlier look has not ended.
+    pub fn ask_links(&self) {
+        let shared = &self.shared;
+        if !shared.leads_outside.load(Ordering::Relaxed) || !shared.is_active() || self.is_pending() {
+            return;
+        }
+        let mut looks = lock(&self.link_looks);
+        if let Some(asked) = looks.asked {
+            let Ok(answer) = looks.answers.try_recv() else {
+                // It may hang at a link, but what it found before that counts.
+                if !lock(&shared.findings).is_empty() {
+                    let _ = self.tx.send(Msg::Findings(None));
+                }
+                return;
+            };
+            looks.answered(asked, answer);
+        }
+        looks.asked = shared.jobs.send(Job::Asked).is_ok().then(Instant::now);
+    }
+
+    /// Waits until the look that was asked for has ended, but not longer than `deadline`, and not at all when it is
+    /// known to take long or is the first one after a walk, which has just looked at all targets itself. Returns whether
+    /// looks changed something since the last call; the changes were sent before.
+    pub fn links_changed(&self, deadline: Instant) -> bool {
+        let mut looks = lock(&self.link_looks);
+        let shared = &self.shared;
+        if let Some(asked) = looks.asked {
+            let quick = shared.look_took.load(Ordering::Relaxed) <= LINK_QUICK.as_micros() as u64
+                && shared.looked_after.load(Ordering::Acquire) == shared.met_by_walks.load(Ordering::Acquire);
+            let wait = if quick && !looks.slow { deadline } else { asked };
+            match looks.answers.recv_timeout(wait.saturating_duration_since(Instant::now())) {
+                Ok(answer) => looks.answered(asked, answer),
+                Err(_) => looks.slow |= quick,
+            }
+        }
+        let changes = shared.link_changes.load(Ordering::Acquire);
+        std::mem::replace(&mut looks.seen, changes) != changes
     }
 
     /// Starts over with the directory that is at the root's path when the next walk begins, which watches it
@@ -1125,6 +1395,7 @@ impl Drop for Watcher {
         self.shared.active.store(false, Ordering::Relaxed);
         // The watcher thread drops the backend, whose lock can be held for as long as the disk hangs.
         let _ = self.tx.send(Msg::Closed);
+        let _ = self.shared.jobs.send(Job::Closed);
         // Tells the debouncer thread to stop.
         drop(self.debouncer.take());
     }
@@ -1216,12 +1487,14 @@ impl Preparation {
     }
 }
 
-/// When to look at the symbolic links.
+/// When to look at symbolic links.
 #[derive(Default)]
 struct LinkTimer {
     due: Option<Instant>,
     /// Not before this.
     rested: Option<Instant>,
+    /// When the last look ended.
+    ended: Option<Instant>,
 }
 
 impl LinkTimer {
@@ -1231,14 +1504,104 @@ impl LinkTimer {
         self.due.get_or_insert(self.rested.map_or(due, |rested| due.max(rested)));
     }
 
-    /// Whether to look now.
-    fn is_due(&self, now: Instant) -> bool {
-        self.due.is_some_and(|due| due <= now)
+    /// To look as soon as possible, but not less than `pause` after the last look.
+    fn asked(&mut self, now: Instant, pause: Duration) {
+        let due = [self.rested, self.ended.map(|ended| ended + pause)].into_iter().flatten().fold(now, Instant::max);
+        self.due = Some(self.due.map_or(due, |earlier| earlier.min(due)));
+    }
+
+    /// Whether to look now, which serves everything that has happened so far.
+    fn is_due(&mut self, now: Instant) -> bool {
+        self.due.take_if(|due| *due <= now).is_some()
     }
 
     fn looked(&mut self, begin: Instant, end: Instant) {
-        self.due = None;
         self.rested = Some(end + (end - begin) * LINK_REST);
+        self.ended = Some(end);
+    }
+}
+
+/// The thread that looks at the targets of the links that lead outside, where the disk can hang: one link after another,
+/// when the watcher thread or a request asks for it. The watcher thread makes the changes of what it finds.
+fn look_outside(shared: &Shared, jobs: &Receiver<Job>, tx: &Sender<Msg>, answer: &Sender<Instant>) {
+    let mut timer = LinkTimer::default();
+    // Links that took long the last time are looked at last, so that the others need not wait for them again.
+    let mut slow = HashSet::new();
+    // Returns whether there are findings, and the time that the disk answered in.
+    let mut look = |links: Vec<(String, u64, Option<bool>)>| {
+        #[cfg(test)]
+        hook::links_rest(&shared.root, None, None);
+        let (mut any, mut busy) = (false, Duration::ZERO);
+        let (last, first): (Vec<_>, Vec<_>) = links.into_iter().partition(|(rel, ..)| slow.contains(rel));
+        for (rel, meeting, listed) in first.into_iter().chain(last) {
+            if shared.closed.load(Ordering::Relaxed) {
+                break;
+            }
+            let begin = Instant::now();
+            let abs = shared.abs(&rel);
+            #[cfg(test)]
+            hook::look_at_link(&abs);
+            let is_file = std::fs::metadata(&abs).is_ok_and(|m| m.is_file());
+            let took = begin.elapsed();
+            if took > LOOK_WAIT {
+                slow.insert(rel.clone());
+            } else {
+                busy += took;
+                slow.remove(&rel);
+            }
+            if listed != Some(is_file) {
+                shared.report(Finding { rel, meeting, is_file });
+                any = true;
+            }
+        }
+        (any, busy)
+    };
+    let mut asked = false;
+    loop {
+        let begin = Instant::now();
+        // Not while a root is not walked yet; a job follows the walk.
+        if timer.is_due(begin) && shared.settled_backend().is_some() {
+            #[cfg(test)]
+            hook::look_at_links(&shared.root);
+            let met = shared.met_by_walks.load(Ordering::Acquire);
+            let (any, busy) = look(shared.links_outside());
+            let end = Instant::now();
+            timer.looked(end - busy, end);
+            shared.look_took.store((end - begin).as_micros() as u64, Ordering::Relaxed);
+            let end = LookEnd { met, answer: std::mem::take(&mut asked).then(|| answer.clone()) };
+            if any {
+                let _ = tx.send(Msg::Findings(Some(end)));
+            } else {
+                end.tell(shared);
+            }
+        } else if std::mem::take(&mut asked) {
+            // Too early.
+            let _ = answer.send(Instant::now());
+        }
+        #[cfg(test)]
+        hook::links_rest(
+            &shared.root,
+            timer.due.is_none().then(|| timer.ended.map(|ended| ended + LINK_PAUSE)),
+            timer.rested,
+        );
+        let job = match timer.due {
+            None => jobs.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some(due) => jobs.recv_timeout(due.saturating_duration_since(Instant::now())),
+        };
+        match job {
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) | Ok(Job::Closed) => break,
+            Ok(Job::Changed) => timer.asked(Instant::now(), Duration::ZERO),
+            Ok(Job::Asked) => {
+                timer.asked(Instant::now(), LINK_PAUSE);
+                asked = true;
+            }
+            Ok(Job::New(links)) => {
+                if look(links.into_iter().map(|(rel, meeting)| (rel, meeting, None)).collect()).0 {
+                    let _ = tx.send(Msg::Findings(None));
+                }
+            }
+        }
     }
 }
 
@@ -1268,8 +1631,13 @@ fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
         if let Some(backend) = shared.settled_backend().filter(|_| shared.is_active()) {
             if links.is_due(begin) {
                 refresh_rules(&mut rules);
-                let changes = shared.check_links(&mut rules);
+                let changes = shared.settle_links(shared.check_links_inside(), false, &mut rules);
                 links.looked(begin, Instant::now());
+                if shared.leads_outside.load(Ordering::Relaxed) {
+                    #[cfg(test)]
+                    hook::links_rest(&shared.root, None, None);
+                    let _ = shared.jobs.send(Job::Changed);
+                }
                 if !changes.is_empty() && shared.is_active() {
                     (shared.sink)(Output::Changes { backend, changes });
                 }
@@ -1280,6 +1648,8 @@ fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
             }
             due = lock(&shared.unfinished).values().map(Unfinished::due).chain(links.due).min();
         }
+        #[cfg(test)]
+        hook::links_due(&shared.root, links.due.is_some());
         let received = match (next.take(), due) {
             (Some(msg), _) => Ok(msg),
             (None, None) => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -1299,7 +1669,29 @@ fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
             |rules, backend| DiskFs { shared: &shared, config: &config, rules, backend, links: RefCell::default() };
         match msg {
             Msg::Closed => break,
-            Msg::Prune(stamp) => shared.prune(stamp),
+            Msg::Prune(stamp) => {
+                shared.prune(stamp);
+                // The walk met all links anew.
+                if shared.leads_outside.load(Ordering::Relaxed) {
+                    links.changed(Instant::now());
+                }
+            }
+            Msg::Findings(end) => {
+                let findings = std::mem::take(&mut *lock(&shared.findings));
+                let count = findings.len();
+                if let Some(backend) = settled.filter(|_| shared.is_active()) {
+                    refresh_rules(&mut rules);
+                    let changes = shared.settle_links(findings, true, &mut rules);
+                    if !changes.is_empty() {
+                        (shared.sink)(Output::Changes { backend, changes });
+                        shared.link_changes.fetch_add(1, Ordering::Release);
+                    }
+                }
+                shared.unsettled.fetch_sub(count, Ordering::Release);
+                if let Some(end) = end {
+                    end.tell(&shared);
+                }
+            }
             Msg::Events(Err(errors)) => {
                 if let Some(message) = fatal_errors(&errors) {
                     shared.fail(message);
@@ -1391,6 +1783,8 @@ pub(crate) enum Kind {
     Dir,
     /// A symbolic link to a directory or to nothing, a socket, ...: not an entry.
     Other,
+    /// A symbolic link that leads outside. The disk there can hang, so another thread looks whether it is an entry.
+    Outside,
 }
 
 /// The disk and watch state translation consults; faked in unit tests.
@@ -1413,32 +1807,55 @@ struct DiskFs<'a> {
     rules: &'a mut IgnoreRules,
     /// The number of the backend when the translation began.
     backend: u64,
-    /// The symbolic links looked at.
-    links: RefCell<Vec<String>>,
+    /// The symbolic links looked at, and whether they lead outside.
+    links: RefCell<Vec<(String, bool)>>,
 }
 
 impl DiskFs<'_> {
     /// Ends a translation: records the symbolic links it came across.
     fn meet_links(self) {
-        for rel in self.links.into_inner() {
+        let links = self.links.into_inner();
+        if links.is_empty() {
+            return;
+        }
+        // Others can lead through one of these.
+        self.shared.with_state(|st| {
+            st.forgotten += 1;
+            Ok(())
+        });
+        let mut new = Vec::new();
+        for (rel, outside) in links {
             if !self.rules.is_ignored(&rel, false) {
-                self.shared.meet_link(&rel);
+                let meeting = self.shared.meet_link(&rel);
+                if outside {
+                    new.push((rel, meeting));
+                }
             }
         }
+        if !new.is_empty() {
+            let _ = self.shared.jobs.send(Job::New(new));
+        }
+    }
+
+    /// What the symbolic link `rel` leads to.
+    fn link_kind(&self, rel: &str) -> Kind {
+        let kind = match self.shared.look_inside(rel) {
+            Some(true) => Kind::File,
+            Some(false) => Kind::Other,
+            None => Kind::Outside,
+        };
+        self.links.borrow_mut().push((rel.to_string(), kind == Kind::Outside));
+        kind
     }
 }
 
 impl Fs for DiskFs<'_> {
     fn kind(&self, rel: &str) -> Kind {
-        let abs = self.shared.abs(rel);
-        match std::fs::symlink_metadata(&abs) {
+        match std::fs::symlink_metadata(self.shared.abs(rel)) {
             Err(_) => Kind::Missing,
             Ok(m) if m.is_dir() => Kind::Dir,
             Ok(m) if m.is_file() => Kind::File,
-            Ok(m) if m.file_type().is_symlink() => {
-                self.links.borrow_mut().push(rel.to_string());
-                if std::fs::metadata(&abs).is_ok_and(|t| t.is_file()) { Kind::File } else { Kind::Other }
-            }
+            Ok(m) if m.file_type().is_symlink() => self.link_kind(rel),
             Ok(_) => Kind::Other,
         }
     }
@@ -1464,15 +1881,23 @@ impl Fs for DiskFs<'_> {
         let on_batch = |paths: Vec<String>| lock(&files).extend(paths);
         // An error here is an invalid extra ignore pattern, which `start` already rejected.
         let config = WalkConfig { ignore_files: self.rules.ignore_files(), ..self.config.clone() };
-        let _ = walk::walk_dirs(&config, Some(Path::new(rel)), &closed, &on_batch, Some(self.shared.visitor(true)));
-        files.into_inner().unwrap_or_else(|e| e.into_inner())
+        let links = Arc::new(Mutex::new(Vec::new()));
+        let met = links.clone();
+        let on_link = Arc::new(move |rel: &str| lock(&met).push(rel.to_string()));
+        let visitor = Visitor { on_link, ..self.shared.visitor(true) };
+        let _ = walk::walk_without_links(&config, Path::new(rel), &closed, &on_batch, visitor);
+        let mut files = files.into_inner().unwrap_or_else(|e| e.into_inner());
+        // Now that the new directories are known.
+        let links = std::mem::take(&mut *lock(&links));
+        files.extend(links.into_iter().filter(|rel| self.link_kind(rel) == Kind::File));
+        files
     }
 
     fn git_dir_changed(&mut self, owner: &str) -> bool {
         self.shared.git_dir_changed(owner);
         let exclude =
             if owner.is_empty() { ".git/info/exclude".to_string() } else { format!("{owner}/.git/info/exclude") };
-        self.kind(&exclude) == Kind::File
+        matches!(self.kind(&exclude), Kind::File | Kind::Outside)
     }
 }
 
@@ -1610,6 +2035,11 @@ pub(crate) fn translate(events: &[DebouncedEvent], roots: &[PathBuf], fs: &mut i
                     changes.push(Change::Remove(rel));
                 }
             }
+            Kind::Outside => {
+                if known {
+                    covered.push(rel);
+                }
+            }
             Kind::File => {
                 if !fs.is_ignored(&rel, false) {
                     changes.push(Change::Add(rel));
@@ -1643,19 +2073,20 @@ pub(crate) fn translate_removed(paths: &[PathBuf], roots: &[PathBuf], fs: &mut i
         if rel.is_empty() || !seen.insert(rel.clone()) || covered.iter().any(|d| at_or_below(&rel, d)) {
             continue;
         }
-        match fs.kind(&rel) {
+        let kind = fs.kind(&rel);
+        match kind {
             Kind::File => continue,
             Kind::Dir => {
                 changes.push(Change::Remove(rel));
                 continue;
             }
-            Kind::Missing | Kind::Other => {}
+            Kind::Missing | Kind::Other | Kind::Outside => {}
         }
         if fs.is_known_dir(&rel) {
             changes.push(Change::RemoveDir(rel.clone()));
             fs.forget_dir(&rel);
             covered.push(rel);
-        } else if !fs.is_ignored(&rel, false) {
+        } else if kind != Kind::Outside && !fs.is_ignored(&rel, false) {
             changes.push(Change::Remove(rel));
         }
     }
@@ -1688,6 +2119,8 @@ pub(crate) mod hook {
         IgnoreFiles,
         /// After that, before the walk begins.
         Begin,
+        /// A look that follows a link to its target; by the path of the link instead of the root.
+        LinkLook,
     }
 
     #[derive(Default)]
@@ -1712,6 +2145,9 @@ pub(crate) mod hook {
     static HANGS: LazyLock<Mutex<HashMap<(PathBuf, Point), Hang>>> = LazyLock::new(Default::default);
     static HANGS_CHANGED: Condvar = Condvar::new();
     static TURNS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
+    static LINK_LOOKS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
+    static LINKS_DUE: LazyLock<Mutex<HashMap<PathBuf, bool>>> = LazyLock::new(Default::default);
+    static LINK_RESTS: LazyLock<Mutex<HashMap<PathBuf, Option<Option<Instant>>>>> = LazyLock::new(Default::default);
     static WATCHERS: LazyLock<Mutex<HashMap<PathBuf, Weak<Shared>>>> = LazyLock::new(Default::default);
 
     /// Watcher set-up for `root` fails from now on.
@@ -1800,6 +2236,48 @@ pub(crate) mod hook {
         HANGS_CHANGED.notify_all();
         drop(hangs);
         assert!(!crash, "simulated");
+    }
+
+    /// Counts a look at the target of the link at `path`, which hangs if [`Point::LinkLook`] does there.
+    pub(super) fn look_at_link(path: &Path) {
+        *LINK_LOOKS.lock().unwrap().entry(path.to_path_buf()).or_default() += 1;
+        at(path, Point::LinkLook);
+    }
+
+    /// Counts a look at all targets outside of `root`.
+    pub(super) fn look_at_links(root: &Path) {
+        *LINK_LOOKS.lock().unwrap().entry(root.to_path_buf()).or_default() += 1;
+    }
+
+    /// How often the target of the link at `path` was looked at as one outside, or, for a root, all of them.
+    pub fn link_looks(path: &Path) -> usize {
+        LINK_LOOKS.lock().unwrap().get(path).copied().unwrap_or(0)
+    }
+
+    /// The links thread of `root` has nothing to do: a request has it look at once from the later of the two times on.
+    pub(super) fn links_rest(root: &Path, paused: Option<Option<Instant>>, rested: Option<Instant>) {
+        LINK_RESTS.lock().unwrap().insert(root.to_path_buf(), paused.map(|paused| paused.max(rested)));
+    }
+
+    /// Whether the next request has the links looked at and waits for that: no look is under way or due, neither by the
+    /// links thread nor by the watcher thread, after which that one looks.
+    pub fn links_ready(root: &Path) -> bool {
+        let due = LINKS_DUE.lock().unwrap().get(root).copied().unwrap_or(false);
+        let rests = LINK_RESTS.lock().unwrap().get(root).copied().flatten();
+        !due && rests.is_some_and(|until| until.is_none_or(|until| until <= Instant::now()))
+    }
+
+    /// Whether requests do not wait for the next look at the links, because the last one took long or was before a walk.
+    pub fn links_slow(root: &Path) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let shared = live(root);
+        shared.look_took.load(Relaxed) > super::LINK_QUICK.as_micros() as u64
+            || shared.looked_after.load(Relaxed) != shared.met_by_walks.load(Relaxed)
+    }
+
+    /// Whether the watcher thread of `root` is about to look at the links.
+    pub(super) fn links_due(root: &Path, due: bool) {
+        LINKS_DUE.lock().unwrap().insert(root.to_path_buf(), due);
     }
 
     pub(super) fn turn(root: &Path) {
@@ -2338,6 +2816,90 @@ mod tests {
             preparation.watch_root();
             preparation.begin_walk(ignore_files)
         }
+    }
+
+    #[test]
+    fn links_are_followed_through_known_directories() {
+        let known = ["", "a", "a/b", "c"];
+        let roots = [PathBuf::from("/r"), PathBuf::from("/real/r")];
+        let to = |link: &str, target: &str| follow(&roots, link, Path::new(target), |dir| known.contains(&dir));
+        let path = |path: &str| Some(path.to_string());
+        assert_eq!(to("link", "x"), path("x"));
+        assert_eq!(to("a/b/link", "x"), path("a/b/x"));
+        assert_eq!(to("a/b/link", ".././x"), path("a/x"));
+        assert_eq!(to("a/b/link", "../../c/x"), path("c/x"));
+        assert_eq!(to("a/link", "/r/c/x"), path("c/x"));
+        assert_eq!(to("a/link", "/real/r/a/b"), path("a/b"));
+        assert_eq!(to("a/link", "/r"), path(""));
+        // Outside the root, or with a way back in.
+        assert_eq!(to("link", "/elsewhere/x"), None);
+        assert_eq!(to("a/link", "../../x"), None);
+        assert_eq!(to("a/link", "../../r/c/x"), None);
+        // Through a directory that is not known: ignored, or a link itself.
+        assert_eq!(to("link", "build/x"), None);
+        assert_eq!(to("link", "build/../x"), None);
+        assert_eq!(to("build/link", "../x"), None);
+        // Nothing when `x` is a file.
+        assert_eq!(to("link", "x/"), None);
+        assert_eq!(to("link", "x/."), None);
+    }
+
+    /// What a look found about a link that was met again since, by an event or a walk, or that the watcher looks at
+    /// itself by now, is dropped.
+    #[cfg(unix)]
+    #[test]
+    fn outdated_findings_about_links_are_dropped() {
+        let t = tempfile::TempDir::new().unwrap();
+        std::fs::write(t.path().join("target"), "").unwrap();
+        std::os::unix::fs::symlink("target", t.path().join("link")).unwrap();
+        let config = WalkConfig {
+            root: t.path().to_path_buf(),
+            include_hidden: true,
+            ignores: Vec::new(),
+            ignore_files: IgnoreFiles::All,
+        };
+        let mut rules = IgnoreRules::new(&config);
+        let watcher = quiet_watcher(t.path());
+        watcher.begin_walk(IgnoreFiles::All);
+        let shared = &watcher.shared;
+        let first = shared.meet_link("link");
+        let mut settle = |meeting, is_file| {
+            shared.settle_links(vec![Finding { rel: "link".to_string(), meeting, is_file }], true, &mut rules)
+        };
+        assert_eq!(settle(first, true), vec![add("link")]);
+        assert_eq!(shared.links_outside(), vec![("link".to_string(), first, Some(true))]);
+        // The next look must not take this for the truth while the result of the last one is under way.
+        shared.report(Finding { rel: "link".to_string(), meeting: first, is_file: false });
+        assert_eq!(shared.links_outside(), vec![("link".to_string(), first, None)]);
+        let second = shared.meet_link("link");
+        assert_eq!(settle(first, false), vec![]);
+        assert_eq!(shared.links_outside(), vec![("link".to_string(), second, None)]);
+        assert_eq!(settle(second, false), vec![rm("link")]);
+        let inside: Vec<bool> = shared.check_links_inside().iter().map(|finding| finding.is_file).collect();
+        assert_eq!(inside, vec![true]);
+        assert_eq!(settle(second, false), vec![]);
+        assert_eq!(shared.links_outside(), vec![]);
+    }
+
+    /// Looks for requests keep a distance, looks after changes only the rest.
+    #[test]
+    fn looks_for_requests_pause() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut timer = LinkTimer::default();
+        timer.asked(at(1000), LINK_PAUSE);
+        assert!(timer.is_due(at(1000)));
+        timer.looked(at(1000), at(1010));
+        timer.asked(at(1020), LINK_PAUSE);
+        assert!(!timer.is_due(at(1509)) && timer.is_due(at(1510)));
+        timer.looked(at(1510), at(1520));
+        // The earlier of two.
+        timer.asked(at(1530), LINK_PAUSE);
+        timer.asked(at(1530), Duration::ZERO);
+        assert!(!timer.is_due(at(1719)) && timer.is_due(at(1720)));
+        timer.looked(at(1720), at(1820));
+        timer.asked(at(1830), LINK_PAUSE);
+        assert!(!timer.is_due(at(3819)) && timer.is_due(at(3820)));
     }
 
     fn quiet_watcher(root: &Path) -> Watcher {

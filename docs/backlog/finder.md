@@ -135,8 +135,9 @@ Origin: full review of emrs, quarry and emrs-dirdiff, 2026-12-26. Its other
 findings are fixed on the branch `fix/review-2026-12-26`; these were
 found while fixing.
 
-- **A symlink's target outside the watched directories** is noticed only at
-  the next change inside the project.
+- **A full walk hangs with the target of a symbolic link** on a file system
+  that does not answer: new ignore rules and `quarry-rescan` wait for it
+  (ADRs 0030, 0031).
 - **The exclude file of a linked worktree or submodule is not watched**
   (`quarry-rescan` applies a change; README).
 - **A hanging file system can still block Emacs itself,** which looks for the

@@ -13,6 +13,7 @@ The Rust side: threads, messages, rescans, queries and watching. Part of
 | `:files` stream task (`ctx.spawn`) | Sends a snapshot of the index to the stream (capacity 4096), stops when the stream's token is cancelled | stream |
 | `notify` backend thread, debouncer thread (100 ms window) | Collect and debounce file-system events | channel to `quarry-watch` |
 | `quarry-root` | Looks at the root's path (one `stat`) when a request asks for it | channels |
+| `quarry-links` | Looks at the targets of symbolic links that lead out of the watched directories, one after another | channel; its findings to `quarry-watch`, the end of a look to the request that waits |
 | `quarry-watch` | Translates debounced events into changes, walking new directories itself | `FsChanges`, `FsRescan`, `RootLost`, `WatchFailed` self-messages |
 | scoring threads (`std::thread::scope`) | Score chunks of the index when more than 10,000 paths are to be scored | joined before the query returns |
 
@@ -21,8 +22,9 @@ makes no file-system call, adds and removes no watch, and takes none of the
 locks that are held during one (the directory state, the `notify` backend,
 the gate for its events). So a finished index answers, and the instance
 stops, while a file system hangs, and the threads that hang do not become
-more with each request (ADR 0030). Two short waits are left, for the
-root check at the start and for the look at the root (see "Watching").
+more with each request (ADR 0030). Two short waits are left: for the root
+check at the start, and in a request for the looks at the root and at
+targets of links, together (see "Watching").
 `Watcher` in `src/watch.rs` is the handle for this thread; what needs the
 disk is in `Preparation`, for the walk task, and on the watcher thread.
 
@@ -31,7 +33,7 @@ disk is in `Preparation`, for the walk task, and on the watcher thread.
 Requests from Emacs: `:query`, `:files` (stream), `:rescan`, `:status`.
 Internal requests, `#[serde(skip_deserializing)]` so Emacs cannot send
 them: `WalkBegun`, `WalkBatch`, `WalkDone`, `FsChanges`, `FsRescan`, `RootLost`,
-`WatchFailed`.
+`AnswerLate`, `WatchFailed`.
 Events to Emacs: `:indexed`, `:changed`, `:watch-failed`. The exact shapes
 are in the module docs of `src/service.rs`.
 
@@ -153,12 +155,37 @@ exist yet. A repository that never gets an `info` directory costs a few
 `stat` calls every 30 seconds.
 
 A symbolic link to a file is an entry, but a change of its target makes no
-event at the link. The watcher keeps the set of links and looks at all of
-them 100 ms after any change. After a look it rests 20 times as long as
+event at the link. The watcher keeps the set of links and looks at them
+100 ms after any change. After a look it rests 20 times as long as
 the look took, so that a tree with many links costs at most a twentieth
-of a core while files keep changing. A target that is not
-watched is therefore noticed only with the next change below the root, or
-the next walk.
+of a core while files keep changing.
+
+A target that is not watched (outside the root, in an ignored directory,
+or behind a linked one) makes no event at all, and its disk can be another
+one, which can hang. Such links "lead outside"; the watcher finds out which
+do by following each link itself, through known directories only. The rest
+is left to `quarry-links` (ADR 0031):
+
+- It looks at these links after a change too, and when a request from Emacs
+  asks for it, but for requests at most every 500 ms and with the same rest.
+  A request in between makes a look due at the end of that time. A new link
+  is looked at at once. Without a link that leads outside a request asks for
+  nothing.
+- The request waits for the end of the look, sharing the 200 ms with the look
+  at the root. It does not wait when the last look took more than 20 ms or
+  the last answer more than 200 ms, nor for the first look after a walk,
+  which has just looked at the targets itself.
+- The thread only looks. `quarry-watch` turns its findings into changes, by
+  the same rules as others (ignore rules, number of the backend, nothing
+  while the root is pending), and drops those about a link that an event or
+  a walk met again meanwhile. So all changes to the index have one order.
+- The changes are messages behind the request in the mailbox. The request is
+  therefore put behind them (`AnswerLate`), with those that came after it.
+- While a target hangs, `quarry-links` hangs, and links that lead outside are
+  not followed, on whatever disk. What it found before that is used at the
+  next request. Links that took more than 200 ms are looked at last the next
+  time. Events, and links that stay inside, are handled as usual. A full walk
+  looks at all targets itself and hangs with them (ADR 0030).
 
 A known directory can have lost its watch without the watcher knowing:
 the directory was replaced, and the events were lost, or dropped with

@@ -367,6 +367,29 @@ pub fn walk_dirs(
     on_batch: &(dyn Fn(Vec<String>) + Sync),
     visitor: Option<Visitor>,
 ) -> Result<WalkStats, String> {
+    walk_with(config, dir, is_cancelled, on_batch, visitor, true)
+}
+
+/// [`walk_dirs`] without the symbolic links: `visitor` is told about them, but their targets, which can be on another
+/// disk, are not looked at, and `on_batch` does not get them.
+pub fn walk_without_links(
+    config: &WalkConfig,
+    dir: &Path,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+    on_batch: &(dyn Fn(Vec<String>) + Sync),
+    visitor: Visitor,
+) -> Result<WalkStats, String> {
+    walk_with(config, Some(dir), is_cancelled, on_batch, Some(visitor), false)
+}
+
+fn walk_with(
+    config: &WalkConfig,
+    dir: Option<&Path>,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+    on_batch: &(dyn Fn(Vec<String>) + Sync),
+    visitor: Option<Visitor>,
+    list_links: bool,
+) -> Result<WalkStats, String> {
     let started = Instant::now();
     let extra = build_extra(config)?;
     let start = match dir {
@@ -408,7 +431,7 @@ pub fn walk_dirs(
                     {
                         on_link(&rel);
                     }
-                    if entry.depth() > 0 && is_file_entry(&entry) {
+                    if entry.depth() > 0 && (list_links || !entry.path_is_symlink()) && is_file_entry(&entry) {
                         match rel_string(root, entry.path()) {
                             Some(rel) => {
                                 files.fetch_add(1, Ordering::Relaxed);

@@ -32,8 +32,8 @@
 //! so that requests are answered from the index when a file system does not answer. What a walk needs from the disk is
 //! all done in its task (`run_walk`): first the root is watched, then the ignore files are chosen, then the walk
 //! begins ([`Request::WalkBegun`]) and lists. There is one such task at a time: the walk of a new root waits until the
-//! task of the abandoned one has ended. Two looks at the root are waited for, but briefly: the check at the start
-//! ([`CHECK_WAIT`]), and the one of a request, see **The root**.
+//! task of the abandoned one has ended. Three looks are waited for, but briefly: the check of the root at the start
+//! ([`CHECK_WAIT`]), and those of a request, see **The root** and **Links**, which share one wait ([`LOOK_WAIT`]).
 //!
 //! **Rescans coalesce.** A rescan — `(:rescan)` with or without a reply, or [`Request::FsRescan`] from the
 //! watcher (ignore-file change, lost events) — starts a walk when none is running. While a walk runs it does not
@@ -66,6 +66,12 @@
 //! begins, and while there is no directory. If the new root cannot be watched, that is a watcher failure as above.
 //! Without a watcher nothing is checked; walks go by the root's path.
 //!
+//! **Links.** A symbolic link is an entry while it leads to a file. When its target is not watched, no event tells of a
+//! change, so every request from Lisp also has the watcher look at those ([`Watcher::ask_links`], at most every 500 ms).
+//! What that changes comes as [`Request::FsChanges`], like everything the watcher finds. That message is behind the request
+//! in the mailbox, and so may others be that belong before it; the request therefore goes behind them
+//! ([`Request::AnswerLate`]) and is answered from the changed index.
+//!
 //! **Walk errors.** A walk that fails (`walk` returns an error) or reports itself cancelled although it is the running
 //! walk does not replace an existing index: the error is logged, no `:indexed` event is emitted, `:walks` and
 //! `:skipped` are unchanged, the `(:rescan)` replies waiting for that walk fail with the error, and pending `(:files)`
@@ -79,14 +85,14 @@
 use crate::index::Index;
 use crate::matcher::{Matcher, Style};
 use crate::walk::{self, IgnoreFiles, WalkConfig, WalkStats};
-use crate::watch::{Change, Output, Preparation, WalkStamp, Watcher};
+use crate::watch::{Change, LOOK_WAIT, Output, Preparation, WalkStamp, Watcher};
 use emrs::{Address, Context, Error, Level, Reply, Service};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long the start waits for the look at the root.
 const CHECK_WAIT: Duration = Duration::from_secs(1);
@@ -163,6 +169,9 @@ pub enum Request {
     /// The watched root directory was removed or renamed.
     #[serde(skip_deserializing)]
     RootLost,
+    /// The changes that the requests in [`IndexService::late`] wait for came before this.
+    #[serde(skip_deserializing)]
+    AnswerLate,
     /// The watcher stopped working.
     #[serde(skip_deserializing)]
     WatchFailed(String),
@@ -272,6 +281,8 @@ pub struct IndexService {
     walk_again: bool,
     /// `(:rescan)` replies answered when that follow-up walk ends.
     next_rescans: Vec<Reply>,
+    /// Requests to be answered after the changes that were found for them, whose messages are behind them.
+    late: Vec<(Request, Reply)>,
     walks: u64,
     skipped: usize,
     /// The file watcher; `None` when set-up failed, after it failed, and after `stop`.
@@ -590,6 +601,7 @@ impl Service for IndexService {
             pending_rescans: Vec::new(),
             walk_again: false,
             next_rescans: Vec::new(),
+            late: Vec::new(),
             walks: 0,
             skipped: 0,
             watch,
@@ -600,7 +612,33 @@ impl Service for IndexService {
 
     fn handle(&mut self, request: Request, reply: Reply, ctx: &Context<Self>) {
         let from_client = matches!(request, Request::Query { .. } | Request::Files | Request::Rescan | Request::Status);
+        let deadline = Instant::now() + LOOK_WAIT;
+        if let Some(watch) = self.watch.as_ref().filter(|_| from_client) {
+            // Before the root is looked at, so that both happen at the same time.
+            watch.ask_links();
+        }
         let started_over = (from_client || matches!(request, Request::RootLost)) && self.check_root(ctx);
+        let changed = from_client && self.watch.as_ref().is_some_and(|watch| watch.links_changed(deadline));
+        // A request behind a late one can be ahead of the changes too.
+        if from_client && !started_over && (changed || !self.late.is_empty()) {
+            self.late.push((request, reply));
+            ctx.address().send(Request::AnswerLate);
+            return;
+        }
+        self.answer(request, reply, started_over, ctx);
+    }
+
+    fn stop(&mut self) {
+        if let Some(walk) = &self.walk {
+            walk.cancel.store(true, Ordering::Relaxed);
+        }
+        self.watch = None;
+    }
+}
+
+impl IndexService {
+    /// Handles a message; `started_over` when the root was replaced just now.
+    fn answer(&mut self, request: Request, reply: Reply, started_over: bool, ctx: &Context<Self>) {
         match request {
             // Emacs cancels the queries of input that has changed; those still queued must not delay the live one.
             Request::Query { .. } if reply.token().is_cancelled() => {}
@@ -670,19 +708,17 @@ impl Service for IndexService {
             }
             Request::FsRescan => self.rescan(None, ctx),
             Request::RootLost => {}
+            Request::AnswerLate => {
+                for (request, reply) in std::mem::take(&mut self.late) {
+                    self.answer(request, reply, false, ctx);
+                }
+            }
             Request::WatchFailed(message) => {
                 if self.watch.take().is_some() {
                     self.watch_failed(message, ctx);
                 }
             }
         }
-    }
-
-    fn stop(&mut self) {
-        if let Some(walk) = &self.walk {
-            walk.cancel.store(true, Ordering::Relaxed);
-        }
-        self.watch = None;
     }
 }
 
@@ -2236,6 +2272,390 @@ mod tests {
             want.extend(looked_at.then(|| "marker".to_string()));
             assert_eq!(view_paths(&mut host), want, "looked at before: {looked_at}");
         }
+    }
+
+    /// Links in a project, as `(name, path outside of it)`; starts an instance and waits for its first look at them.
+    #[cfg(unix)]
+    fn started_with_links(root: &Path, outside: &Path, links: &[(&str, &str)]) -> Host<IndexService> {
+        for (link, target) in links {
+            std::os::unix::fs::symlink(outside.join(target), root.join(link)).unwrap();
+        }
+        let host = started(root);
+        eventually("the first look at the links", || watch_hook::link_looks(root) > 0);
+        host
+    }
+
+    /// Waits until the next request has the links looked at and waits for that.
+    #[cfg(unix)]
+    fn rest_links(host: &mut Host<IndexService>, root: &Path) {
+        eventually("the links to be left alone", || {
+            let ready = watch_hook::links_ready(root);
+            if ready && watch_hook::links_slow(root) {
+                // The machine was busy. This look tells that it is not any more.
+                status(host);
+                return false;
+            }
+            ready
+        });
+    }
+
+    /// A change of a target outside the project makes no event, but the next request notices it, whatever it asks for.
+    #[cfg(unix)]
+    #[test]
+    fn watch_link_target_outside() {
+        let t = tree(&["keep", "ignored/target"]);
+        let r = t.path();
+        std::fs::write(r.join(".gitignore"), "ignored/\n").unwrap();
+        let outside = tree(&["there"]);
+        let o = outside.path();
+        std::os::unix::fs::symlink("ignored/target", r.join("skewed")).unwrap();
+        let mut host = started_with_links(r, o, &[("listed", "there"), ("dangling", "later")]);
+        std::os::unix::fs::symlink("dangling", r.join("chain")).unwrap();
+        assert_eq!(view_paths(&mut host), set(&[".gitignore", "keep", "listed", "skewed"]));
+        // The new link is handled before the targets change.
+        write(r, "marker");
+        wait_paths(&mut host, &[".gitignore", "keep", "listed", "marker", "skewed"]);
+        std::thread::sleep(Duration::from_millis(500));
+
+        rest_links(&mut host, r);
+        std::fs::remove_file(o.join("there")).unwrap();
+        assert_eq!(view_paths(&mut host), set(&[".gitignore", "keep", "marker", "skewed"]), "deleted");
+        rest_links(&mut host, r);
+        write(o, "later");
+        let all = [".gitignore", "chain", "dangling", "keep", "marker", "skewed"];
+        assert_eq!(all_paths(&mut host), set(&all), "created");
+        rest_links(&mut host, r);
+        std::fs::remove_file(o.join("later")).unwrap();
+        std::fs::create_dir(o.join("later")).unwrap();
+        assert_eq!(status(&mut host).files, 4, "replaced by a directory");
+        rest_links(&mut host, r);
+        std::fs::remove_dir(o.join("later")).unwrap();
+        write(o, "later");
+        assert_eq!(view_paths(&mut host), set(&all), "replaced by a file");
+        rest_links(&mut host, r);
+        std::fs::remove_file(r.join("ignored/target")).unwrap();
+        assert!(!view_paths(&mut host).contains("skewed"), "in an ignored directory");
+        // Reported as any other change: the marker, there, later and its chain four times, the ignored target.
+        wait_changed(&mut host, 1 + 4, 1 + 2 + 1);
+        assert_eq!(status(&mut host).walks, 1);
+    }
+
+    /// Links to targets outside that are created, moved in, replaced and removed while the project is watched.
+    #[cfg(unix)]
+    #[test]
+    fn watch_new_links_to_targets_outside() {
+        use std::os::unix::fs::symlink;
+        let t = tree(&["keep", "file"]);
+        let r = t.path();
+        let outside = tree(&["there", "in/file"]);
+        let o = outside.path();
+        std::fs::write(r.join(".gitignore"), "skipped\n").unwrap();
+        let mut host = started(r);
+        symlink(o.join("there"), r.join("link")).unwrap();
+        symlink(o.join("there"), r.join("skipped")).unwrap();
+        symlink(o.join("nothing"), r.join("dangling")).unwrap();
+        symlink(o.join("there"), o.join("in/link")).unwrap();
+        std::fs::rename(o.join("in"), r.join("in")).unwrap();
+        wait_paths(&mut host, &[".gitignore", "file", "in/file", "in/link", "keep", "link"]);
+        // A file becomes a link that leads nowhere, and a link one that leads elsewhere.
+        for (target, path) in [("nothing", "file"), ("nothing", "link"), ("there", "dangling")] {
+            symlink(o.join(target), r.join("next")).unwrap();
+            rename(r, "next", path);
+        }
+        wait_paths(&mut host, &[".gitignore", "dangling", "in/file", "in/link", "keep"]);
+        // A directory becomes a link.
+        std::fs::remove_dir_all(r.join("in")).unwrap();
+        symlink(o.join("there"), r.join("in")).unwrap();
+        wait_paths(&mut host, &[".gitignore", "dangling", "in", "keep"]);
+        std::fs::remove_file(r.join("dangling")).unwrap();
+        std::fs::remove_file(r.join("in")).unwrap();
+        write(r, "in/new");
+        wait_paths(&mut host, &[".gitignore", "in/new", "keep"]);
+        assert_follows(&mut host, r, &["in"], "at the end");
+    }
+
+    /// A new link need not wait until all of them are looked at again, which can be late when there are many.
+    #[cfg(unix)]
+    #[test]
+    fn watch_new_link_is_looked_at_first() {
+        let t = tree(&["keep"]);
+        let r = t.path();
+        let outside = tree(&["a", "b"]);
+        let mut host = started_with_links(r, outside.path(), &[("a", "a")]);
+        rest_links(&mut host, r);
+        let (b, looks) = (r.join("b"), watch_hook::link_looks(r));
+        watch_hook::hang(&b, Point::LinkLook);
+        std::os::unix::fs::symlink(outside.path().join("b"), &b).unwrap();
+        watch_hook::wait_hung(&b, Point::LinkLook);
+        assert_eq!(watch_hook::link_looks(r), looks);
+        watch_hook::answer(&b, Point::LinkLook);
+        wait_paths(&mut host, &["a", "b", "keep"]);
+    }
+
+    /// Requests look neither at links whose targets are watched nor, in a project without links, at anything. When such a
+    /// link leads outside all of a sudden, they do.
+    #[cfg(unix)]
+    #[test]
+    fn requests_leave_links_inside_alone() {
+        use std::os::unix::fs::symlink;
+        let outside = tree(&["dir/target"]);
+        for links in [false, true] {
+            let t = tree(&["dir/target", "keep"]);
+            let r = t.path();
+            if links {
+                symlink("dir/target", r.join("link")).unwrap();
+                symlink("link", r.join("chain")).unwrap();
+                symlink("later", r.join("dangling")).unwrap();
+            }
+            let mut host = started(r);
+            // Longer than it takes to find out where the links lead.
+            std::thread::sleep(Duration::from_millis(1000));
+            let looks = watch_hook::link_looks(r);
+            for _ in 0..10 {
+                view_paths(&mut host);
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            assert_eq!(watch_hook::link_looks(r), looks, "links: {links}");
+            if !links {
+                assert_eq!(looks, 0);
+                continue;
+            }
+            // The watcher thread does not look at them any more then.
+            watch_hook::hang(&r.join("chain"), Point::LinkLook);
+            rename(r, "dir", "old");
+            symlink(outside.path().join("dir"), r.join("dir")).unwrap();
+            watch_hook::wait_hung(&r.join("chain"), Point::LinkLook);
+            std::thread::sleep(Duration::from_millis(500));
+            rename(r, "keep", "kept");
+            wait_paths(&mut host, &["chain", "kept", "link", "old/target"]);
+            watch_hook::answer(&r.join("chain"), Point::LinkLook);
+            std::thread::sleep(Duration::from_millis(500));
+            // Requests do not wait again before one of them got a quick answer.
+            status(&mut host);
+            rest_links(&mut host, r);
+            std::fs::remove_file(outside.path().join("dir/target")).unwrap();
+            assert_eq!(view_paths(&mut host), set(&["kept", "old/target"]));
+        }
+    }
+
+    /// Typing does not look at the links at every key, and what changes between two looks is not missed even if no other
+    /// request follows.
+    #[cfg(unix)]
+    #[test]
+    fn typing_does_not_look_at_links_at_every_key() {
+        let t = tree(&["keep"]);
+        let outside = tree(&["there"]);
+        let mut host = started_with_links(t.path(), outside.path(), &[("link", "there")]);
+        rest_links(&mut host, t.path());
+        let (begin, looks) = (Instant::now(), watch_hook::link_looks(t.path()));
+        for _ in 0..200 {
+            assert_eq!(view_paths(&mut host), set(&["keep", "link"]));
+        }
+        std::fs::remove_file(outside.path().join("there")).unwrap();
+        view_paths(&mut host);
+        // One at once, then one every 500 ms.
+        let most = 2 + begin.elapsed().as_millis() as usize / 500;
+        let looks = watch_hook::link_looks(t.path()) - looks;
+        assert!((1..=most).contains(&looks), "{looks} looks, at most {most}");
+        wait_changed(&mut host, 0, 1);
+        assert_eq!(view_paths(&mut host), set(&["keep"]));
+    }
+
+    /// A request that is already waiting when an earlier one finds a change gets the change too.
+    #[cfg(unix)]
+    #[test]
+    fn requests_behind_one_that_finds_a_changed_link_target() {
+        let t = tree(&["keep"]);
+        let outside = tree(&["there"]);
+        let probe = hook::install(t.path());
+        let mut host = started_with_links(t.path(), outside.path(), &[("link", "there")]);
+        rest_links(&mut host, t.path());
+        probe.hold_queries();
+        let mut queries = vec![host.begin_stream(query("", 10, false)).unwrap()];
+        probe.wait_queries(1);
+        rest_links(&mut host, t.path());
+        std::fs::remove_file(outside.path().join("there")).unwrap();
+        queries.extend((0..3).map(|_| host.begin_stream(query("", 10, false)).unwrap()));
+        probe.release_queries();
+        let totals = queries.into_iter().map(|query| host.finish_stream::<QueryReply>(query).items[0].total);
+        assert_eq!(totals.collect::<Vec<_>>(), vec![2, 1, 1, 1]);
+    }
+
+    /// The disk of a target outside does not answer: requests are answered, the project is watched, links included whose
+    /// targets are in it, and what was found before the hang counts. One thread hangs, whatever is asked for.
+    #[cfg(unix)]
+    #[test]
+    fn hang_of_a_link_target() {
+        let t = tree(&["keep", "target"]);
+        let r = t.path();
+        let outside = tree(&["a", "b", "z"]);
+        let o = outside.path();
+        std::os::unix::fs::symlink("target", r.join("inside")).unwrap();
+        let mut host = started_with_links(r, o, &[("a", "a"), ("b", "b"), ("z", "z")]);
+        assert_eq!(view_paths(&mut host), set(&["a", "b", "inside", "keep", "target", "z"]));
+        rest_links(&mut host, r);
+        watch_hook::hang(&r.join("b"), Point::LinkLook);
+        for target in ["a", "b", "z"] {
+            std::fs::remove_file(o.join(target)).unwrap();
+        }
+        let begin = Instant::now();
+        view_paths(&mut host);
+        watch_hook::wait_hung(&r.join("b"), Point::LinkLook);
+        wait_paths(&mut host, &["b", "inside", "keep", "target", "z"]);
+        assert_answers(&mut host, &["b", "inside", "keep", "target", "z"]);
+        assert!(begin.elapsed() < Duration::from_secs(4), "{:?}", begin.elapsed());
+        // Events are handled, also about a link that leads outside.
+        std::fs::remove_file(r.join("target")).unwrap();
+        write(r, "d/new");
+        wait_paths(&mut host, &["b", "d/new", "keep", "z"]);
+        std::fs::remove_file(r.join("z")).unwrap();
+        std::os::unix::fs::symlink(o.join("later"), r.join("y")).unwrap();
+        write(r, "z");
+        std::fs::remove_file(r.join("keep")).unwrap();
+        write(r, "target");
+        wait_paths(&mut host, &["b", "d/new", "inside", "target", "z"]);
+        assert_eq!(watch_hook::hung(&r.join("b"), Point::LinkLook), (1, 1));
+        write(o, "later");
+        watch_hook::answer(&r.join("b"), Point::LinkLook);
+        wait_paths(&mut host, &["d/new", "inside", "target", "y", "z"]);
+        // As before the hang, once a request got a quick answer again.
+        std::thread::sleep(Duration::from_millis(500));
+        status(&mut host);
+        rest_links(&mut host, r);
+        std::fs::remove_file(o.join("later")).unwrap();
+        assert_eq!(view_paths(&mut host), set(&["d/new", "inside", "target", "z"]));
+        assert_follows(&mut host, r, &["", "d"], "answers again");
+    }
+
+    /// Requests do not wait for the first look after a walk, which has just looked at the targets.
+    #[cfg(unix)]
+    #[test]
+    fn first_request_after_a_walk_does_not_wait_for_links() {
+        let mut waited = Duration::ZERO;
+        for _ in 0..5 {
+            let t = tree(&["keep"]);
+            let outside = tree(&["a"]);
+            let a = t.path().join("a");
+            std::os::unix::fs::symlink(outside.path().join("a"), &a).unwrap();
+            watch_hook::hang(&a, Point::LinkLook);
+            let mut host = started(t.path());
+            let begin = Instant::now();
+            assert_eq!(view_paths(&mut host), set(&["a", "keep"]));
+            waited += begin.elapsed();
+            watch_hook::wait_hung(&a, Point::LinkLook);
+            watch_hook::answer(&a, Point::LinkLook);
+        }
+        // Each would wait 200 ms.
+        assert!(waited < Duration::from_millis(1000), "{waited:?}");
+    }
+
+    /// A link that hung is looked at after the others, so that these are up to date when it hangs again.
+    #[cfg(unix)]
+    #[test]
+    fn hang_of_a_link_target_again() {
+        let t = tree(&["keep"]);
+        let r = t.path();
+        let outside = tree(&["a", "z"]);
+        let mut host = started_with_links(r, outside.path(), &[("a", "a"), ("z", "z")]);
+        rest_links(&mut host, r);
+        let a = r.join("a");
+        watch_hook::hang(&a, Point::LinkLook);
+        view_paths(&mut host);
+        watch_hook::wait_hung(&a, Point::LinkLook);
+        // Long enough to count as slow.
+        std::thread::sleep(Duration::from_millis(300));
+        watch_hook::answer(&a, Point::LinkLook);
+        eventually("the look has ended", || watch_hook::links_ready(r));
+        watch_hook::hang(&a, Point::LinkLook);
+        std::fs::remove_file(outside.path().join("z")).unwrap();
+        wait_paths(&mut host, &["a", "keep"]);
+        watch_hook::wait_hung(&a, Point::LinkLook);
+        watch_hook::answer(&a, Point::LinkLook);
+    }
+
+    /// An instance stops while a target hangs, and its watcher goes when the disk answers.
+    #[cfg(unix)]
+    #[test]
+    fn stop_during_a_hang_of_a_link_target() {
+        let t = tree(&["keep"]);
+        let r = t.path();
+        let outside = tree(&["a"]);
+        let mut host = started_with_links(r, outside.path(), &[("a", "a")]);
+        rest_links(&mut host, r);
+        let a = r.join("a");
+        watch_hook::hang(&a, Point::LinkLook);
+        view_paths(&mut host);
+        watch_hook::wait_hung(&a, Point::LinkLook);
+        assert_eq!(host.stop(), InstanceState::Stopped);
+        watch_hook::answer(&a, Point::LinkLook);
+        eventually("the watcher is gone", || watch_hook::watched(r).is_none());
+    }
+
+    /// Nobody looks at the links of an old root while the new one is not watched yet, though a look is due, and one that
+    /// ends then changes nothing.
+    #[cfg(unix)]
+    #[test]
+    fn hang_of_a_new_root_with_links_outside() {
+        for hanging in [false, true] {
+            let (t, r) = project(&["keep"]);
+            let outside = tree(&["a"]);
+            let (a, next) = (r.join("a"), t.path().join("next"));
+            write(&next, "keep");
+            std::os::unix::fs::symlink(outside.path().join("a"), next.join("a")).unwrap();
+            let mut host = started_with_links(&r, outside.path(), &[("a", "a")]);
+            rest_links(&mut host, &r);
+            if hanging {
+                watch_hook::hang(&a, Point::LinkLook);
+                std::fs::remove_file(outside.path().join("a")).unwrap();
+                view_paths(&mut host);
+                watch_hook::wait_hung(&a, Point::LinkLook);
+            } else {
+                // The second request is too early for another look.
+                view_paths(&mut host);
+                view_paths(&mut host);
+            }
+            watch_hook::hang(&r, Point::IgnoreFiles);
+            std::fs::rename(&r, t.path().join("old")).unwrap();
+            std::fs::rename(&next, &r).unwrap();
+            eventually("the old files are gone", || view_paths(&mut host).is_empty());
+            watch_hook::wait_hung(&r, Point::IgnoreFiles);
+            watch_hook::answer(&a, Point::LinkLook);
+            let looks = watch_hook::link_looks(&r);
+            for _ in 0..10 {
+                assert_eq!(view_paths(&mut host), set(&[]));
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            assert_eq!(watch_hook::link_looks(&r), looks, "hanging: {hanging}");
+            write(outside.path(), "a");
+            watch_hook::answer(&r, Point::IgnoreFiles);
+            wait_indexed(&mut host, 2);
+            assert_eq!(view_paths(&mut host), set(&["a", "keep"]));
+            eventually("the links are looked at", || watch_hook::link_looks(&r) > looks);
+            std::thread::sleep(Duration::from_millis(500));
+            rest_links(&mut host, &r);
+            std::fs::remove_file(outside.path().join("a")).unwrap();
+            assert_eq!(view_paths(&mut host), set(&["keep"]));
+        }
+    }
+
+    /// A target outside appears while a walk runs that applies a new rule against its link.
+    #[cfg(unix)]
+    #[test]
+    fn watch_link_to_a_target_outside_hidden_during_walk() {
+        let t = tree(&["keep"]);
+        let r = t.path();
+        let outside = tree(&[]);
+        let probe = hook::install(r);
+        let mut host = started_with_links(r, outside.path(), &[("hidden", "a"), ("shown", "a")]);
+        probe.hold();
+        std::fs::write(r.join(".gitignore"), "hidden\n").unwrap();
+        assert!(probe.wait_reached(2));
+        rest_links(&mut host, r);
+        write(outside.path(), "a");
+        assert_eq!(view_paths(&mut host), set(&["keep", "shown"]));
+        probe.release();
+        eventually("the walk is done", || status(&mut host).walks == 2);
+        assert_eq!(view_paths(&mut host), set(&[".gitignore", "keep", "shown"]));
     }
 
     /// A file replaced by a directory of the same name is no entry any more, also when the directory is there

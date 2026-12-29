@@ -396,9 +396,11 @@ Compared with `project-files`:
   directory applies. That file is not watched: after changing it, or an
   ignore file above the root, run `quarry-rescan`.
 - `.git`, `.hg`, `.svn` and `.jj` are never walked.
-- Symbolic links to directories are not followed. A link to a file
-  outside the project or in an ignored directory notices that the file
-  appeared or went at the next change inside the project.
+- Symbolic links to directories are not followed. When the file that a link
+  leads to appears or goes, the link does too, also when the file is outside
+  the project or in an ignored directory; quarry looks at such files when
+  you open the prompt or type. With thousands of such links, or on a slow
+  disk, it can take some keys longer.
 - Hidden files are included unless `quarry-include-hidden` is nil; then a
   line such as `!.github` in an ignore file does not bring one back.
 - File names that are not valid UTF-8 and unreadable directories are
