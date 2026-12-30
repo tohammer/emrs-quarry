@@ -37,10 +37,14 @@ The last.
   watches cover. The backend exists only while it watches something.
 - Watches are added after the walk has read the files, so that no walk waits
   for them. The rules keep the text they were made of, and after a change of
-  the watches it is compared with the file.
+  the watches or of these texts they are compared with the files: a walk can
+  record late what it read before the watch was there. Not after every walk,
+  which would read each file twice.
 - The watcher thread takes the rules of a known `.git` file from the last walk
   instead of following it. A walk that finds others, after the watcher
-  thread used the old ones, is followed by another walk.
+  thread used the old ones, is followed by another walk. So is one during which
+  the same `.git` file led to different texts, whoever read them: only one is
+  on record, and the index is made of both.
 - `quarry-git` also looks at the `.git`s that are not complete yet, which the
   watcher thread did.
 - An `info` that cannot be watched is left alone until the next walk. The

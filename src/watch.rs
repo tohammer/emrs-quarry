@@ -92,10 +92,11 @@
 //! ([`Shared::meet_git`]), with the text that the rules are made of. A thread of its own (`quarry-git`,
 //! [`follow_git_files`]) watches the `info` directories of these records, each once, with a backend of its own, but for
 //! those that the watches above cover ([`Infos`]). It does so after a walk and after the known directories have changed;
-//! when its watches are others than before, it compares the texts with the files, since a change before the watch makes no
-//! event. The watcher thread goes by the records instead of following the files ([`Shared::recall`]), so it can use old
-//! rules until a walk has read the new ones; when that walk finds others, another one follows. It follows only a `.git`
-//! file that has no record yet.
+//! when its watches or the texts are others than before, it compares the texts with the files, since a change before the
+//! watch makes no event, and a walk can record late what it read before that. The watcher thread goes by the records
+//! instead of following the files ([`Shared::recall`]), so it can use old rules until a walk has read the new ones; when
+//! that walk finds others, another one follows, and also when both read a new `.git` file during a walk and find
+//! different texts. It follows only a `.git` file that has no record yet.
 //!
 //! **Full rescans.** A change to `.gitignore`, `.ignore` or an `info/exclude` that applies in a directory that is not
 //! ignored, a `.git` file that is edited, a `.git` that appears in or goes from such a directory (ignore files apply from the top level of a
@@ -585,6 +586,9 @@ struct DirState {
     links: BTreeMap<String, Link>,
     /// By root-relative directory (see "Linked worktrees and submodules" in the module docs).
     git_files: BTreeMap<String, MetGitFile>,
+    /// One of these is new or another one since they were compared with the disk (see [`Infos::follow`]). What it was read
+    /// from can have changed before its `info` was watched.
+    git_files_unchecked: bool,
     meetings: u64,
     clock: u64,
     /// The number of the backend that was created last.
@@ -638,7 +642,8 @@ struct Shared {
     /// The `info` directories of `.git` files that the watches of the project cover (root-relative). Has a lock of its
     /// own, held only briefly.
     infos_inside: Mutex<BTreeSet<String>>,
-    /// The watcher thread used what a `.git` file led to before, and the running walk found something else.
+    /// The watcher thread used what a `.git` file led to before, and the running walk found something else; or two that read
+    /// it during the walk found different texts.
     recalled_old: AtomicBool,
     /// To the thread that looks at the targets outside. It can hang for long, so there is one [`Job::Changed`] at a time
     /// (`change_queued`), and one [`Job::New`] for all `new_links`.
@@ -988,7 +993,8 @@ impl Shared {
     }
 
     /// The `.git` of the known directory `rel` was followed, by a full walk or by the watcher; `file` is there if it is a
-    /// file. What was met first during a walk stays: when the `info/exclude` changed since, that shows.
+    /// file. What was met first during a walk stays: when the `info/exclude` changed since, that shows. When others have
+    /// read another text meanwhile, the index is made of both, and another walk follows.
     fn meet_git(&self, st: &mut DirState, rel: &str, file: Option<GitFile>, by_walk: bool) {
         let stamp = st.clock;
         if let Some(met) = st.git_files.get_mut(rel).filter(|_| !by_walk) {
@@ -1000,12 +1006,15 @@ impl Shared {
             return;
         }
         let before = st.git_files.get(rel);
-        if before.is_some_and(|met| met.stamp == stamp) {
-            return;
-        }
-        if before.is_some_and(|met| met.recalled && Some(&met.file) != file.as_ref()) {
+        let same_walk = before.is_some_and(|met| met.stamp == stamp);
+        let differs = before.map(|met| &met.file) != file.as_ref();
+        if differs && before.is_some_and(|met| met.recalled || same_walk) {
             self.recalled_old.store(true, Ordering::Release);
         }
+        if same_walk {
+            return;
+        }
+        st.git_files_unchecked |= differs && file.is_some();
         let had = before.is_some();
         match file {
             Some(file) => drop(st.git_files.insert(rel.to_string(), MetGitFile { stamp, recalled: !by_walk, file })),
@@ -1818,6 +1827,8 @@ struct Infos<'a> {
     /// A watch was removed since the others were compared with the rules. FSEvents starts again for that, and an event in
     /// between is lost.
     interrupted: bool,
+    /// When an `exclude` that was edited is likely to be complete. A walk follows then.
+    edited: Option<Instant>,
 }
 
 impl Infos<'_> {
@@ -1827,7 +1838,13 @@ impl Infos<'_> {
             return Err("cannot start the file watcher: simulated backend failure".to_string());
         }
         let jobs = self.shared.git_jobs.clone();
+        #[cfg(test)]
+        let root = self.shared.root.clone();
         let handler = move |result: notify::Result<notify::Event>| {
+            #[cfg(test)]
+            if hook::git_events_muted(&root) {
+                return;
+            }
             // Not when somebody reads there, which every walk does.
             if result.as_ref().map_or(true, |e| e.need_rescan() || is_structural(e) || is_content(e)) {
                 let _ = jobs.send(GitJob::Event(result));
@@ -1877,8 +1894,9 @@ impl Infos<'_> {
     }
 
     /// Follows the `.git` files that were met to their `info` directories, and watches these, each once, and no others.
-    /// Returns whether the rules may be outdated: an `info` is gone, or an `exclude` changed before it was watched. An
-    /// error ends all watching.
+    /// Returns whether the rules may be outdated: an `info` is gone, or an `exclude` changed before it was watched. That is
+    /// compared when the watches are others than before, and when the records are: a walk can record late what it read before
+    /// the watch was added. An error ends all watching.
     fn follow(&mut self) -> Result<bool, String> {
         let shared = self.shared;
         let infos: BTreeSet<PathBuf> =
@@ -1926,6 +1944,8 @@ impl Infos<'_> {
         changed |= std::mem::take(&mut self.interrupted) && !self.watched.is_empty();
         #[cfg(test)]
         hook::infos_watched(&shared.root, self.watched.iter().map(|info| info.path.clone()).collect());
+        // An edit that is known has a walk follow anyway; what that records is compared if it is another text.
+        changed |= self.edited.is_none() && lock(&shared.state).git_files_unchecked;
         Ok(self.lose(&gone) | (changed && self.any_outdated()))
     }
 
@@ -1967,7 +1987,11 @@ impl Infos<'_> {
     /// Whether an `exclude` is another one than the rules are made of. An event would tell that, but not of a change before
     /// the watch was added.
     fn any_outdated(&self) -> bool {
-        let files: Vec<GitFile> = lock(&self.shared.state).git_files.values().map(|met| met.file.clone()).collect();
+        let files: Vec<GitFile> = {
+            let mut st = lock(&self.shared.state);
+            st.git_files_unchecked = false;
+            st.git_files.values().map(|met| met.file.clone()).collect()
+        };
         files.iter().any(GitFile::is_outdated)
     }
 
@@ -1994,16 +2018,14 @@ impl Infos<'_> {
 /// The thread that follows the `.git` files of linked worktrees and submodules to the `info/exclude` that applies, where the
 /// disk can hang, and that looks at the incomplete `.git`s. It tells the watcher thread when other rules apply.
 fn follow_git_files(shared: &Shared, jobs: &Receiver<GitJob>, tx: &Sender<Msg>) {
-    let mut infos = Infos { shared, backend: None, watched: Vec::new(), interrupted: false };
+    let mut infos = Infos { shared, backend: None, watched: Vec::new(), interrupted: false, edited: None };
     let mut timer = LinkTimer::default();
-    // When an `exclude` that was edited is likely to be complete.
-    let mut edited: Option<Instant> = None;
     loop {
         if shared.closed.load(Ordering::Relaxed) {
             break;
         }
         let begin = Instant::now();
-        let mut outdated = edited.take_if(|due| *due <= begin).is_some();
+        let mut outdated = infos.edited.take_if(|due| *due <= begin).is_some();
         if timer.is_due(begin) {
             // Before the look, so that a later change asks for another one.
             shared.git_queued.swap(false, Ordering::AcqRel);
@@ -2015,7 +2037,7 @@ fn follow_git_files(shared: &Shared, jobs: &Receiver<GitJob>, tx: &Sender<Msg>) 
             // A disk that did not answer for long is no reason to rest for longer.
             timer.looked(end - (end - begin).min(LOOK_WAIT), end);
         }
-        let mut due = timer.due.into_iter().chain(edited).min();
+        let mut due = timer.due.into_iter().chain(infos.edited).min();
         // Not while a root is not walked yet: those known are of the one before it. A message follows from the walk.
         if shared.settled_backend().is_some() && shared.is_active() {
             outdated |= shared.check_unfinished(begin);
@@ -2035,7 +2057,7 @@ fn follow_git_files(shared: &Shared, jobs: &Receiver<GitJob>, tx: &Sender<Msg>) 
             Ok(GitJob::Event(Ok(event))) => {
                 let (exclude, moved) = infos.handle(&event);
                 if exclude {
-                    edited.get_or_insert(Instant::now() + DEBOUNCE);
+                    infos.edited.get_or_insert(Instant::now() + DEBOUNCE);
                 }
                 if moved {
                     timer.changed(Instant::now());
@@ -2679,6 +2701,7 @@ pub(crate) mod hook {
     static LINKS_DUE: LazyLock<Mutex<HashMap<PathBuf, bool>>> = LazyLock::new(Default::default);
     static LINK_RESTS: LazyLock<Mutex<HashMap<PathBuf, Option<Option<Instant>>>>> = LazyLock::new(Default::default);
     static INFOS: LazyLock<Mutex<HashMap<PathBuf, BTreeSet<PathBuf>>>> = LazyLock::new(Default::default);
+    static MUTED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
     static WATCH_LIMITS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
     static WATCHERS: LazyLock<Mutex<HashMap<PathBuf, Weak<Shared>>>> = LazyLock::new(Default::default);
 
@@ -2918,8 +2941,21 @@ pub(crate) mod hook {
         (shared.sink)(super::Output::Rescan);
     }
 
+    /// Drops the events of the backend that watches what the `.git` files in `root` lead to, or no longer.
+    pub fn mute_git_events(root: &Path, mute: bool) {
+        let mut muted = MUTED.lock().unwrap();
+        if mute {
+            muted.insert(root.to_path_buf())
+        } else {
+            muted.remove(root)
+        };
+    }
+
+    pub(super) fn git_events_muted(root: &Path) -> bool {
+        MUTED.lock().unwrap().contains(root)
+    }
+
     /// Reports lost events of the backend that watches what the `.git` files in `root` lead to.
-    #[cfg(target_os = "linux")]
     pub fn lose_git_events(root: &Path) {
         let lost = notify::Event::new(notify::EventKind::Other).set_flag(notify::event::Flag::Rescan);
         live(root).git_jobs.send(super::GitJob::Event(Ok(lost))).expect("a live thread");
@@ -3528,6 +3564,20 @@ mod tests {
         Watcher::start(Arc::new(config), Arc::new(|_| {})).unwrap()
     }
 
+    /// As [`quiet_watcher`], with what it reports.
+    fn reporting_watcher(root: &Path) -> (Watcher, Receiver<Output>) {
+        let config = WalkConfig {
+            root: root.to_path_buf(),
+            include_hidden: true,
+            ignores: Vec::new(),
+            ignore_files: IgnoreFiles::All,
+        };
+        let (tx, rx) = channel();
+        let tx = Mutex::new(tx);
+        let sink: Sink = Arc::new(move |output| drop(lock(&tx).send(output)));
+        (Watcher::start(Arc::new(config), sink).unwrap(), rx)
+    }
+
     #[test]
     fn lost_events_force_rewatch_until_a_forced_walk_completes() {
         let t = tempfile::TempDir::new().unwrap();
@@ -3666,6 +3716,26 @@ mod tests {
     }
 
     fn read_rules_of(watcher: &Watcher, rel: &str, by_walk: bool) {
+        read_rules_telling(watcher, rel, watcher.shared.on_git(by_walk));
+    }
+
+    /// Reads the rules of the directory `rel`, as a walk does; the returned function records what was read.
+    fn read_as_slow_walk(watcher: &Watcher, rel: &str) -> impl FnOnce() + use<> {
+        let read = Arc::new(Mutex::new(None));
+        let slot = read.clone();
+        read_rules_telling(
+            watcher,
+            rel,
+            Arc::new(move |rel: &str, state, file| *lock(&slot) = Some((rel.to_string(), state, file))),
+        );
+        let on_git = watcher.shared.on_git(true);
+        move || {
+            let (rel, state, file) = lock(&read).take().expect("a `.git`");
+            on_git(&rel, state, file);
+        }
+    }
+
+    fn read_rules_telling(watcher: &Watcher, rel: &str, on_git: OnGit) {
         let shared = &watcher.shared;
         let config = WalkConfig {
             root: shared.root.clone(),
@@ -3674,11 +3744,11 @@ mod tests {
             ignore_files: IgnoreFiles::All,
         };
         let path = if rel.is_empty() { "x".to_string() } else { format!("{rel}/x") };
-        IgnoreRules::new(&config).telling(Some(shared.on_git(by_walk))).is_ignored(&path, false);
+        IgnoreRules::new(&config).telling(Some(on_git)).is_ignored(&path, false);
     }
 
     fn infos_of(watcher: &Watcher) -> Infos<'_> {
-        Infos { shared: &watcher.shared, backend: None, watched: Vec::new(), interrupted: false }
+        Infos { shared: &watcher.shared, backend: None, watched: Vec::new(), interrupted: false, edited: None }
     }
 
     /// An `info` that comes under the watches of the project is compared with the rules: the change before that was told
@@ -3747,6 +3817,70 @@ mod tests {
         watcher.begin_walk(IgnoreFiles::All);
         read_as_walk(&watcher, "wt");
         assert!(!infos.any_outdated());
+    }
+
+    /// A walk reads the `exclude` of two worktrees with a change in between, and records the older text after the `info` is
+    /// watched and compared.
+    #[test]
+    fn what_a_walk_records_late_is_compared() {
+        let t = tempfile::TempDir::new().unwrap();
+        let watcher = watcher_without_git_thread(t.path());
+        let main = t.path().join("main");
+        let exclude = add_worktree(&watcher, &main, "one");
+        add_worktree(&watcher, &main, "two");
+        let mut infos = infos_of(&watcher);
+        let record_two = read_as_slow_walk(&watcher, "two");
+        std::fs::write(&exclude, "*.ex\n").unwrap();
+        read_as_walk(&watcher, "one");
+        assert_eq!((infos.follow(), infos.watched.len()), (Ok(false), 1));
+        record_two();
+        // A walk that follows from an event serves it too.
+        infos.edited = Some(Instant::now());
+        assert_eq!(infos.follow(), Ok(false));
+        infos.edited = None;
+        assert_eq!(infos.follow(), Ok(true));
+        // Not again and again.
+        assert_eq!(infos.follow(), Ok(false));
+        watcher.begin_walk(IgnoreFiles::All);
+        read_as_walk(&watcher, "one");
+        read_as_walk(&watcher, "two");
+        assert_eq!(infos.follow(), Ok(false));
+        // Nothing is compared when a walk has found the same.
+        watcher.begin_walk(IgnoreFiles::All);
+        read_as_walk(&watcher, "one");
+        assert!(!lock(&watcher.shared.state).git_files_unchecked);
+    }
+
+    /// A walk reads the `exclude` of a new worktree, which then changes, and somebody else records the new text first: the
+    /// watcher thread, or another thread of the walk. What is on record is right, but the index is made of the old text.
+    #[test]
+    fn what_a_walk_records_after_another_text_has_a_walk_follow() {
+        for by_walk in [false, true] {
+            let t = tempfile::TempDir::new().unwrap();
+            let (root, git) = (t.path().join("p"), t.path().join("main/.git"));
+            std::fs::create_dir_all(root.join("wt")).unwrap();
+            std::fs::create_dir_all(git.join("info")).unwrap();
+            std::fs::write(git.join("HEAD"), "").unwrap();
+            std::fs::write(root.join("wt/.git"), format!("gitdir: {}\n", git.display())).unwrap();
+            // Nothing else asks for a walk: no event of the `exclude`, and none of what was created above.
+            hook::mute_git_events(&root, true);
+            let (watcher, outputs) = reporting_watcher(&root);
+            let (_, first) = watcher.begin_walk(IgnoreFiles::All);
+            while outputs.recv_timeout(Duration::from_millis(500)).is_ok() {}
+            watcher.shared.mark("wt", false);
+            let record = read_as_slow_walk(&watcher, "wt");
+            std::fs::write(git.join("info/exclude"), "*.ex\n").unwrap();
+            read_rules_of(&watcher, "wt", by_walk);
+            record();
+            watcher.walk_done(first);
+            assert_eq!(outputs.recv_timeout(Duration::from_secs(10)), Ok(Output::Rescan), "by a walk: {by_walk}");
+            // The next one finds what is on record.
+            let (_, second) = watcher.begin_walk(IgnoreFiles::All);
+            watcher.shared.mark("wt", false);
+            read_as_walk(&watcher, "wt");
+            watcher.walk_done(second);
+            assert!(outputs.recv_timeout(Duration::from_millis(500)).is_err(), "by a walk: {by_walk}");
+        }
     }
 
     /// The watcher thread reads the rules of a new worktree while a walk does, and the walk is the one that is first told.
