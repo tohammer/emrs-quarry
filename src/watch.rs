@@ -38,13 +38,24 @@
 //! is still under way for the old root (events in the old backend, translations in the watcher thread) carries the
 //! number of its backend and is dropped. Events that are handled before the walk begins are dropped too: the walk sees
 //! what they report, and a path missing then may be there when the root is watched, without another event. Only when
-//! they are about ignore files, which the walk may have looked at before, another walk follows it.
+//! they are about ignore files, which the walk may have looked at before, or about the root itself, another walk follows
+//! it.
 //!
 //! That look at the path is made on a thread of its own ([`Looks`]), since it can hang on a network file system. A
 //! look that is late or fails for another reason than "not there" changes nothing. Everything else that touches the
 //! disk, adding watches included, happens on the thread of a walk or on the watcher thread, which hold locks meanwhile;
 //! the service's handle, [`Watcher`], takes none of these. The disk of a link's target can be another one, see "Symbolic
 //! links".
+//!
+//! In [`Mode::Recursive`] an event that tells that the root was removed or renamed need not be news. FSEvents also reports
+//! what happened shortly before the watch (seen up to 10 ms), such as the removal of the root before this one, and a root
+//! can be renamed and renamed back. The watcher thread therefore looks at the path first ([`Shared::is_root_there`]). When
+//! it certainly leads to the watched directory by the same real path, the index stays, and a full rescan follows: there is
+//! no event of what changed while the root had another name, and the debouncer drops the events below a path that was
+//! removed. That is certain when device, inode number, creation time and canonical path are the same as just before the
+//! watch was added. Otherwise the service starts over: also when the file system tells no creation time or no canonical path, and
+//! when the same directory has another real path now (the root is a link, or the case of its name changed), since FSEvents
+//! goes by that path. While the look hangs, nothing is reported, and the service goes on answering.
 //!
 //! **Threads.** `notify` runs its backend thread and the debouncer's thread. The backend is created first, so
 //! that a failure to create it (inotify instance limit, too many open files) leaves no debouncer thread behind.
@@ -132,7 +143,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// The debouncing window.
 const DEBOUNCE: Duration = Duration::from_millis(100);
@@ -186,8 +197,8 @@ pub enum Output {
     Changes { backend: u64, changes: Vec<Change> },
     /// Start a full walk.
     Rescan,
-    /// The root directory was removed or renamed ([`Watcher::root_changed`] is true until the service has called
-    /// [`Watcher::renew`]).
+    /// The root directory was removed or renamed, and its path does not certainly lead to it as before ([`Watcher::root_changed`] is
+    /// true until the service has called [`Watcher::renew`]).
     RootLost,
     /// Watching has stopped for good; the message says why.
     Failed(String),
@@ -302,6 +313,8 @@ fn create_backend(_root: &Path, number: u64, tx: Sender<Msg>, slot: Slot) -> not
     }
     #[cfg(test)]
     let root = _root.to_path_buf();
+    #[cfg(test)]
+    hook::backend_created(&root, number, &slot, &tx);
     let handler = move |result| {
         #[cfg(test)]
         hook::reported(&root, &format!("backend {number}"), &result);
@@ -364,20 +377,45 @@ fn look_at(path: &Path) -> Found {
         Err(e) if matches!(e.kind(), NotFound | NotADirectory) => return Found::NoDir,
         Err(_) => return Found::Unknown,
     };
-    #[cfg(unix)]
-    let id = {
-        use std::os::unix::fs::MetadataExt;
-        (meta.dev(), meta.ino())
-    };
+    let id = id_of(&meta);
     #[cfg(test)]
     let id = if hook::has_same_identity(path) { (0, 1) } else { id };
-    // The creation time stands in for the file index, which the standard library does not offer.
-    #[cfg(not(unix))]
-    let id = {
-        let created = meta.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-        created.map_or((0, 0), |d| (d.as_secs(), u64::from(d.subsec_nanos())))
-    };
     Found::Dir(id)
+}
+
+#[cfg(unix)]
+fn id_of(meta: &std::fs::Metadata) -> DirId {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+/// The creation time stands in for the file index, which the standard library does not offer.
+#[cfg(not(unix))]
+fn id_of(meta: &std::fs::Metadata) -> DirId {
+    let created = meta.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    created.map_or((0, 0), |d| (d.as_secs(), u64::from(d.subsec_nanos())))
+}
+
+/// What a path certainly leads to: a directory, also when its inode number is used again, and by which real path, since
+/// the events of a recursive watch go by that.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RootPlace {
+    id: DirId,
+    created: SystemTime,
+    canonical: PathBuf,
+}
+
+impl RootPlace {
+    /// `None` if there is no directory at `path`, or none that can be looked at, and without a canonical path or a creation
+    /// time (some file systems have none, or say 1970).
+    fn of(path: &Path) -> Option<RootPlace> {
+        let meta = std::fs::metadata(path).ok().filter(|meta| meta.is_dir())?;
+        let created = meta.created().ok();
+        #[cfg(test)]
+        let created = hook::told_creation_time(path).unwrap_or(created);
+        let created = created.filter(|created| *created > SystemTime::UNIX_EPOCH)?;
+        Some(RootPlace { id: id_of(&meta), created, canonical: path.canonicalize().ok()? })
+    }
 }
 
 /// The identity of the directory at `path`; `None` if there is none, or none that can be looked at.
@@ -619,6 +657,8 @@ struct RootWatch {
     /// earlier root (events, their translation, changes) does not touch the current one.
     backend: u64,
     state: RootState,
+    /// What this backend watches, if that is certain; for [`Shared::is_root_there`], in [`Mode::Recursive`] only.
+    place: Option<RootPlace>,
     /// The first walk of this root has not begun. Until then the root need not be watched, whatever `state` says, and
     /// events tell nothing that the walk will not see.
     pending: bool,
@@ -776,11 +816,13 @@ impl Shared {
     /// there may have been nothing to canonicalize yet. When nothing is at the path the root is missing, which is no error,
     /// even if there is a directory again by now.
     fn watch_root(&self, st: &mut DirState, number: u64) -> Result<(), String> {
+        // Before the identity: a root that is replaced in between is another one for the event that tells of it.
+        let place = if self.mode == Mode::Recursive { RootPlace::of(&self.root) } else { None };
         let id = dir_id(&self.root);
         #[cfg(test)]
         hook::at(&self.root, hook::Point::RootForms);
         let Some((id, forms)) = id.zip(root_forms(&self.root)) else {
-            self.set_root(number, RootState::Missing);
+            self.set_root(number, RootState::Missing, None);
             return Ok(());
         };
         *lock(&self.roots) = forms;
@@ -788,7 +830,7 @@ impl Shared {
             Mode::PerDir => RecursiveMode::NonRecursive,
             Mode::Recursive => RecursiveMode::Recursive,
         };
-        self.set_root(number, RootState::Watched(id));
+        self.set_root(number, RootState::Watched(id), place);
         #[cfg(test)]
         hook::root_watch_step(&self.root);
         #[cfg(test)]
@@ -826,10 +868,11 @@ impl Shared {
     }
 
     /// Records what the backend `number` watches, unless the root was replaced since.
-    fn set_root(&self, number: u64, state: RootState) {
+    fn set_root(&self, number: u64, state: RootState, place: Option<RootPlace>) {
         let mut root = lock(&self.root_watch);
         if root.backend == number {
             root.state = state;
+            root.place = place;
         }
     }
 
@@ -850,6 +893,22 @@ impl Shared {
     /// The number of the current backend.
     fn backend_number(&self) -> u64 {
         lock(&self.root_watch).backend
+    }
+
+    /// Whether the root's path certainly leads to the directory that the backend with this number watches, by the same real
+    /// path, although the backend reported the root removed or renamed. The look can hang, so no lock is held.
+    fn is_root_there(&self, backend: u64) -> bool {
+        let watched = {
+            let root = lock(&self.root_watch);
+            let current = root.backend == backend && matches!(root.state, RootState::Watched(_));
+            root.place.clone().filter(|_| current)
+        };
+        if watched.is_none() {
+            return false;
+        }
+        #[cfg(test)]
+        hook::at(&self.root, hook::Point::RootEvent);
+        watched == RootPlace::of(&self.root)
     }
 
     /// The backend with this number reported the root removed or renamed; returns false if that is no news.
@@ -1426,7 +1485,7 @@ impl Watcher {
             roots: Mutex::new(vec![config.root.clone()]),
             mode,
             backend,
-            root_watch: Mutex::new(RootWatch { backend: 0, state: RootState::Missing, pending: true }),
+            root_watch: Mutex::new(RootWatch { backend: 0, state: RootState::Missing, place: None, pending: true }),
             state: Mutex::new(DirState::default()),
             ignore_files: Mutex::new(config.ignore_files),
             unfinished: Mutex::default(),
@@ -1563,7 +1622,7 @@ impl Watcher {
     /// ([`Preparation::watch_root`]). From now on nothing is watched, and what comes from the old root is dropped.
     pub fn renew(&self) {
         let mut root = lock(&self.shared.root_watch);
-        *root = RootWatch { backend: root.backend + 1, state: RootState::Missing, pending: true };
+        *root = RootWatch { backend: root.backend + 1, state: RootState::Missing, place: None, pending: true };
     }
 
     /// For the full walk that starts now.
@@ -2241,8 +2300,18 @@ fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
             }
             Msg::Removed { backend, mut paths } => {
                 let roots = lock(&shared.roots).clone();
-                let is_root = |paths: &[PathBuf]| paths.iter().any(|p| roots.contains(p));
-                let mut root_lost = is_root(&paths) && shared.root_lost(backend);
+                let (mut root_lost, mut root_there) = (false, false);
+                let mut note_root = |backend: u64, paths: &[PathBuf]| {
+                    if !paths.iter().any(|p| roots.contains(p)) {
+                        return;
+                    }
+                    if shared.is_root_there(backend) {
+                        root_there = true;
+                    } else {
+                        root_lost |= shared.root_lost(backend);
+                    }
+                };
+                note_root(backend, &paths);
                 let mut note_rules = |backend: u64, paths: &[PathBuf]| {
                     if backend != shared.backend_number() {
                         return;
@@ -2259,7 +2328,7 @@ fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
                 loop {
                     match rx.try_recv() {
                         Ok(Msg::Removed { backend, paths: more }) => {
-                            root_lost |= is_root(&more) && shared.root_lost(backend);
+                            note_root(backend, &more);
                             note_rules(backend, &more);
                             paths.extend(more);
                         }
@@ -2277,6 +2346,14 @@ fn run(shared: Arc<Shared>, config: Arc<WalkConfig>, rx: Receiver<Msg>) {
                     // The service starts over, so what happened below the root does not matter any more.
                     (shared.sink)(Output::RootLost);
                     continue;
+                }
+                if root_there {
+                    if settled.is_some() {
+                        shared.ask_walk(&mut rules, &mut gone);
+                    } else {
+                        // The walk may have chosen its ignore files while the root was away.
+                        (shared.sink)(Output::Rescan);
+                    }
                 }
                 let Some(number) = settled else { continue };
                 refresh_rules(&mut rules);
@@ -2675,7 +2752,7 @@ pub(crate) mod hook {
     use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Condvar, LazyLock, Mutex, Weak};
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime};
 
     /// Where the disk can stop answering.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2702,6 +2779,8 @@ pub(crate) mod hook {
         GitFile,
         /// Looking for the `info` directories that `.git` files lead to, to watch them.
         GitInfo,
+        /// The look at the root's path after an event told that the root was removed or renamed.
+        RootEvent,
     }
 
     #[derive(Default)]
@@ -2715,6 +2794,8 @@ pub(crate) mod hook {
     }
 
     type Step = Box<dyn FnOnce() + Send>;
+    /// Handles an event as if a backend had reported it.
+    type Report = Box<dyn Fn(notify::Event) + Send>;
     /// The time of the first one, and the last ones.
     type Notes = (Instant, VecDeque<String>);
 
@@ -2736,6 +2817,8 @@ pub(crate) mod hook {
     static MUTED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
     static WATCH_LIMITS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
     static NOTES: LazyLock<Mutex<HashMap<PathBuf, Notes>>> = LazyLock::new(Default::default);
+    static BACKENDS: LazyLock<Mutex<HashMap<PathBuf, Report>>> = LazyLock::new(Default::default);
+    static CREATION_TIMES: LazyLock<Mutex<HashMap<PathBuf, Option<SystemTime>>>> = LazyLock::new(Default::default);
     static WATCHERS: LazyLock<Mutex<HashMap<PathBuf, Weak<Shared>>>> = LazyLock::new(Default::default);
 
     /// Watcher set-up for `root` fails from now on.
@@ -2790,6 +2873,32 @@ pub(crate) mod hook {
 
     pub(super) fn has_same_identity(path: &Path) -> bool {
         SAME_IDENTITY.lock().unwrap().contains(path)
+    }
+
+    /// The file system tells this creation time of `root`, or none, from now on.
+    pub fn creation_time(root: &Path, created: Option<SystemTime>) {
+        CREATION_TIMES.lock().unwrap().insert(root.to_path_buf(), created);
+    }
+
+    /// What the file system is to tell instead of the real creation time.
+    pub(super) fn told_creation_time(path: &Path) -> Option<Option<SystemTime>> {
+        CREATION_TIMES.lock().unwrap().get(path).copied()
+    }
+
+    pub(super) fn backend_created(root: &Path, number: u64, slot: &super::Slot, tx: &super::Sender<super::Msg>) {
+        let (slot, tx) = (Arc::downgrade(slot), tx.clone());
+        let report = move |event| {
+            let slot = slot.upgrade().expect("a live watcher");
+            super::deliver(&slot, number, &tx, Ok(event));
+        };
+        BACKENDS.lock().unwrap().insert(root.to_path_buf(), Box::new(report));
+    }
+
+    /// The current backend of `root` reports an event of `kind` at the root's path, as FSEvents does for what happened
+    /// there shortly before the watch.
+    pub fn report_root(root: &Path, kind: notify::EventKind) {
+        let event = notify::Event::new(kind).add_path(root.to_path_buf());
+        BACKENDS.lock().unwrap().get(root).expect("a backend")(event);
     }
 
     /// Whoever comes to `point` with the disk of `root` hangs from now on, as on a file system whose server does not

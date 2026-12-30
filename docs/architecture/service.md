@@ -278,7 +278,7 @@ replies; before it lists anything, its task has a new `notify` backend watch
 the new root. Until then, as before the first walk of an instance, the root
 is pending: `:watching` is nil, requests do not look at the path, and events
 are dropped, because the walk will see what they report (after one about an
-ignore file or a `.git`, another walk follows). While there is no
+ignore file, a `.git` or the root itself, another walk follows). While there is no
 directory at the path, nothing is watched and `:watching` is nil. The `stat` is
 made by a thread of its own, one at a time, because it hangs when the
 file system does not answer (a network one whose server is gone). A
@@ -289,6 +289,21 @@ errors, such as those of a lost server or of a directory above that
 cannot be searched, leave the index as it is. The
 backends are numbered, and events and changes that come from an earlier
 one are dropped (ADRs 0028, 0030).
+
+On macOS an event that tells that the root is gone need not be news: FSEvents
+also reports what happened up to about 10 ms before the watch (measured on a
+quiet Mac, 2026-12-30), such as the removal of the root before this one. With
+a recursive watch `quarry-watch` therefore looks at the path first. When it
+certainly leads to the watched directory by the same real path (device, inode
+number, creation time and canonical path are as they were), the index stays
+and a full rescan follows, because changes made while the root was renamed
+away make no event. Otherwise it reports `RootLost` as above. That includes a
+file system without creation times, where it is not certain, and the same
+directory under another real path (the root is a link, or only the case of
+its name changed): FSEvents goes by the real path, so the old watch would
+report nothing more. When the look hangs, `quarry-watch` hangs with it, as at
+any other path, and the service goes on answering from its index. Such late
+events about an ignore file or a `.git` cost one more walk, nothing else.
 
 When the inotify limit is reached, the backend fails, or the first walk of a
 root fails before it has the root watched (a panic, or no thread for it),

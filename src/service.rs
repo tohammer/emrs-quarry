@@ -1626,9 +1626,12 @@ mod tests {
         std::fs::create_dir(r.join("dir.skip")).unwrap();
         write(r, "dir.skip/inner");
         std::fs::create_dir(r.join(".newhidden")).unwrap();
-        // Events are handled in order: once the marker is in, the ignored paths have been handled.
+        // Events are handled in order: once the marker is in, the ignored paths have been handled. FSEvents can swap changes
+        // made close together, but not with the second marker, made after the event of the first.
         write(r, "src/marker");
         wait_paths(&mut host, &["src/main.rs", "src/marker"]);
+        write(r, "src/marker2");
+        wait_paths(&mut host, &["src/main.rs", "src/marker", "src/marker2"]);
         assert_eq!(watched(r), watched_with(&["", "lib", "src"], &[".git/info"]));
     }
 
@@ -1641,32 +1644,32 @@ mod tests {
         std::fs::write(r.join(".git/info/exclude"), "").unwrap();
         let mut host = started(r);
         assert_eq!(view_paths(&mut host), set(&[".gitignore", "a.zz", "b.txt", "c.txt"]));
+        let walks = walks_at_start(&mut host);
 
         std::fs::write(r.join(".gitignore"), "*.zz\n").unwrap();
-        assert_eq!(indexed_files(&mut host), 3);
-        assert_eq!(view_paths(&mut host), set(&[".gitignore", "b.txt", "c.txt"]));
-        assert_eq!(status(&mut host).walks, 2);
+        wait_paths(&mut host, &[".gitignore", "b.txt", "c.txt"]);
+        assert_eq!(status(&mut host).walks, walks + 1);
         // Incremental changes follow the new rules.
         write(r, "new.zz");
         write(r, "new.txt");
         wait_paths(&mut host, &[".gitignore", "b.txt", "c.txt", "new.txt"]);
 
         std::fs::write(r.join(".git/info/exclude"), "b.txt\n").unwrap();
-        assert_eq!(indexed_files(&mut host), 3);
-        assert_eq!(view_paths(&mut host), set(&[".gitignore", "c.txt", "new.txt"]));
+        wait_paths(&mut host, &[".gitignore", "c.txt", "new.txt"]);
+        assert_eq!(status(&mut host).walks, walks + 2);
 
         // Removing the rule brings the files back.
         std::fs::remove_file(r.join(".gitignore")).unwrap();
-        assert_eq!(indexed_files(&mut host), 4);
-        assert_eq!(view_paths(&mut host), set(&["a.zz", "new.zz", "c.txt", "new.txt"]));
-        assert_eq!(status(&mut host).walks, 4);
+        wait_paths(&mut host, &["a.zz", "new.zz", "c.txt", "new.txt"]);
+        assert_eq!(status(&mut host).walks, walks + 3);
 
         // A directory that a new rule ignores loses its watch when the rescan's index becomes current.
         write(r, "gen/out");
         wait_paths(&mut host, &["a.zz", "new.zz", "c.txt", "new.txt", "gen/out"]);
         assert!(watched(r).contains("gen"));
         std::fs::write(r.join(".gitignore"), "gen/\n").unwrap();
-        assert_eq!(indexed_files(&mut host), 5);
+        wait_paths(&mut host, &[".gitignore", "a.zz", "new.zz", "c.txt", "new.txt"]);
+        assert_eq!(status(&mut host).walks, walks + 4);
         eventually("the ignored directory's watch is dropped", || watched(r) == watched_with(&[""], &[".git/info"]));
     }
 
@@ -2806,6 +2809,7 @@ mod tests {
         let two = link_worktree(&t.path().join("main2"), &t.path().join("next"));
         std::fs::write(two.join("exclude"), "*.ex\n").unwrap();
         let mut host = started(&r);
+        let walks = walks_at_start(&mut host);
         wait_watched_infos(&r, &[&one], "at first");
         std::fs::rename(r.join("sub"), t.path().join("away")).unwrap();
         wait_paths(&mut host, &[]);
@@ -2813,7 +2817,7 @@ mod tests {
         std::fs::rename(t.path().join("next"), r.join("sub")).unwrap();
         wait_paths(&mut host, &["sub/.git"]);
         wait_watched_infos(&r, &[&two], "another one");
-        assert_eq!(status(&mut host).walks, 1);
+        assert_eq!(status(&mut host).walks, walks);
     }
 
     /// Waits until what happened before is likely to have been handled, whatever is put off included.
@@ -2887,6 +2891,7 @@ mod tests {
             std::fs::write(r.join(".gitignore"), "build/\n").unwrap();
             write(r, "sub/.gitignore");
             let mut host = started_in_mode(r, recursive);
+            walks_at_start(&mut host);
             let what = |step: &str| format!("{step}, recursive {recursive}");
             assert_walks(&mut host, 1, &what("removed"), || std::fs::remove_file(r.join("sub/.gitignore")).unwrap());
             std::fs::write(r.join("new"), "*.zz\nbuild/\n").unwrap();
@@ -3819,6 +3824,165 @@ mod tests {
         assert_new_root(&mut host, &r, &[""], "replaced twice");
     }
 
+    /// What a backend can report when the root was removed or renamed.
+    fn root_gone_events() -> [notify::EventKind; 2] {
+        use notify::event::{EventKind, ModifyKind, RemoveKind, RenameMode};
+        [EventKind::Remove(RemoveKind::Folder), EventKind::Modify(ModifyKind::Name(RenameMode::Any))]
+    }
+
+    /// FSEvents tells of what happened at the root's path shortly before the watch too, such as the removal of the root
+    /// before. The root is still there then, so the index stays, and a walk finds what events may not tell.
+    #[test]
+    fn watch_root_reported_gone_but_still_there() {
+        for kind in root_gone_events() {
+            let (_t, r) = project(&["a", "d/b"]);
+            watch_hook::recursive(&r);
+            let probe = hook::install(&r);
+            let mut host = started(&r);
+            let (walks, reached) = (walks_at_start(&mut host), probe.reached());
+            probe.hold();
+            watch_hook::report_root(&r, kind);
+            eventually(&format!("{kind:?}: a walk"), || {
+                assert!(view_paths(&mut host).is_superset(&set(&["a", "d/b"])), "{kind:?}: {}", facts(&mut host));
+                probe.reached() > reached
+            });
+            write(&r, "d/new");
+            probe.release();
+            eventually(&format!("{kind:?}: the new file and the end of the walk"), || {
+                let paths = view_paths(&mut host);
+                assert!(paths.is_superset(&set(&["a", "d/b"])), "{kind:?}: {}", facts(&mut host));
+                paths.contains("d/new") && status(&mut host).walks == walks + 1
+            });
+            assert!(!host.logs().iter().any(|l| l.contains("starting over")), "{kind:?}: {:?}", host.logs());
+            assert_new_root(&mut host, &r, &["", "d"], &format!("{kind:?}"));
+        }
+    }
+
+    /// The same on a file system that tells no creation time: whether it is the same directory is not certain, so the
+    /// service starts over.
+    #[test]
+    fn watch_root_reported_gone_without_creation_time() {
+        for kind in root_gone_events() {
+            let (_t, r) = project(&["a", "d/b"]);
+            watch_hook::recursive(&r);
+            watch_hook::creation_time(&r, None);
+            let mut host = started(&r);
+            walks_at_start(&mut host);
+            watch_hook::report_root(&r, kind);
+            wait_changed(&mut host, 0, 2);
+            assert_new_root(&mut host, &r, &["", "d"], &format!("{kind:?}"));
+        }
+    }
+
+    /// The same when another directory has the inode number of the watched one: its creation time tells.
+    #[test]
+    fn watch_root_reported_gone_with_another_creation_time() {
+        for kind in root_gone_events() {
+            let (_t, r) = project(&["a", "d/b"]);
+            watch_hook::recursive(&r);
+            let mut host = started(&r);
+            walks_at_start(&mut host);
+            watch_hook::creation_time(&r, Some(std::time::UNIX_EPOCH + Duration::from_secs(1)));
+            watch_hook::report_root(&r, kind);
+            wait_changed(&mut host, 0, 2);
+            assert_new_root(&mut host, &r, &["", "d"], &format!("{kind:?}"));
+        }
+    }
+
+    /// An event tells that the root is gone after the first walk has chosen its ignore files, and before it begins: the
+    /// root may have been away then, so another walk follows.
+    #[test]
+    fn hang_with_a_root_reported_gone_before_the_first_walk() {
+        for kind in root_gone_events() {
+            let (_t, r) = project(&["a", "d/b"]);
+            watch_hook::recursive(&r);
+            let probe = hook::install(&r);
+            watch_hook::hang(&r, Point::Begin);
+            let mut host = Host::<IndexService>::start(args(&r));
+            watch_hook::wait_hung(&r, Point::Begin);
+            watch_hook::report_root(&r, kind);
+            assert!(probe.wait_walks_again(1), "{kind:?}: no other walk is asked for");
+            watch_hook::answer(&r, Point::Begin);
+            eventually(&format!("{kind:?}: two walks"), || status(&mut host).walks == 2);
+            assert_new_root(&mut host, &r, &["", "d"], &format!("{kind:?}"));
+        }
+    }
+
+    /// Runs `change`, after which the watched directory is at the path `root` by another real path, and checks that a file
+    /// created after the walk that follows is found by its event.
+    fn assert_root_followed(host: &mut Host<IndexService>, root: &Path, what: &str, change: impl FnOnce()) {
+        let walks = walks_at_start(host);
+        change();
+        eventually(&format!("{what}: a walk"), || {
+            let st = status(host);
+            st.walks > walks && !st.indexing && st.watching
+        });
+        wait_paths(host, &["a", "d/b"]);
+        // What the walk itself could still see is over.
+        settle(host);
+        write(root, "d/new");
+        wait_paths(host, &["a", "d/b", "d/new"]);
+        assert_new_root(host, root, &["", "d"], what);
+    }
+
+    /// The root is a link, and the directory that it leads to gets another name. The link is made to lead there before the
+    /// watcher looks at the root, either before or after the renaming.
+    #[cfg(unix)]
+    #[test]
+    fn watch_root_link_to_a_renamed_directory() {
+        use std::os::unix::fs::symlink;
+        for (recursive, link_first) in [(false, false), (false, true), (true, false), (true, true)] {
+            let t = tree(&["one/a", "one/d/b"]);
+            let link = t.path().join("current");
+            symlink("one", &link).unwrap();
+            let mut host = started_in_mode(&link, recursive);
+            assert_root_followed(&mut host, &link, &format!("recursive {recursive}, link first {link_first}"), || {
+                let point_link = || {
+                    std::fs::remove_file(&link).unwrap();
+                    symlink("two", &link).unwrap();
+                };
+                if link_first {
+                    point_link();
+                }
+                watch_hook::hang(&link, Point::RootEvent);
+                rename(t.path(), "one", "two");
+                if recursive || cfg!(not(target_os = "linux")) {
+                    watch_hook::wait_hung(&link, Point::RootEvent);
+                }
+                if !link_first {
+                    point_link();
+                }
+                watch_hook::answer(&link, Point::RootEvent);
+            });
+        }
+    }
+
+    /// Only the case of the root's name changes, where the file system ignores that: the path leads to the same directory,
+    /// but events have the new name.
+    #[test]
+    fn watch_root_renamed_to_another_case() {
+        let (t, r) = project(&["a", "d/b"]);
+        if !t.path().join("up/P").exists() {
+            return;
+        }
+        let mut host = started(&r);
+        assert_root_followed(&mut host, &r, "another case", || rename(t.path(), "up/p", "up/P"));
+    }
+
+    /// The root is renamed, changed under its other name, of which there is no event, and renamed back.
+    #[test]
+    fn watch_root_renamed_and_back() {
+        let (t, r) = project(&["a", "d/b"]);
+        let mut host = started(&r);
+        for i in 0..5 {
+            let away = t.path().join("up/away");
+            std::fs::rename(&r, &away).unwrap();
+            write(&away, &format!("d/new{i}"));
+            std::fs::rename(&away, &r).unwrap();
+            assert_new_root(&mut host, &r, &["", "d"], &format!("round {i}"));
+        }
+    }
+
     /// The new root is gone when it is to be watched, and there again right after: watching does not end.
     #[test]
     fn watch_root_gone_for_a_moment_when_it_is_watched() {
@@ -4108,6 +4272,35 @@ mod tests {
         assert_eq!(host.finish_stream::<usize>(rescan).items, vec![1]);
         assert_eq!(view_paths(&mut host), set(&["x4"]));
         assert_new_root(&mut host, &r, &[""], "answers again");
+    }
+
+    /// The disk hangs when the watcher looks whether the root is still there that an event told is gone: the index
+    /// answers, and the instance can be stopped.
+    #[test]
+    fn hang_of_the_look_at_a_root_reported_gone() {
+        for stop in [false, true] {
+            let (_t, r) = project(&["a", "d/b"]);
+            watch_hook::recursive(&r);
+            let mut host = started(&r);
+            let walks = walks_at_start(&mut host);
+            watch_hook::hang(&r, Point::RootEvent);
+            watch_hook::report_root(&r, root_gone_events()[0]);
+            watch_hook::wait_hung(&r, Point::RootEvent);
+            assert_answers(&mut host, &["a", "d/b"]);
+            let st = status(&mut host);
+            assert_eq!((st.walks, st.indexing, st.watching), (walks, false, true));
+            write(&r, "d/new");
+            if stop {
+                assert_eq!(host.stop(), InstanceState::Stopped);
+                watch_hook::answer(&r, Point::RootEvent);
+                eventually("the watcher is gone", || watch_hook::watched(&r).is_none());
+            } else {
+                watch_hook::answer(&r, Point::RootEvent);
+                wait_paths(&mut host, &["a", "d/b", "d/new"]);
+                assert_new_root(&mut host, &r, &["", "d"], "answers again");
+                assert!(!host.logs().iter().any(|l| l.contains("starting over")), "{:?}", host.logs());
+            }
+        }
     }
 
     /// Changes of the old tree that are handled while the watching of the new one is set up do not reach the new
