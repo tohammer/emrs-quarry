@@ -79,8 +79,8 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "emrs"
-version = "0.3.1"
-source = "git+https://github.com/tohammer/emrs.git?rev=9b104e0c441c64c6e5812fae209f776653653fad#9b104e0c441c64c6e5812fae209f776653653fad"
+version = "0.5.0-snapshot"
+source = "git+https://github.com/tohammer/emrs.git?rev=84f0cc8e5679121a49847ee512c546db06cc9306#84f0cc8e5679121a49847ee512c546db06cc9306"
 dependencies = [
  "libc",
  "serde",
@@ -452,7 +452,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn 3.0.6",
+ "syn 2.0.119",
 ]
 
 [[package]]
