@@ -18,6 +18,7 @@ use fuser::{
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 use std::os::unix::process::{CommandExt, parent_id};
 use std::path::{Path, PathBuf};
@@ -54,7 +55,7 @@ impl Disk {
     pub fn mount() -> Option<Disk> {
         let problem = match missing() {
             Some(missing) => missing,
-            None => match Disk::try_mount() {
+            None => match Disk::try_mount(TempDir::new().unwrap()) {
                 Ok(disk) => return Some(disk),
                 Err(problem) => problem,
             },
@@ -69,8 +70,8 @@ impl Disk {
         None
     }
 
-    fn try_mount() -> Result<Disk, String> {
-        let dir = TempDir::new().unwrap();
+    /// Mounts it in `dir`.
+    fn try_mount(dir: TempDir) -> Result<Disk, String> {
         for name in ["disk", "behind"] {
             std::fs::create_dir(dir.path().join(name)).unwrap();
         }
@@ -187,8 +188,28 @@ fn missing() -> Option<String> {
 }
 
 fn is_mounted(path: &Path) -> bool {
-    let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap();
-    mounts.lines().any(|line| line.split(' ').nth(1).is_some_and(|at| Path::new(at) == path))
+    // As the kernel writes it there.
+    let mut escaped = Vec::new();
+    for &byte in path.as_os_str().as_bytes() {
+        match byte {
+            b' ' | b'\t' | b'\n' | b'\\' => escaped.extend(format!("\\{byte:03o}").bytes()),
+            _ => escaped.push(byte),
+        }
+    }
+    let mounts = std::fs::read("/proc/self/mounts").unwrap();
+    mounts.split(|&b| b == b'\n').any(|line| line.split(|&b| b == b' ').nth(1) == Some(&escaped[..]))
+}
+
+/// Such a path is found among the mounts.
+#[test]
+fn hanging_disk_at_an_unusual_path() {
+    let Some(disk) = Disk::mount() else { return };
+    let dir = tempfile::Builder::new().prefix("a b\tc\\d\ne").tempdir().unwrap();
+    let unusual = Disk::try_mount(dir).unwrap();
+    let (path, other) = (unusual.path(), disk.path());
+    assert!(is_mounted(&path) && is_mounted(&other));
+    drop(unusual);
+    assert!(!is_mounted(&path) && is_mounted(&other));
 }
 
 /// Unmounts also while somebody uses the disk. It does not ask the disk for anything.

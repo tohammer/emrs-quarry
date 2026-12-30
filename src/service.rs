@@ -1398,6 +1398,10 @@ mod tests {
         }
         let mut host = started(t.path());
         let st = status(&mut host);
+        if cfg!(not(target_os = "linux")) {
+            // So that it can be deleted.
+            std::fs::set_permissions(t.path().join("locked"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         assert_eq!((st.files, st.skipped), (1, 1));
         let warnings: Vec<String> = host.logs().into_iter().filter(|l| l.starts_with("[warn]")).collect();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -2262,7 +2266,8 @@ mod tests {
         while view_paths(host).contains(path) != listed {
             if Instant::now() > deadline {
                 let (st, logs) = (status(host), host.logs());
-                panic!("timed out waiting for {what}: {path} listed: {listed}; {st:?}, {logs:?}");
+                let infos = watch_hook::watched_infos(Path::new(&st.root));
+                panic!("timed out waiting for {what}: {path} listed: {listed}; {st:?}, watched {infos:?}, {logs:?}");
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -2712,30 +2717,35 @@ mod tests {
         wait_paths(&mut host, &["keep", "wt/.git"]);
     }
 
-    /// Starts an instance on a project with the linked worktrees `one` and `two` of different repositories. The second
-    /// `exclude` can also be written at the returned path, a hard link, of which there is no event.
-    #[cfg(target_os = "linux")]
-    fn started_with_a_silent_exclude() -> (TempDir, PathBuf, Host<IndexService>, PathBuf) {
+    /// Starts an instance on a project with the linked worktrees `one` and `two` of different repositories. The `exclude` of
+    /// the second one has changed since, but its event was lost.
+    fn started_with_a_silent_exclude() -> (TempDir, PathBuf, Host<IndexService>) {
         let (t, r) = project(&["one/a.ex", "two/b.ex"]);
         let one = link_worktree(&t.path().join("main1"), &r.join("one"));
         let two = link_worktree(&t.path().join("main2"), &r.join("two"));
         std::fs::write(two.join("exclude"), "").unwrap();
-        let silent = t.path().join("silent");
-        std::fs::hard_link(two.join("exclude"), &silent).unwrap();
+        watch_hook::mute_git_events(&r, true);
         let mut host = started(&r);
         wait_watched_infos(&r, &[&one, &two], "at first");
-        std::fs::write(&silent, "*.ex\n").unwrap();
+        // After the comparison that follows from the new watches.
+        std::thread::sleep(Duration::from_millis(500));
+        let walks = status(&mut host).walks;
+        if cfg!(target_os = "linux") {
+            // FSEvents can tell of what was there before.
+            assert_eq!(walks, 1);
+        }
+        std::fs::write(two.join("exclude"), "*.ex\n").unwrap();
         std::thread::sleep(Duration::from_millis(500));
         assert!(view_paths(&mut host).contains("two/b.ex"));
-        assert_eq!(status(&mut host).walks, 1);
-        (t, r, host, silent)
+        assert_eq!(status(&mut host).walks, walks);
+        watch_hook::mute_git_events(&r, false);
+        (t, r, host)
     }
 
     /// Lost events of the backend for the `info` directories: they are watched again and compared with the rules.
-    #[cfg(target_os = "linux")]
     #[test]
     fn watch_exclude_after_lost_events() {
-        let (t, r, mut host, _) = started_with_a_silent_exclude();
+        let (t, r, mut host) = started_with_a_silent_exclude();
         watch_hook::lose_git_events(&r);
         wait_listed(&mut host, "two/b.ex", false, "lost events");
         let two = t.path().join("main2/.git/info");
@@ -2743,22 +2753,20 @@ mod tests {
     }
 
     /// As [`assert_exclude_followed`], when the rule is there already.
-    #[cfg(target_os = "linux")]
     fn assert_exclude_followed_from_hidden(host: &mut Host<IndexService>, info: &Path, path: &str, what: &str) {
         std::fs::remove_file(info.join("exclude")).unwrap();
         assert_exclude_followed(host, info, path, what);
     }
 
     /// On macOS the end of one watch interrupts the others, so they are compared with the rules then.
-    #[cfg(target_os = "linux")]
     #[test]
     fn watch_exclude_when_another_watch_ends() {
-        let (t, r, mut host, _) = started_with_a_silent_exclude();
+        let (t, r, mut host) = started_with_a_silent_exclude();
         // No walk follows from this.
         std::fs::rename(r.join("one"), t.path().join("one")).unwrap();
         wait_listed(&mut host, "two/b.ex", false, "another watch ended");
         // The `info` itself goes.
-        let (t, r, mut host, _) = started_with_a_silent_exclude();
+        let (t, r, mut host) = started_with_a_silent_exclude();
         std::fs::remove_dir_all(t.path().join("main1/.git/info")).unwrap();
         wait_listed(&mut host, "two/b.ex", false, "another info is gone");
         drop((r, host));

@@ -84,8 +84,10 @@ set to any non-empty value it fails instead. CI sets it.
 QUARRY_TEST_REQUIRE_FUSE=1 cargo test hanging_disk
 ```
 
-Such a test unmounts its disk however it ends. Should `/proc/mounts` show a
-`quarry-test` all the same, `fusermount3 -u -z <path>` removes it.
+The disk is unmounted when such a test ends, fails, or is stopped or killed.
+Only when the process that serves it is killed as well (`SIGKILL`) does it stay:
+`/proc/mounts` then shows a `quarry-test`, and `fusermount3 -u -z <path>` removes
+it.
 
 Some tests need packages, found through `QUARRY_TEST_LOAD_PATH`, a
 colon-separated list of directories added to `load-path`:
