@@ -1468,10 +1468,30 @@ mod tests {
                     r += removed;
                 }
                 Some(_) => {}
-                None => panic!(":changed events add up to ({a}, {r}), want ({added}, {removed})"),
+                None => {
+                    panic!(":changed events add up to ({a}, {r}), want ({added}, {removed}); {}", facts(host))
+                }
             }
             assert!(a <= added && r <= removed, ":changed events add up to ({a}, {r}), want ({added}, {removed})");
         }
+    }
+
+    /// For the message of a failure: how the instance and its watcher are, and what was reported.
+    fn facts(host: &mut Host<IndexService>) -> String {
+        let (st, logs) = (status(host), host.logs());
+        format!("{st:?}, {logs:?}, {}", watch_hook::facts(Path::new(&st.root)))
+    }
+
+    /// The walks when the watching has begun. FSEvents occasionally tells of changes from shortly before it too, and one of
+    /// an ignore file or a `.git` has another walk follow; on macOS that is waited for.
+    fn walks_at_start(host: &mut Host<IndexService>) -> u64 {
+        if cfg!(target_os = "macos") {
+            std::thread::sleep(Duration::from_millis(500));
+            wait_idle(host);
+            return status(host).walks;
+        }
+        assert_eq!(status(host).walks, 1);
+        1
     }
 
     /// The directories that the watcher knows.
@@ -2014,7 +2034,7 @@ mod tests {
             if got == want {
                 return;
             }
-            assert!(Instant::now() < deadline, "{what}: got {got:?}, want {want:?}");
+            assert!(Instant::now() < deadline, "{what}: got {got:?}, want {want:?}; {}", facts(host));
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -2264,11 +2284,11 @@ mod tests {
     fn wait_listed(host: &mut Host<IndexService>, path: &str, listed: bool, what: &str) {
         let deadline = Instant::now() + WAIT;
         while view_paths(host).contains(path) != listed {
-            if Instant::now() > deadline {
-                let (st, logs) = (status(host), host.logs());
-                let infos = watch_hook::watched_infos(Path::new(&st.root));
-                panic!("timed out waiting for {what}: {path} listed: {listed}; {st:?}, watched {infos:?}, {logs:?}");
-            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}: {path} listed: {listed}; {}",
+                facts(host)
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -2514,6 +2534,7 @@ mod tests {
             let mut host = started(&r);
             watch_hook::wait_hung(&r, Point::GitInfo);
             assert_eq!(view_paths(&mut host).contains("a.ex"), !hidden);
+            let before = walks_at_start(&mut host);
             match hidden {
                 true => std::fs::remove_file(info.join("exclude")).unwrap(),
                 false => std::fs::write(info.join("exclude"), "*.ex\n").unwrap(),
@@ -2523,7 +2544,11 @@ mod tests {
             // An `exclude` that did not change starts no walk.
             wait_idle(&mut host);
             std::thread::sleep(Duration::from_millis(500));
-            assert_eq!(status(&mut host).walks, 2, "{text:?}");
+            let walks = status(&mut host).walks - before;
+            // FSEvents occasionally tells of the change too, although it was before the watch, and a walk follows from any
+            // event about an `exclude`.
+            let most = if cfg!(target_os = "macos") { 2 } else { 1 };
+            assert!((1..=most).contains(&walks), "{text:?}: {walks} walks followed; {}", facts(&mut host));
         }
     }
 
@@ -3029,6 +3054,8 @@ mod tests {
         let o = outside.path();
         std::os::unix::fs::symlink("ignored/target", r.join("skewed")).unwrap();
         let mut host = started_with_links(r, o, &[("listed", "there"), ("dangling", "later")]);
+        // A walk can take up changes, which are in the number of its `:indexed` then and in no `:changed`.
+        let walks = walks_at_start(&mut host);
         std::os::unix::fs::symlink("dangling", r.join("chain")).unwrap();
         assert_eq!(view_paths(&mut host), set(&[".gitignore", "keep", "listed", "skewed"]));
         // The new link is handled before the targets change.
@@ -3056,7 +3083,7 @@ mod tests {
         assert!(!view_paths(&mut host).contains("skewed"), "in an ignored directory");
         // Reported as any other change: the marker, there, later and its chain four times, the ignored target.
         wait_changed(&mut host, 1 + 4, 1 + 2 + 1);
-        assert_eq!(status(&mut host).walks, 1);
+        assert_eq!(status(&mut host).walks, walks);
     }
 
     /// Links to targets outside that are created, moved in, replaced and removed while the project is watched.
@@ -3809,6 +3836,51 @@ mod tests {
         eventually("the root is watched", || status(&mut host).watching);
         write(&r, "x");
         assert_new_root(&mut host, &r, &[""], "replaced twice");
+    }
+
+    /// A project whose path leads over a symbolic link, watched as on macOS, where the events have the canonical path. Its
+    /// root was renamed, and the watching of the next one hangs at its beginning.
+    #[cfg(unix)]
+    fn next_root_awaited() -> (TempDir, PathBuf, Host<IndexService>) {
+        let (t, _) = project(&["a"]);
+        std::os::unix::fs::symlink("up", t.path().join("link")).unwrap();
+        let r = t.path().join("link/p");
+        watch_hook::recursive(&r);
+        let host = started(&r);
+        watch_hook::hang(&r, Point::NewRoot);
+        std::fs::rename(&r, t.path().join("old")).unwrap();
+        watch_hook::wait_hung(&r, Point::NewRoot);
+        (t, r, host)
+    }
+
+    /// The new root appears just before the watcher looks for it: it is watched, and its events are recognized.
+    #[cfg(unix)]
+    #[test]
+    fn watch_root_that_appears_when_it_is_looked_for() {
+        let (_t, r, mut host) = next_root_awaited();
+        write(&r, "x");
+        watch_hook::answer(&r, Point::NewRoot);
+        assert_new_root(&mut host, &r, &[""], "appeared");
+    }
+
+    /// The new root is gone when its canonical path is looked for, and there again when the watch is added, with the
+    /// same identity.
+    #[cfg(unix)]
+    #[test]
+    fn watch_root_gone_for_a_moment_when_it_is_looked_at() {
+        let (_t, r, mut host) = next_root_awaited();
+        watch_hook::same_identity(&r);
+        std::fs::create_dir(&r).unwrap();
+        watch_hook::hang(&r, Point::RootForms);
+        watch_hook::answer(&r, Point::NewRoot);
+        watch_hook::wait_hung(&r, Point::RootForms);
+        std::fs::remove_dir(&r).unwrap();
+        let back = r.clone();
+        watch_hook::around_root_watch(&r, move || drop(std::fs::create_dir(&back)), || {});
+        watch_hook::answer(&r, Point::RootForms);
+        wait_idle(&mut host);
+        write(&r, "x");
+        assert_new_root(&mut host, &r, &[""], "gone for a moment");
     }
 
     /// The file system of the root does not answer: requests are answered from the index, and what happened to the

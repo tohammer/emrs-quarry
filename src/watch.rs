@@ -300,7 +300,13 @@ fn create_backend(_root: &Path, number: u64, tx: Sender<Msg>, slot: Slot) -> not
     if hook::backend_fails(_root) {
         return Err(notify::Error::generic("simulated backend failure"));
     }
-    let handler = move |result| deliver(&slot, number, &tx, result);
+    #[cfg(test)]
+    let root = _root.to_path_buf();
+    let handler = move |result| {
+        #[cfg(test)]
+        hook::reported(&root, &format!("backend {number}"), &result);
+        deliver(&slot, number, &tx, result);
+    };
     RecommendedWatcher::new(handler, notify::Config::default())
 }
 
@@ -680,11 +686,16 @@ struct Shared {
     sink: Sink,
 }
 
-/// `root` as configured and, if different, canonicalized.
-fn root_forms(root: &Path) -> Vec<PathBuf> {
+/// `root` as configured and, if different, canonicalized; `None` if nothing is there.
+fn root_forms(root: &Path) -> Option<Vec<PathBuf>> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
     let mut roots = vec![root.to_path_buf()];
-    roots.extend(root.canonicalize().ok().filter(|canonical| canonical != root));
-    roots
+    match root.canonicalize() {
+        Ok(canonical) if canonical != root => roots.push(canonical),
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => return None,
+        Ok(_) | Err(_) => {}
+    }
+    Some(roots)
 }
 
 /// Root-relative, `/`-separated form of `path` under one of `roots`.
@@ -761,13 +772,18 @@ impl Shared {
     /// Watches the root for the backend `number` and records what is watched. The identity is taken before the watch
     /// is added: a root replaced in between then counts as changed at the next look instead of never. It is also
     /// recorded before that, since a removal can be reported as soon as there is a watch, and must find a watched root
-    /// then. When nothing is at the path the root is missing, which is no error, even if there is a directory again by
-    /// now.
+    /// then. So are the forms of its path, by which its events are recognized, looked at after the identity: before that
+    /// there may have been nothing to canonicalize yet. When nothing is at the path the root is missing, which is no error,
+    /// even if there is a directory again by now.
     fn watch_root(&self, st: &mut DirState, number: u64) -> Result<(), String> {
-        let Some(id) = dir_id(&self.root) else {
+        let id = dir_id(&self.root);
+        #[cfg(test)]
+        hook::at(&self.root, hook::Point::RootForms);
+        let Some((id, forms)) = id.zip(root_forms(&self.root)) else {
             self.set_root(number, RootState::Missing);
             return Ok(());
         };
+        *lock(&self.roots) = forms;
         let recursive = match self.mode {
             Mode::PerDir => RecursiveMode::NonRecursive,
             Mode::Recursive => RecursiveMode::Recursive,
@@ -777,7 +793,12 @@ impl Shared {
         hook::root_watch_step(&self.root);
         #[cfg(test)]
         hook::at(&self.root, hook::Point::AddWatch);
-        let result = lock(&self.backend).as_mut().map_or(Ok(()), |watcher| watcher.watch(&self.root, recursive));
+        let path = &self.root;
+        #[cfg(test)]
+        let path = &hook::path_to_watch(path);
+        let result = lock(&self.backend).as_mut().map_or(Ok(()), |watcher| watcher.watch(path, recursive));
+        #[cfg(test)]
+        hook::note(&self.root, format!("backend {number}: watch added: {result:?}"));
         #[cfg(test)]
         hook::root_watch_step(&self.root);
         if let Err(e) = result {
@@ -1607,7 +1628,6 @@ impl Preparation {
         let shared = &self.shared;
         #[cfg(test)]
         hook::at(&shared.root, hook::Point::SetUp);
-        *lock(&shared.roots) = root_forms(&shared.root);
         if st.backend != self.backend {
             st.dirs.clear();
             st.ids.clear();
@@ -1619,6 +1639,8 @@ impl Preparation {
             lock(&self.slot).backend = self.backend;
             // A new backend instead of removing each watch: nothing of the old tree can be left over in it.
             drop(lock(&shared.backend).take());
+            #[cfg(test)]
+            hook::at(&shared.root, hook::Point::NewRoot);
             if dir_id(&shared.root).is_none() {
                 return Ok(());
             }
@@ -1842,6 +1864,8 @@ impl Infos<'_> {
         let root = self.shared.root.clone();
         let handler = move |result: notify::Result<notify::Event>| {
             #[cfg(test)]
+            hook::reported(&root, "infos", &result);
+            #[cfg(test)]
             if hook::git_events_muted(&root) {
                 return;
             }
@@ -1881,6 +1905,8 @@ impl Infos<'_> {
         let result = watcher.watch(&info.path, RecursiveMode::NonRecursive);
         match result {
             Ok(()) => {
+                #[cfg(test)]
+                hook::note(&self.shared.root, format!("infos: watch added: {:?}", info.path));
                 // It may have been replaced since it was looked at; if it is after this, there is an event.
                 let id = dir_id(&info.path).unwrap_or(info.id);
                 self.watched.push(Info { id, ..info });
@@ -2660,6 +2686,10 @@ pub(crate) mod hook {
         RootLook,
         /// The beginning of the watching of a root, the first or a new one.
         SetUp,
+        /// Just before the first look whether there is a new root.
+        NewRoot,
+        /// Between the look at a root that is to be watched and the one at the forms of its path.
+        RootForms,
         /// Adding a watch.
         AddWatch,
         /// The look for the ignore files that a walk is to use.
@@ -2685,6 +2715,8 @@ pub(crate) mod hook {
     }
 
     type Step = Box<dyn FnOnce() + Send>;
+    /// The time of the first one, and the last ones.
+    type Notes = (Instant, VecDeque<String>);
 
     static FAIL_SETUP: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
     /// How many more times.
@@ -2703,6 +2735,7 @@ pub(crate) mod hook {
     static INFOS: LazyLock<Mutex<HashMap<PathBuf, BTreeSet<PathBuf>>>> = LazyLock::new(Default::default);
     static MUTED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
     static WATCH_LIMITS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+    static NOTES: LazyLock<Mutex<HashMap<PathBuf, Notes>>> = LazyLock::new(Default::default);
     static WATCHERS: LazyLock<Mutex<HashMap<PathBuf, Weak<Shared>>>> = LazyLock::new(Default::default);
 
     /// Watcher set-up for `root` fails from now on.
@@ -2908,7 +2941,8 @@ pub(crate) mod hook {
         DEBOUNCERS.lock().unwrap().contains(root)
     }
 
-    /// The watcher for `root` uses one recursive watch, as on macOS and Windows.
+    /// The watcher for `root` uses one recursive watch, as on macOS and Windows, whose events have the canonical path, as
+    /// on macOS.
     pub fn recursive(root: &Path) {
         RECURSIVE.lock().unwrap().insert(root.to_path_buf());
     }
@@ -2919,6 +2953,47 @@ pub(crate) mod hook {
 
     pub(super) fn is_recursive(root: &Path) -> bool {
         RECURSIVE.lock().unwrap().contains(root)
+    }
+
+    pub(super) fn path_to_watch(root: &Path) -> PathBuf {
+        let canonical = if is_recursive(root) { root.canonicalize().ok() } else { None };
+        canonical.unwrap_or_else(|| root.to_path_buf())
+    }
+
+    /// Remembers what a backend reported for `root`, for [`facts`].
+    pub(super) fn reported(root: &Path, from: &str, result: &notify::Result<notify::Event>) {
+        // Reading makes many events on Linux, and nothing handles them.
+        if result.as_ref().is_ok_and(|event| event.kind.is_access()) {
+            return;
+        }
+        let what = match result {
+            Ok(event) => format!("{:?} {:?} {:?}", event.kind, event.paths, event.flag()),
+            Err(error) => format!("{error:?}"),
+        };
+        note(root, format!("{from}: {what}"));
+    }
+
+    pub(super) fn note(root: &Path, what: String) {
+        let mut notes = NOTES.lock().unwrap();
+        let (begin, notes) = notes.entry(root.to_path_buf()).or_insert_with(|| (Instant::now(), VecDeque::new()));
+        if notes.len() == 60 {
+            notes.pop_front();
+        }
+        notes.push_back(format!("{:?} {what}", begin.elapsed()));
+    }
+
+    /// What the watcher of `root` watches, and the last watches and events of its backends, each with the time since the
+    /// first one, for the message of a test that fails where nobody can look.
+    pub fn facts(root: &Path) -> String {
+        let watch = WATCHERS.lock().unwrap().get(root).and_then(Weak::upgrade).map(|shared| {
+            let watch = super::lock(&shared.root_watch);
+            let (backend, state, pending) = (watch.backend, watch.state, watch.pending);
+            drop(watch);
+            format!("backend {backend}, root {state:?}, pending {pending}, paths {:?}", super::lock(&shared.roots))
+        });
+        let notes = NOTES.lock().unwrap().get(root).map(|(_, notes)| notes.iter().cloned().collect::<Vec<_>>());
+        let infos = watched_infos(root);
+        format!("{watch:?}, watched infos {infos:?}, reported:\n  {}", notes.unwrap_or_default().join("\n  "))
     }
 
     pub(super) fn register(root: &Path, shared: &Arc<Shared>) {

@@ -13,11 +13,15 @@ the case-sensitive prefix bug (ADR 0003). Revisit when a release after
 The recursive-watch path for non-Linux platforms is type-checked for
 Windows and exercised on Linux through a test hook. On macOS the Rust tests
 and the ERT suite run it against FSEvents in CI; it never ran on Windows.
-Suspected issues: FSEvents' sticky flags causing extra directory walks;
+Suspected issues: FSEvents' sticky flags causing extra directory walks, as
+do its events about changes from shortly before the watch (probably seen in CI);
 Windows buffer overflows, which notify does not report as lost events. Also,
 when creating the backend watcher fails, notify-debouncer-full leaves its own
-thread running (upstream). Origin:
-task 4, 2026-10-09. Revisit before claiming macOS or Windows support.
+thread running (upstream). By reading, untested: when a symbolic link above
+the root is pointed at another path while the root stays the same directory,
+FSEvents reports the new path, which is not recognized until the watcher
+starts again (`Shared::watch_root`). Origin:
+task 4, 2026-10-09; the link 2026-12-30. Revisit before claiming macOS or Windows support.
 
 On Windows, installing a module over a loaded DLL may fail (`rename-file`
 cannot replace a loaded DLL). A question for emrs's installer
