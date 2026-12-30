@@ -25,7 +25,17 @@ cd "$root"
   ;; Its default was computed from the user's package directory.
   (setq package-gnupghome-dir (expand-file-name \"gnupg\" package-user-dir))
   (package-initialize)
-  (package-refresh-contents)
+  ;; While an archive is updated its list and signature may not match for a
+  ;; moment.  Emacs then only says so and goes on without the archive.
+  (let ((tries 4))
+    (while (progn
+             (package-refresh-contents)
+             (setq tries (1- tries))
+             (and (> tries 0)
+                  (memq nil (mapcar (lambda (p) (assq p package-archive-contents))
+                                    (quote ($packages))))))
+      (message \"A package archive is missing; trying again in 30 s\")
+      (sleep-for 30)))
   (mapc (function package-install) (quote ($packages))))" >&2
 for dir in "$root"/target/elpa/*/; do
     case $dir in

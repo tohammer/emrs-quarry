@@ -73,6 +73,22 @@ Cargo. The emrs release workflow uses both to test each released module:
 EMRS_MODULE_FILE=/tmp/quarry-module.so EMRS_EL_DIR=/path/to/emrs/elisp tests/run-ert.sh
 ```
 
+The Rust tests named `hanging_disk…` use a disk that really stops
+answering: a small FUSE file system that the test binary serves itself
+(`src/hanging_disk.rs`). They run on Linux only and need no root, but
+`/dev/fuse` and `fusermount3` (Debian and Ubuntu: the package `fuse3`).
+Without them each says that it is skipped; with `QUARRY_TEST_REQUIRE_FUSE`
+set to any non-empty value it fails instead. CI sets it.
+
+```sh
+QUARRY_TEST_REQUIRE_FUSE=1 cargo test hanging_disk
+```
+
+The disk is unmounted when such a test ends, fails, or is stopped or killed.
+Only when the process that serves it is killed as well (`SIGKILL`) does it stay:
+`/proc/mounts` then shows a `quarry-test`, and `fusermount3 -u -z <path>` removes
+it.
+
 Some tests need packages, found through `QUARRY_TEST_LOAD_PATH`, a
 colon-separated list of directories added to `load-path`:
 
@@ -178,9 +194,12 @@ the tag (`git push origin :v0.3.0`, `git tag -d v0.3.0`) and tag again.
 
 `.github/workflows/ci.yml` runs on every pull request and on `master`:
 `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D
-warnings` and `cargo test` on Linux, `cargo check` with the minimum
-supported Rust, and `tests/run-ert.sh` on Linux and macOS with Emacs
-30.1 and 31.1, with consult and wgrep from GNU ELPA and NonGNU ELPA.
+warnings` and `cargo test` on Linux, the latter two on macOS too, `cargo
+check` with the minimum supported Rust, and `tests/run-ert.sh` on Linux
+and macOS with Emacs 30.1 and 31.1, with consult and wgrep from GNU ELPA
+and NonGNU ELPA. A Rust test of something that only Linux has (a watch per
+directory, a file name that is not UTF-8, FUSE) is compiled there only and
+says why.
 
 `master` takes changes only through pull requests, merged with a merge
 commit.

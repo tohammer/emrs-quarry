@@ -1196,7 +1196,8 @@ mod tests {
         assert_eq!(stats.skipped, 0);
     }
 
-    #[cfg(unix)]
+    /// Linux, since the file system of macOS refuses such names.
+    #[cfg(target_os = "linux")]
     #[test]
     fn non_utf8_names_skipped_and_counted() {
         use std::ffi::OsStr;

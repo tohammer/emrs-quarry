@@ -20,6 +20,23 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets -- -D warnings
+      # For the tests with a disk that stops answering (src/hanging_disk.rs).
+      - name: Install FUSE
+        run: command -v fusermount3 || { sudo apt-get update && sudo apt-get install --yes fuse3; }
+      - run: cargo test
+        env:
+          QUARRY_TEST_REQUIRE_FUSE: "1"
+
+  rust-macos:
+    name: Rust checks on macOS
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10
+        with:
+          toolchain: stable
+          components: clippy
+      - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
 
   msrv:

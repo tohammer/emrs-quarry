@@ -29,6 +29,13 @@ targets of links, together (see "Watching").
 `Watcher` in `src/watch.rs` is the handle for this thread; what needs the
 disk is in `Preparation`, for the walk task, and on the other threads above.
 
+Two kinds of tests check this. Those named `hang_of_…` stop a thread at a
+chosen point through a hook, on macOS too. Those named `hanging_disk_…`
+(Linux) have the link targets, the git directory or the project on a FUSE file
+system that stops answering (`src/hanging_disk.rs`), so they also find a look at
+the disk that nobody thought of. A process of its own serves that file system:
+Linux cannot end a process while one of its threads waits for such an answer.
+
 ## Message flow
 
 Requests from Emacs: `:query`, `:files` (stream), `:rescan`, `:status`.
@@ -125,9 +132,9 @@ only by walks. The Elisp side starts a one-shot instance this way
 The watcher covers exactly the directories the walk visits. On Linux that
 is one non-recursive inotify watch per directory, plus `<dir>/.git/info`
 where it exists. Elsewhere the root is watched recursively and events are
-filtered (`Mode::Recursive`; on macOS run only by the ERT suite in CI,
-never on Windows). In both cases the `info` directories that `.git` files
-lead to are watched as well (below).
+filtered (`Mode::Recursive`; CI runs the Rust tests and the ERT suite on
+macOS, nothing runs on Windows). In both cases the `info` directories that
+`.git` files lead to are watched as well (below).
 
 The watcher keeps a set of known directories, each stamped with a clock
 value. A full walk advances the clock and confirms every directory it
@@ -185,6 +192,9 @@ directory, not recursively, and nothing else of the git directory (ADR 0032):
   before, the content of each `exclude` is compared with the recorded one. So a
   change between the walk and the watch is not missed, nor one while FSEvents
   starts again on macOS, which it does for every watch that is added or removed.
+  The same when a record is new or has another content than before: a walk can
+  record late what it read before the watch of another record was added. Not
+  while an edit is known, since a walk follows from that anyway.
 - A watch belongs to a directory and its path: when the repository is renamed
   and the `.git` file repaired, the `info` is watched anew at its new path.
 - An event at the `exclude` starts a rescan 100 ms later. An `info` that goes
@@ -196,7 +206,7 @@ directory, not recursively, and nothing else of the git directory (ADR 0032):
 - `quarry-watch` does not follow a `.git` file that is on record. Until a walk
   has read the new `exclude` it goes by the old one, or by what it read itself
   when it met the file first; when the walk finds something else, another walk
-  follows.
+  follows. The same when two threads of a walk find different content.
 
 What is left: `quarry-watch` follows a `.git` file that it meets for the first
 time, such as one in a directory moved into the project, and one above the
