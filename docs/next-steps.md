@@ -31,7 +31,7 @@ architecture.md or an ADR.
   from that branch, which must not be older than the module's protocol
   (ADR 0007).
 - `master` takes changes only through pull requests, documentation
-  included (a ruleset on GitHub), and all six CI jobs must pass before
+  included (a ruleset on GitHub), and all seven CI jobs must pass before
   the merge. GitHub cancels a macOS job when no runner takes it within
   about 15 minutes ("The job was not acquired by Runner"); the check
   then shows as failed. Rerun that job. The same happens in the release

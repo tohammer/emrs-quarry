@@ -26,6 +26,10 @@ encoding_rs_io = "0.1"
 [dev-dependencies]
 tempfile = "3"
 
+# The disk of the tests that stops answering (src/hanging_disk.rs).
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+fuser = "0.19"
+
 [profile.dev]
 panic = "unwind"
 

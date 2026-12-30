@@ -16,6 +16,8 @@
 //!   `src/grep/service.rs`.
 
 mod grep;
+#[cfg(all(test, target_os = "linux"))]
+mod hanging_disk;
 mod index;
 mod matcher;
 mod service;

@@ -5,8 +5,7 @@ Build, distribution, CI, the test suite and user-doc visuals. Part of [the backl
 ## Continuous integration
 
 CI runs on Linux and macOS (CONTRIBUTING.md "CI"). Open: Windows and Linux on
-ARM, which emrs's CI has; `cargo test` on macOS, where only the ERT suite
-runs. Revisit Windows before claiming Windows support.
+ARM, which emrs's CI has. Revisit Windows before claiming Windows support.
 
 ## Distribution
 

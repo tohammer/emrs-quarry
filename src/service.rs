@@ -1387,8 +1387,15 @@ mod tests {
     fn skipped_paths_are_counted_and_logged() {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
         let t = tree(&["good"]);
-        std::fs::write(t.path().join(OsStr::from_bytes(b"bad_\xff")), "").unwrap();
+        if cfg!(target_os = "linux") {
+            std::fs::write(t.path().join(OsStr::from_bytes(b"bad_\xff")), "").unwrap();
+        } else {
+            // The file system of macOS refuses that name.
+            std::fs::create_dir(t.path().join("locked")).unwrap();
+            std::fs::set_permissions(t.path().join("locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
         let mut host = started(t.path());
         let st = status(&mut host);
         assert_eq!((st.files, st.skipped), (1, 1));
@@ -1463,8 +1470,15 @@ mod tests {
         }
     }
 
+    /// The directories that the watcher knows.
     fn watched(root: &Path) -> BTreeSet<String> {
         watch_hook::watched(root).expect("a live watcher")
+    }
+
+    /// The `watched` of the directories `dirs` with the `.git/info` directories `infos`, which have watches of their own
+    /// on Linux; elsewhere the one watch of the root covers them.
+    fn watched_with(dirs: &[&str], infos: &[&str]) -> BTreeSet<String> {
+        if cfg!(target_os = "linux") { &set(dirs) | &set(infos) } else { set(dirs) }
     }
 
     fn rename(root: &Path, from: &str, to: &str) {
@@ -1580,7 +1594,7 @@ mod tests {
         let mut host = started_with(narrow);
         assert_eq!(view_paths(&mut host), set(&["src/main.rs"]));
         // Ignored, hidden and VCS directories are not watched; `.git/info` is (for `exclude`).
-        assert_eq!(watched(r), set(&["", ".git/info", "lib", "src"]));
+        assert_eq!(watched(r), watched_with(&["", "lib", "src"], &[".git/info"]));
 
         write(r, "build/new.o");
         write(r, "src/y.skip");
@@ -1591,7 +1605,7 @@ mod tests {
         // Events are handled in order: once the marker is in, the ignored paths have been handled.
         write(r, "src/marker");
         wait_paths(&mut host, &["src/main.rs", "src/marker"]);
-        assert_eq!(watched(r), set(&["", ".git/info", "lib", "src"]));
+        assert_eq!(watched(r), watched_with(&["", "lib", "src"], &[".git/info"]));
     }
 
     #[test]
@@ -1629,7 +1643,7 @@ mod tests {
         assert!(watched(r).contains("gen"));
         std::fs::write(r.join(".gitignore"), "gen/\n").unwrap();
         assert_eq!(indexed_files(&mut host), 5);
-        eventually("the ignored directory's watch is dropped", || watched(r) == set(&["", ".git/info"]));
+        eventually("the ignored directory's watch is dropped", || watched(r) == watched_with(&[""], &[".git/info"]));
     }
 
     /// An ignore-file change during a walk does not cancel it; the follow-up walk applies the new rules.
@@ -1664,7 +1678,9 @@ mod tests {
         probe.hold();
         let rescan = host.begin_stream(Request::Rescan).unwrap();
         assert!(probe.wait_reached(2));
-        // As if "d" had been replaced while events were lost: known, but no longer watched.
+        // As if "d" had been replaced while events were lost: known, but no longer watched. Only on Linux does it have a
+        // watch of its own.
+        #[cfg(target_os = "linux")]
         watch_hook::drop_watch(r, "d");
         watch_hook::lose_events(r);
         assert!(probe.wait_walks_again(1));
@@ -1685,7 +1701,7 @@ mod tests {
         assert_eq!(watched(r), set(&["", "sub"]));
         // At the root, as `git init` does it: `.git` first, `exclude` later.
         std::fs::create_dir_all(r.join(".git/info")).unwrap();
-        eventually("the root's .git/info is watched", || watched(r).contains(".git/info"));
+        eventually("the root's .git/info is watched", || watched(r) == watched_with(&["", "sub"], &[".git/info"]));
         std::fs::write(r.join(".git/info/exclude"), "*.zz\n").unwrap();
         wait_indexed(&mut host, 2);
         assert_eq!(view_paths(&mut host), set(&["b.txt", "sub/d.txt"]));
@@ -1695,13 +1711,16 @@ mod tests {
         rename(r, "sub/.tmp-git", "sub/.git");
         wait_indexed(&mut host, 1);
         assert_eq!(view_paths(&mut host), set(&["b.txt"]));
-        eventually("sub/.git/info is watched", || watched(r).contains("sub/.git/info"));
+        let infos = [".git/info", "sub/.git/info"];
+        eventually("sub/.git/info is watched", || watched(r) == watched_with(&["", "sub"], &infos));
         std::fs::write(r.join("sub/.git/info/exclude"), "").unwrap();
         wait_indexed(&mut host, 2);
         assert_eq!(view_paths(&mut host), set(&["b.txt", "sub/d.txt"]));
     }
 
-    /// A `.git/info` that appeared unseen is watched when a walk confirms its directory.
+    /// A `.git/info` that appeared unseen is watched when a walk confirms its directory. Only on Linux does it have a watch
+    /// of its own.
+    #[cfg(target_os = "linux")]
     #[test]
     fn watch_git_info_found_by_walk() {
         let t = tree(&["a.zz", "b.txt"]);
@@ -2239,7 +2258,14 @@ mod tests {
 
     /// The file `path` is listed, or no longer.
     fn wait_listed(host: &mut Host<IndexService>, path: &str, listed: bool, what: &str) {
-        eventually(&format!("{what}: {path} listed: {listed}"), || view_paths(host).contains(path) == listed);
+        let deadline = Instant::now() + WAIT;
+        while view_paths(host).contains(path) != listed {
+            if Instant::now() > deadline {
+                let (st, logs) = (status(host), host.logs());
+                panic!("timed out waiting for {what}: {path} listed: {listed}; {st:?}, {logs:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// A rule for `*.ex` in `<info>/exclude` hides `path` while it is there, however the file is written.
@@ -2286,7 +2312,8 @@ mod tests {
                 let mut host = started_in_mode(&r, recursive);
                 let all = view_paths(&mut host);
                 assert_exclude_followed(&mut host, &info, path, &what);
-                wait_idle(&mut host);
+                // Late events included.
+                settle(&mut host);
                 let walks = status(&mut host).walks;
                 for file in ["attributes", "exclude.lock", "sub/exclude", "../index"] {
                     write(&info, file);
@@ -2308,6 +2335,7 @@ mod tests {
     #[test]
     fn watch_exclude_shared_by_git_files() {
         for (recursive, inside) in [(false, false), (true, false), (false, true), (true, true)] {
+            let recursive = recursive || cfg!(not(target_os = "linux"));
             let what = format!("recursive {recursive}, inside {inside}");
             let (t, r) = project(&["main/m.ex", "one/a.ex", "two/b.ex"]);
             let main = if inside { r.join("main") } else { t.path().join("main") };
@@ -3561,7 +3589,8 @@ mod tests {
         }
     }
 
-    /// `(:rescan)` watches every directory again.
+    /// `(:rescan)` watches every directory again. Linux, where each has a watch of its own.
+    #[cfg(target_os = "linux")]
     #[test]
     fn watch_rescan_request_repairs_watches() {
         let t = tree(&["a", "d/x"]);
@@ -3887,7 +3916,9 @@ mod tests {
         assert_eq!(status(&mut host).walks, 3);
     }
 
-    /// The disk hangs when the watcher adds the watch of a new directory, and a walk has to wait for that.
+    /// The disk hangs when the watcher adds the watch of a new directory, and a walk has to wait for that. Linux, where a
+    /// new directory needs one.
+    #[cfg(target_os = "linux")]
     #[test]
     fn hang_of_adding_a_watch() {
         let t = tree(&["a", "d/b"]);
@@ -4175,6 +4206,10 @@ mod tests {
             (false, Point::AddWatch),
             (false, Point::IgnoreFiles),
         ] {
+            if cfg!(not(target_os = "linux")) && (first, point) == (false, Point::AddWatch) {
+                // A new directory has no watch of its own.
+                continue;
+            }
             let (t, r) = project(&["a"]);
             let mut host;
             if first {
@@ -4198,6 +4233,270 @@ mod tests {
             eventually("nothing hangs", || watch_hook::hung(&r, point).0 == 0);
             eventually("the watcher is gone", || watch_hook::watched(&r).is_none());
         }
+    }
+
+    // ---- A disk that really does not answer ----
+
+    #[cfg(target_os = "linux")]
+    use crate::hanging_disk::Disk;
+
+    /// Requests are answered as [`assert_answers`] checks, and in time: one may wait for [`LOOK_WAIT`], and then none does
+    /// while the disk hangs. If each did, this would take 8 seconds.
+    #[cfg(target_os = "linux")]
+    fn assert_answers_in_time(host: &mut Host<IndexService>, files: &[&str]) {
+        let begin = Instant::now();
+        assert_answers(host, files);
+        assert!(begin.elapsed() < Duration::from_secs(2), "{:?}", begin.elapsed());
+    }
+
+    /// The instance stops without waiting for the disk, and its watcher goes when the disk answers.
+    #[cfg(target_os = "linux")]
+    fn assert_stops(mut host: Host<IndexService>, root: &Path, disk: &Disk) {
+        let begin = Instant::now();
+        assert_eq!(host.stop(), InstanceState::Stopped);
+        assert!(begin.elapsed() < Duration::from_secs(1), "{:?}", begin.elapsed());
+        disk.answer();
+        eventually("the watcher is gone", || watch_hook::watched(root).is_none());
+    }
+
+    /// The disk with the targets of links hangs: requests are answered, the project is watched and the instance stops. What
+    /// happened to the targets meanwhile is noticed when the disk answers.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hanging_disk_with_link_targets() {
+        use std::os::unix::fs::symlink;
+        for stop in [false, true] {
+            let Some(disk) = Disk::mount() else { return };
+            write(&disk.path(), "a");
+            write(&disk.path(), "b");
+            let t = tree(&["keep", "target"]);
+            let r = t.path();
+            symlink("target", r.join("inside")).unwrap();
+            let links = [("a", "a"), ("b", "b"), ("dangling", "later")];
+            let mut host = started_with_links(r, &disk.path(), &links);
+            assert_eq!(view_paths(&mut host), set(&["a", "b", "inside", "keep", "target"]));
+            disk.hold();
+            std::fs::remove_file(disk.behind().join("a")).unwrap();
+            write(&disk.behind(), "later");
+            view_paths(&mut host);
+            disk.wait_held();
+            assert_answers_in_time(&mut host, &["a", "b", "inside", "keep", "target"]);
+            // Changes in the project, a new link to the disk included.
+            std::fs::remove_file(r.join("target")).unwrap();
+            symlink(disk.path().join("b"), r.join("c")).unwrap();
+            write(r, "d/new");
+            wait_paths(&mut host, &["a", "b", "d/new", "keep"]);
+            std::fs::remove_file(r.join("b")).unwrap();
+            write(r, "target");
+            wait_paths(&mut host, &["a", "d/new", "inside", "keep", "target"]);
+            assert_answers_in_time(&mut host, &["a", "d/new", "inside", "keep", "target"]);
+            assert!(status(&mut host).watching);
+            if stop {
+                assert_stops(host, r, &disk);
+                continue;
+            }
+            disk.answer();
+            wait_paths(&mut host, &["c", "d/new", "dangling", "inside", "keep", "target"]);
+            write(&disk.behind(), "a");
+            wait_paths(&mut host, &["a", "c", "d/new", "dangling", "inside", "keep", "target"]);
+            assert_eq!(status(&mut host).walks, 1);
+        }
+    }
+
+    /// A link to a watched target, alone or behind another one, is replaced at once by a link to a disk that hangs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hanging_disk_behind_a_replaced_link() {
+        use std::os::unix::fs::symlink;
+        let Some(disk) = Disk::mount() else { return };
+        write(&disk.path(), "a");
+        for i in 0..5 {
+            let what = |step: &str| format!("round {i}: {step}");
+            let t = tree(&["keep", "target"]);
+            let r = t.path();
+            symlink("target", r.join("link")).unwrap();
+            symlink("link", r.join("chain")).unwrap();
+            let mut host = started(r);
+            wait_paths(&mut host, &["chain", "keep", "link", "target"]);
+            disk.hold();
+            symlink(disk.path().join("a"), r.join("link.tmp")).unwrap();
+            rename(r, "link.tmp", "link");
+            disk.wait_held();
+            for file in ["new", "later"] {
+                write(r, file);
+                wait_listed(&mut host, file, true, &what("while the disk hangs"));
+                // Later than the look at the links that follows.
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            let begin = Instant::now();
+            for _ in 0..20 {
+                assert!(status(&mut host).watching);
+            }
+            assert!(begin.elapsed() < Duration::from_secs(1), "{:?}", begin.elapsed());
+            disk.answer();
+            wait_paths(&mut host, &["chain", "keep", "later", "link", "new", "target"]);
+            std::fs::remove_file(disk.behind().join("a")).unwrap();
+            wait_paths(&mut host, &["keep", "later", "new", "target"]);
+            write(&disk.behind(), "a");
+            wait_paths(&mut host, &["chain", "keep", "later", "link", "new", "target"]);
+        }
+    }
+
+    /// The disk with the git directory of a linked worktree hangs at each step of finding and watching its `info`: events of
+    /// the project are handled. An edit of the `exclude` that somebody began meanwhile applies when the disk answers.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hanging_disk_with_a_git_directory_to_be_watched() {
+        let Some(disk) = Disk::mount() else { return };
+        let mut steps = Vec::new();
+        loop {
+            let (_t, r) = project(&["a.ex", "b"]);
+            let r = r.canonicalize().unwrap();
+            let info = link_worktree(&disk.path().join(format!("main{}", steps.len())), &r);
+            // Only to know when the walk has read the rules and nothing is watched yet.
+            watch_hook::hang(&r, Point::GitInfo);
+            let mut host = started(&r);
+            watch_hook::wait_hung(&r, Point::GitInfo);
+            disk.hold_after(steps.len());
+            watch_hook::answer(&r, Point::GitInfo);
+            let Some(step) = disk.held_within(Duration::from_secs(5)) else {
+                // It needs no more answers than that.
+                disk.answer();
+                break;
+            };
+            let exclude = info.join("exclude");
+            let edit = std::thread::spawn(move || std::fs::write(exclude, "*.ex\n").unwrap());
+            write(&r, "d/new.ex");
+            std::fs::remove_file(r.join("b")).unwrap();
+            wait_paths(&mut host, &[".git", "a.ex", "d/new.ex"]);
+            assert_answers_in_time(&mut host, &[".git", "a.ex", "d/new.ex"]);
+            let st = status(&mut host);
+            assert_eq!((st.walks, st.indexing, st.watching), (1, false, true), "{step}");
+            assert!(!edit.is_finished(), "{step}");
+            disk.answer();
+            edit.join().unwrap();
+            wait_listed(&mut host, "a.ex", false, &step);
+            assert_exclude_followed_from_hidden(&mut host, &info, "a.ex", &step);
+            steps.push(step);
+        }
+        for last in ["/.git/info", "/.git/info/exclude"] {
+            assert!(steps.iter().any(|step| step.ends_with(last)), "{last}: {steps:#?}");
+        }
+    }
+
+    /// The same when the `info` is watched already: nobody waits for the disk but a walk and those who look for the `info`
+    /// again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hanging_disk_with_a_watched_git_directory() {
+        for stop in [false, true] {
+            let Some(disk) = Disk::mount() else { return };
+            let (_t, r) = project(&["a.ex", "d/b.ex"]);
+            let r = r.canonicalize().unwrap();
+            let info = link_worktree(&disk.path().join("main"), &r);
+            let mut host = started(&r);
+            assert_exclude_followed(&mut host, &info, "a.ex", "before");
+            wait_idle(&mut host);
+            disk.hold();
+            // Has the `info` looked for again.
+            std::fs::remove_dir_all(r.join("d")).unwrap();
+            disk.wait_held();
+            write(&r, "e/c.ex");
+            wait_paths(&mut host, &[".git", "a.ex", "e/c.ex"]);
+            let rescan = host.begin_stream(Request::Rescan).unwrap();
+            write(&r, "e/f/new");
+            std::fs::remove_file(r.join("a.ex")).unwrap();
+            wait_paths(&mut host, &[".git", "e/c.ex", "e/f/new"]);
+            assert_answers_in_time(&mut host, &[".git", "e/c.ex", "e/f/new"]);
+            let st = status(&mut host);
+            assert!(st.indexing && st.watching);
+            if stop {
+                assert_stops(host, &r, &disk);
+                continue;
+            }
+            disk.answer();
+            assert_eq!(host.finish_stream::<usize>(rescan).items, vec![3]);
+            assert_follows(&mut host, &r, &["", "e", "e/f"], "answers again");
+            assert_exclude_followed(&mut host, &info, "e/c.ex", "answers again");
+        }
+    }
+
+    /// The disk with the project hangs: requests are answered from the index, a walk waits, and so do those who wait for it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hanging_disk_with_the_project() {
+        for stop in [false, true] {
+            let Some(disk) = Disk::mount() else { return };
+            let r = disk.path().join("p");
+            write(&r, "a");
+            write(&r, "d/b");
+            let mut host = started(&r);
+            disk.hold();
+            assert_answers_in_time(&mut host, &["a", "d/b"]);
+            disk.wait_held();
+            let rescan = host.begin_stream(Request::Rescan).unwrap();
+            let files = host.begin_stream(Request::Files).unwrap();
+            assert_answers_in_time(&mut host, &["a", "d/b"]);
+            let st = status(&mut host);
+            assert_eq!((st.walks, st.indexing, st.watching), (1, true, true));
+            if stop {
+                assert_stops(host, &r, &disk);
+                continue;
+            }
+            write(&disk.behind(), "p/d/new");
+            disk.answer();
+            assert_eq!(host.finish_stream::<usize>(rescan).items, vec![3]);
+            assert_eq!(host.finish_stream::<String>(files).items.len(), 3);
+            assert_follows(&mut host, &r, &["", "d"], "answers again");
+            assert_eq!(status(&mut host).walks, 2);
+        }
+    }
+
+    /// The disk with the project hangs before the instance starts, which waits for the check of the root for a second.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hanging_disk_at_the_start() {
+        for stop in [false, true] {
+            let Some(disk) = Disk::mount() else { return };
+            let r = disk.path().join("p");
+            write(&r, "a");
+            disk.hold();
+            let begin = Instant::now();
+            let mut host = Host::<IndexService>::start(args(&r));
+            disk.wait_held();
+            let st = status(&mut host);
+            assert!(begin.elapsed() < CHECK_WAIT + Duration::from_secs(1), "{:?}", begin.elapsed());
+            assert_eq!((st.walks, st.indexing, st.watching), (0, true, false));
+            assert_answers_in_time(&mut host, &[]);
+            if stop {
+                assert_stops(host, &r, &disk);
+                continue;
+            }
+            write(&disk.behind(), "p/d/b");
+            disk.answer();
+            wait_paths(&mut host, &["a", "d/b"]);
+            assert!(!host.logs().iter().any(|l| l.contains("starting over")), "{:?}", host.logs());
+            assert_new_root(&mut host, &r, &["", "d"], "answers again");
+        }
+    }
+
+    /// The project is replaced by another machine while the disk hangs, which makes no event.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hanging_disk_with_a_project_that_is_replaced() {
+        let Some(disk) = Disk::mount() else { return };
+        let r = disk.path().join("p");
+        write(&r, "a");
+        let mut host = started(&r);
+        disk.hold();
+        view_paths(&mut host);
+        disk.wait_held();
+        std::fs::rename(disk.behind().join("p"), disk.behind().join("old")).unwrap();
+        write(&disk.behind(), "p/d/x");
+        assert_answers_in_time(&mut host, &["a"]);
+        disk.answer();
+        wait_paths(&mut host, &["d/x"]);
+        assert_new_root(&mut host, &r, &["", "d"], "answers again");
     }
 
     /// The recursive mode used on macOS and Windows, exercised with inotify.

@@ -2849,6 +2849,7 @@ pub(crate) mod hook {
     }
 
     /// How often the watcher thread of `root` has woken up.
+    #[cfg(target_os = "linux")]
     pub fn turns(root: &Path) -> usize {
         TURNS.lock().unwrap().get(root).copied().unwrap_or(0)
     }
@@ -2918,6 +2919,7 @@ pub(crate) mod hook {
     }
 
     /// Reports lost events of the backend that watches what the `.git` files in `root` lead to.
+    #[cfg(target_os = "linux")]
     pub fn lose_git_events(root: &Path) {
         let lost = notify::Event::new(notify::EventKind::Other).set_flag(notify::event::Flag::Rescan);
         live(root).git_jobs.send(super::GitJob::Event(Ok(lost))).expect("a live thread");
@@ -2925,6 +2927,7 @@ pub(crate) mod hook {
 
     /// Drops the backend's watch of the known directory `rel` without forgetting it, as when a directory was
     /// replaced while events were lost.
+    #[cfg(target_os = "linux")]
     pub fn drop_watch(root: &Path, rel: &str) {
         let shared = live(root);
         let abs = shared.abs(rel);
@@ -2932,6 +2935,7 @@ pub(crate) mod hook {
     }
 
     /// Forgets and unwatches `<owner>/.git/info`, as if its creation had been missed.
+    #[cfg(target_os = "linux")]
     pub fn forget_git_info(root: &Path, owner: &str) {
         let shared = live(root);
         let info = super::git_info(owner);

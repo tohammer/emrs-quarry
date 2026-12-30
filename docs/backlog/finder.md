@@ -11,12 +11,12 @@ the case-sensitive prefix bug (ADR 0003). Revisit when a release after
 ## Watcher on macOS and Windows
 
 The recursive-watch path for non-Linux platforms is type-checked for
-Windows and exercised on Linux through a test hook. On macOS it runs
-against FSEvents only in the ERT suite in CI, where the Rust tests do not
-run; it never ran on Windows. Suspected issues: FSEvents' sticky flags causing extra
-directory walks; Windows buffer overflows, which notify does not report as
-lost events. Also, when creating the backend watcher fails,
-notify-debouncer-full leaves its own thread running (upstream). Origin:
+Windows and exercised on Linux through a test hook. On macOS the Rust tests
+and the ERT suite run it against FSEvents in CI; it never ran on Windows.
+Suspected issues: FSEvents' sticky flags causing extra directory walks;
+Windows buffer overflows, which notify does not report as lost events. Also,
+when creating the backend watcher fails, notify-debouncer-full leaves its own
+thread running (upstream). Origin:
 task 4, 2026-10-09. Revisit before claiming macOS or Windows support.
 
 On Windows, installing a module over a loaded DLL may fail (`rename-file`

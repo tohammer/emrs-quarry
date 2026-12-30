@@ -29,6 +29,13 @@ targets of links, together (see "Watching").
 `Watcher` in `src/watch.rs` is the handle for this thread; what needs the
 disk is in `Preparation`, for the walk task, and on the other threads above.
 
+Two kinds of tests check this. Those named `hang_of_…` stop a thread at a
+chosen point through a hook, on macOS too. Those named `hanging_disk_…`
+(Linux) have the link targets, the git directory or the project on a FUSE file
+system that stops answering (`src/hanging_disk.rs`), so they also find a look at
+the disk that nobody thought of. A process of its own serves that file system:
+Linux cannot end a process while one of its threads waits for such an answer.
+
 ## Message flow
 
 Requests from Emacs: `:query`, `:files` (stream), `:rescan`, `:status`.
@@ -125,9 +132,9 @@ only by walks. The Elisp side starts a one-shot instance this way
 The watcher covers exactly the directories the walk visits. On Linux that
 is one non-recursive inotify watch per directory, plus `<dir>/.git/info`
 where it exists. Elsewhere the root is watched recursively and events are
-filtered (`Mode::Recursive`; on macOS run only by the ERT suite in CI,
-never on Windows). In both cases the `info` directories that `.git` files
-lead to are watched as well (below).
+filtered (`Mode::Recursive`; CI runs the Rust tests and the ERT suite on
+macOS, nothing runs on Windows). In both cases the `info` directories that
+`.git` files lead to are watched as well (below).
 
 The watcher keeps a set of known directories, each stamped with a clock
 value. A full walk advances the clock and confirms every directory it
