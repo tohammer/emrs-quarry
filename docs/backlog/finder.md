@@ -13,9 +13,10 @@ the case-sensitive prefix bug (ADR 0003). Revisit when a release after
 The recursive-watch path for non-Linux platforms is type-checked for
 Windows and exercised on Linux through a test hook. On macOS the Rust tests
 and the ERT suite run it against FSEvents in CI; it never ran on Windows.
-Suspected issues: FSEvents' sticky flags causing extra directory walks, as
-do its events about changes from shortly before the watch (probably seen in CI);
-Windows buffer overflows, which notify does not report as lost events. Also,
+Suspected issues: FSEvents' sticky flags causing extra directory walks;
+Windows buffer overflows, which notify does not report as lost events.
+Measured on macOS (2026-12-30), and harmless: an event about an ignore file
+or a `.git` from up to 10 ms before the watch causes one more walk. Also,
 when creating the backend watcher fails, notify-debouncer-full leaves its own
 thread running (upstream). By reading, untested: when a symbolic link above
 the root is pointed at another path while the root stays the same directory,
@@ -28,6 +29,32 @@ cannot replace a loaded DLL). A question for emrs's installer
 (`emrs-install--place`). Origin: review of the install-from-GitHub spec (2026-10-09);
 deferred because Windows is untested anyway. Revisit with Windows
 support.
+
+## A root renamed just before its watch is added
+
+In `Mode::Recursive` `watch_root` records the root's path forms and then adds
+the watch, for which notify canonicalizes the path again. When the real path
+changes in between and still leads to the same directory (only the case of the
+name on APFS, or the root is a link that follows a rename), events come under a
+path that nobody knows: later changes stay unseen while `:watching` is true.
+Shown on macOS with a test hook, also before the look of 2026-12-30; the window
+is very short. Possible fix, tried: compare `root_forms` once more after the
+watch was added, and report `RootLost` when they differ. Origin: review of the
+late root events on macOS, 2026-12-30. Revisit at the next change of
+`watch_root`.
+
+## A failing look at the root after an event about it
+
+When the watcher reports the root removed or renamed and the look at its path
+then fails with another error than "not there" (no permission, a stale handle
+of a network file system), the service starts over and the index is empty
+until the walk is done. The v1 spec ("Watching") says that such an error
+changes nothing; that holds only for the look at every request. By reading, not
+run: `Shared::root_lost` marks the root as lost without knowing what is at the
+path, and `Watcher::root_changed` then asks no further. On Linux nobody looks
+at the path at all there. Older than the look of 2026-12-30, which kept it.
+Origin: review of the late root events on macOS, 2026-12-30. Revisit when an
+index empties on a network file system.
 
 ## Faster scoring for very large indexes
 
